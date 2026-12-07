@@ -1,0 +1,81 @@
+-- SQLChain messaging kit, version 1 (T70): a private inbox in one account's schema.
+--
+-- The account that wants to receive messages runs this file once, as an `exec` transaction:
+--
+--     python -m sqlchaind wallet --key-index 1 exec "$(cat apps/messaging/inbox.sql)"
+--
+-- It creates, in that account's own schema:
+--
+--   inbox          the messages received: sender account, block height, time, body
+--   contacts       accounts explicitly allowed (or blocked) to write
+--   inbox_config   one row: open to everyone or contacts only; message size and quota limits
+--   send(body)     for everyone: deliver a message. The only way to write to the inbox.
+--   inbox_info()   for everyone: version, open or not, maximum body size
+--
+-- Why a function and not `GRANT INSERT ON inbox TO PUBLIC`: a statement on someone else's table
+-- fires that table's triggers with the privileges of the account that runs the statement, so an
+-- inbox owner could make every sender run code as the sender. send() is SECURITY DEFINER: it
+-- runs as the owner, and so do any triggers. The sender is sqlchain.tx_account(), the account
+-- that signed the transaction, which no function in between can change.
+--
+-- Bodies should be ciphertext (docs/ANDROID.md §5): every node operator can read every table.
+-- The owner pays rent for the stored messages, so the app deletes them once it has them.
+
+CREATE TABLE inbox_config (
+  one            boolean PRIMARY KEY DEFAULT true CHECK (one),
+  open           boolean NOT NULL DEFAULT true,   -- false: only allowed contacts may write
+  max_body_bytes int     NOT NULL DEFAULT 4096 CHECK (max_body_bytes > 0),
+  max_pending    int     NOT NULL DEFAULT 50 CHECK (max_pending > 0)   -- stored messages per sender
+);
+INSERT INTO inbox_config DEFAULT VALUES;
+
+CREATE TABLE contacts (
+  acc_id  bigint PRIMARY KEY,
+  allowed boolean NOT NULL DEFAULT true           -- false: blocked, even when the inbox is open
+);
+
+CREATE TABLE inbox (
+  id      bigserial PRIMARY KEY,
+  sender  bigint      NOT NULL,                   -- account id that signed the transaction
+  height  bigint      NOT NULL,                   -- block the message is in
+  sent_at timestamptz NOT NULL,                   -- the transaction's logged time
+  body    bytea       NOT NULL
+);
+CREATE INDEX inbox_sender ON inbox (sender);
+
+CREATE FUNCTION send(p_body bytea) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+DECLARE
+  c inbox_config;
+  who bigint := sqlchain.tx_account();
+  v_id bigint;
+BEGIN
+  SELECT * INTO c FROM inbox_config;
+  IF who IS NULL THEN
+    RAISE EXCEPTION 'send() needs a signed transaction';
+  END IF;
+  IF p_body IS NULL OR octet_length(p_body) = 0 OR octet_length(p_body) > c.max_body_bytes THEN
+    RAISE EXCEPTION 'message body must be 1 to % bytes', c.max_body_bytes;
+  END IF;
+  IF NOT coalesce((SELECT allowed FROM contacts WHERE acc_id = who), c.open) THEN
+    RAISE EXCEPTION 'account % may not write to this inbox', who;
+  END IF;
+  IF (SELECT count(*) FROM inbox WHERE sender = who) >= c.max_pending THEN
+    RAISE EXCEPTION 'too many stored messages from account %', who;
+  END IF;
+  INSERT INTO inbox (sender, height, sent_at, body)
+  VALUES (who, sqlchain.block_height(), now(), p_body)
+  RETURNING id INTO v_id;
+  RETURN v_id;
+END
+$$;
+
+CREATE FUNCTION inbox_info(OUT version int, OUT open boolean, OUT max_body_bytes int)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path FROM CURRENT AS $$
+  SELECT 1, open, max_body_bytes FROM inbox_config
+$$;
+
+-- Tables stay private (no grants); the two functions are public.
+REVOKE ALL ON FUNCTION send(bytea), inbox_info() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION send(bytea), inbox_info() TO PUBLIC;
+DO $$ BEGIN EXECUTE format('GRANT USAGE ON SCHEMA %I TO PUBLIC', current_schema()); END $$;
