@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "sqlchain-android"
-include(":core")
+include(":core", ":app")

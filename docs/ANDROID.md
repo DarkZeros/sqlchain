@@ -1,137 +1,162 @@
-# Android messaging app: design
+# Android app: SQLChain Messenger
 
-Goal: an Android app that holds a SQLChain key, sends messages to other addresses and receives
-messages, using only the chain's own features (tables, grants, signed transactions). Tasks are
-`T60`–`T66` in [../TASKS.md](../TASKS.md). The app depends on the node API (ARCHITECTURE.md §9) and on
-the security fixes in milestone M1.
+An Android app that holds a SQLChain key and exchanges end-to-end encrypted messages with other
+accounts. It uses only chain features: an inbox in the account's schema, written through a
+`SECURITY DEFINER` function, signed transactions, and paid queries. The protocol is in
+[MESSAGING.md](MESSAGING.md); this document covers the app (`android/`, task T72).
 
-## 1. Overview
+## 1. Structure
 
 ```text
-┌──────────── phone ────────────┐            ┌──────── node ────────┐
-│ Compose UI                    │  HTTPS     │ daemon (JSON API, WS) │
-│ keys: BIP39 seed → secp256k1  │ ─────────▶ │        │              │
-│ sign transactions & queries   │ ◀───────── │ PostgreSQL            │
-│ ECIES encrypt / decrypt       │  WebSocket │  ledger, role_<id>,   │
-│ Room cache of messages        │            │  schema_<id>.inbox    │
-└───────────────────────────────┘            └───────────────────────┘
+android/
+  core/   Kotlin/JVM library, no Android code: everything that must match the Python reference
+          byte for byte, so it is tested on the JVM against tests/vectors/ and a live node
+    Bip39.kt      mnemonics (English word list), seed
+    Keys.kt       secp256k1 keys, BIP32 derivation, signatures (RFC 6979, low s), ECDH
+    Tx.kt         the signed transaction message (sqlchaind/tx.py)
+    MessageV1.kt  the encrypted message format (sqlchaind/messaging.py)
+    Api.kt        the node's HTTP API
+    Wallet.kt     fees, nonces, exec / query / transfer (sqlchaind/client.py)
+    Inbox.kt      the messaging kit: install, send, fetch + decrypt + check, delete, contacts
+  app/    the Android app: Jetpack Compose, one activity
+    Storage.kt       recovery words in the Android Keystore; contacts, messages and cursors
+    AppViewModel.kt  state, chain calls (one at a time, for nonces), sync loop
+    ui/              welcome, backup, import, chats, contacts, account, chat
 ```
 
-The app speaks JSON to a node daemon, not the Postgres wire protocol (decision D2).
+Libraries: BouncyCastle (secp256k1, HKDF, PBKDF2), `javax.crypto` (AES-GCM), Android's
+`org.json`, ZXing (the address QR code), Compose Material 3. There is no Room or OkHttp: the data
+is small, and `HttpURLConnection` is enough.
 
-## 2. Identity and keys
+## 2. Build and run
 
-- **Seed:** a BIP39 mnemonic, as `crypto.py` uses. The app shows it once for backup and can import an
-  existing one.
-- **Key:** secp256k1, the curve `pg_ecdsa_verify` checks. `crypto.py` uses the Ethereum path
-  `m/44'/60'/0'/0/0`. Decide whether to keep it, which makes keys interoperable but linkable across
-  chains, or to use a SQLChain-specific path (decision D6).
-- **Storage:** encrypt the seed with an AES key held in the Android Keystore, unlocked with biometrics
-  or the screen lock. The Keystore cannot hold secp256k1 keys itself (it supports P-256, which
-  `pg_ecdsa_verify` also accepts, but then there is no mnemonic backup).
-- **Address:** the 33-byte compressed public key, shown as a QR code and as text with a checksum
-  (bech32 with an `sqc` prefix, for example). The numeric `ledger.id` exists only once the account is funded.
+You need JDK 17 to 21 (Gradle 8.14 does not run on JDK 25) and the Android SDK, platform 34:
 
-Candidate libraries (check that they are current before using them): `fr.acinq.secp256k1:secp256k1-kmp-jni-android`
-for signing and ECDH, `cash.z.ecc.android:kotlin-bip39` for mnemonics, and the JDK's `javax.crypto`
-for AES-GCM and HKDF.
-
-## 3. Onboarding: getting credits
-
-An account exists only after someone sends credits to its public key, which creates `role_<id>` and
-`schema_<id>`. The app therefore needs:
-
-- **Receive screen:** a QR code of the address ("send me credits to activate").
-- **Send credits:** scan a friend's QR code, then submit a `transfer` transaction (T19).
-- **Faucet** on test networks: a node endpoint that funds new keys, with rate limits.
-
-## 4. Data model: one inbox per user
-
-Each user owns an `inbox` table in their own schema and chooses who may write to it. The following
-was tested on Postgres 18 (with `sent_at` left out, because `sqlchain.block_height()` does not exist yet):
-
-```sql
--- Run once by account 42, as a signed exec transaction
-CREATE TABLE schema_42.inbox (
-  id       bigserial PRIMARY KEY,
-  sender   name    NOT NULL DEFAULT current_user,            -- role_<id> of the sender
-  sent_at  bigint  NOT NULL DEFAULT sqlchain.block_height(), -- proposed function
-  body     bytea   NOT NULL CHECK (octet_length(body) <= 4096) -- ciphertext only
-);
-GRANT USAGE  ON SCHEMA schema_42 TO PUBLIC;
-GRANT INSERT (body) ON schema_42.inbox TO PUBLIC;        -- open inbox
---   …or contacts only:  GRANT INSERT (body) ON schema_42.inbox TO role_7, role_9;
-GRANT USAGE  ON SEQUENCE schema_42.inbox_id_seq TO PUBLIC;
+```bash
+cd android
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64     # or Android Studio's JBR
+echo "sdk.dir=$HOME/Android/Sdk" > local.properties     # or set ANDROID_HOME
+./gradlew :core:test                    # vectors (no node needed)
+./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:installDebug             # onto a running emulator or a phone with USB debugging
 ```
 
-- Senders have `INSERT` only on `body`, so `sender` always comes from its default, `current_user`.
-  **A sender cannot fake their identity**; an attempt to set `sender` fails with
-  `permission denied`. Row-level security is not needed.
-- Only the owner can `SELECT` or `DELETE` (no grant for that), so a user's inbox is private as far as
-  the API is concerned. See §5 for what that protects and what it does not.
-- Sending a message to account 42:
-  `INSERT INTO schema_42.inbox(body) VALUES ($ciphertext)` as a signed exec transaction from the
-  sender's account. The sender pays the transaction fee.
-- Reading: `SELECT id, sender, sent_at, body FROM schema_42.inbox WHERE id > $last_seen`, sent as an
-  **off-chain signed query** (ARCHITECTURE.md §3.2). Polling should not cost on-chain fees.
-- Cleanup: the owner deletes messages after the app has cached them locally. This stops the storage rent.
+Android Studio opens `android/` as a project.
 
-**Cost and spam.** The *recipient* pays storage rent for messages sitting in their inbox. An open
-inbox can therefore be spammed at the spammer's fee cost and the victim's rent cost. Mitigations:
-contacts-only grants (above); a size `CHECK`; prompt deletion; later, a `SECURITY DEFINER`
-"postage" function that charges the sender per message and enforces a quota.
+**A node to talk to.** Start a local network with `./sqlchain.py local` (README.md). The app's default
+node is `http://10.0.2.2:8401`, node 1 of that network as the emulator sees the development
+machine. For a phone on the same Wi-Fi:
+1. restart the nodes with `SQLCHAIN_API_HOST=0.0.0.0 ./sqlchain.py start --all`;
+2. in the app, set the node (Account → Node) to `http://<computer's IP>:8401`.
 
-Measured: the empty inbox table with its index takes about **32 KB on disk**, so a first message costs
-real rent under the current physical-size pricing. The logical-size rent proposal (ARCHITECTURE.md §7)
-fixes this.
+The app allows plain HTTP (`network_security_config.xml`) because v1 nodes have no TLS (T45). Use
+HTTPS on public networks.
 
-**Alternative: an outbox per sender**, with a row-level-security policy that lets the recipient
-`SELECT` rows addressed to them. The sender pays storage, which helps against spam. The cost is
-discovery: the recipient cannot cheaply find out who has written to them without a shared index
-table. Keep the inbox model for the MVP.
+**Checked on an emulator** (Android 12) against a local producer, follower and miner:
+- creating a key; funding it from the Python wallet;
+- creating the inbox;
+- a message from a Python client (`sqlchaind/messaging.py`), and the app's reply, which the Python
+  client decrypted and authenticated;
+- deletion after download;
+- adding a contact; blocking it, which the chain then enforced.
 
-## 5. Privacy
+**Tests against a running network:**
 
-- **Node operators see everything.** Every node stores every table, and operators are superusers.
-  Grants only control what *other users* can read through the API. Message bodies must be
-  **end-to-end encrypted**.
-- **Encryption:** ECIES over secp256k1. Make an ephemeral key, do ECDH with the recipient's public key
-  (from `ledger.pub`), derive an AES-256-GCM key with HKDF-SHA256, and send
-  `ephemeral_pub (33) ‖ nonce (12) ‖ ciphertext ‖ tag (16)`. Inside the plaintext, include the sender's
-  address and a timestamp, and pad the message to a fixed size bucket. Write the specification and test
-  vectors first, with a Python reference next to `crypto.py`, so the app and scripts agree (T61).
-- **Metadata is public.** Who wrote to whom, when, and how much (`sender`, `sent_at`, size) is visible
-  on-chain. Hiding it, for example with a shared anonymous mailbox and trial decryption, is a later
-  research item.
-- **Sender authenticity** comes from the chain: `sender` is the role that signed the transaction.
+```bash
+SQLCHAIN_API=http://127.0.0.1:8401 ./gradlew :core:test   # LiveNodeTest: keys 1 and 2, a new key
+```
 
-## 6. Live updates
+The test does what the app does, through a follower:
+- activates a new key with a transfer;
+- creates an inbox and sends a message;
+- finds the message through the free log hint;
+- fetches, decrypts, checks and deletes it.
 
-- While the app is open: a WebSocket to the daemon. The daemon `LISTEN`s and sends an event when a
-  committed log entry inserts into `schema_<id>.inbox`.
-- In the background: `WorkManager` polls every 15 minutes or more. Push notifications through FCM need
-  a server-side relay. UnifiedPush is an alternative that avoids depending on Google.
+## 3. Keys
 
-## 7. Screens (MVP)
+- **Create:** 12 BIP39 words (128 bits). The app shows them once, and asks the user to confirm
+  they wrote them down.
+- **Import:** words and an account number *n*. The key is derived at `m/44'/60'/0'/0/n`, as the
+  Python wallet (`--key-index n`) does, so the development keys of `genesis/local.json` work:
+  - the words in `sqlchaind/keys.py`;
+  - accounts 1 to 4 hold credits.
+- **Storage:** the words are encrypted with an AES-256-GCM key that the Android Keystore generates
+  and never exports. `allowBackup` is off.
+- **Address:** the 33-byte compressed public key in hex, also shown as a QR code. The account
+  number (`ledger.id`) exists once the account has received credits.
 
-1. **Welcome:** create a new key (show the mnemonic and confirm it) or import one.
-2. **Activate:** address QR code, balance, "waiting for funds"; once funded, create the inbox in one step.
-3. **Chats:** conversations grouped by `sender`, unread counts.
-4. **Chat:** messages, compose, send status (pending → in block n).
-5. **Contacts:** scan or paste an address, set a nickname, toggle "can message me" (GRANT/REVOKE).
-6. **Settings:** node URL, balance and storage used, backup seed, inbox mode (open or contacts only).
+## 4. Using the app
 
-Stack: Kotlin, Jetpack Compose, OkHttp or Ktor for HTTP and WebSockets, Room for the local cache,
-WorkManager for background polling.
+1. **Activate.** A new key has no account. The Account tab shows the address. Someone sends credits
+   to it from the app (Account → Send credits) or the wallet:
+   `python -m sqlchaind wallet --api … --key-index 1 transfer <address> 1000000`.
+2. **Create the inbox.** Account → *Create my inbox* runs `apps/messaging/inbox.sql` as one `exec`
+   transaction. Others can then write to this account.
+3. **Contacts.** Add a contact with *+*, by account number or public key. The app looks the
+   account up and warns if the contact has no inbox, or accepts contacts only. Each contact's menu:
+   - *Allow* or *Block*: rows in the inbox's `contacts` table;
+   - *Rename*;
+   - *Remove*.
+4. **Inbox mode.** *Anyone can write to me* switches the inbox between open and contacts-only
+   (`inbox_config.open`).
+5. **Chat.** A message is encrypted to the recipient's ledger key and sent with
+   `SELECT schema_<id>.send(…)`. It shows *sending…*, then *in block n*, or *not sent* with the
+   reason: no inbox, not allowed, quota, or credits. Sent messages are kept on the phone in clear
+   text, because only the recipient can decrypt them on the chain.
 
-## 8. What the app needs from the node first
+## 5. Receiving
 
-| Need | Task |
+While the app is on screen, every 10 seconds it:
+
+1. reads `/status` and its account (balance, rent);
+2. reads the log since the last position (`GET /log?from_seq=…&kind=exec`, free) and looks for
+   successful transactions that call its own `send()`. That is a hint only: a message sent through
+   another account's function would not match. The app therefore also fetches every 5 minutes, on
+   start, and on *Refresh*;
+3. on a hint, fetches with a **paid query** served by the node it talks to: the rows after the last
+   downloaded id, with each sender's ledger key;
+4. decrypts every body. It shows a message only if the key inside matches the sending account
+   (MESSAGING.md §2, check 3). Otherwise the message is marked *unreadable*, with the reason;
+5. deletes the downloaded rows from the chain (*Delete from the chain after download*, on by
+   default). One `exec` stops the storage rent. This is cheaper than keeping a message for more
+   than a few minutes with the local genesis's prices.
+
+A follower's state is up to one block behind the producer. Its log and its inbox rows appear
+together, once the block is imported, so the hint and the fetch agree. After creating the inbox,
+the app waits until its node has that block before it reads the inbox from it. Otherwise the query
+would fail on a follower, and still cost its fee. `Wallet.query(sql, fresh = true)` asks the
+producer instead, which the follower forwards: `fee_to` is zero.
+
+Whether the account has an inbox is checked once, with a paid query unless the node allows free
+reads, and again only on *Refresh*.
+
+**Costs** with `genesis/local.json`:
+
+| Action | Cost in credits |
 |---|---|
-| Secure execution; signature failures rejected | T10, T11 |
-| Canonical signed message with `chain_id` | T15 |
-| JSON results and per-transaction status | T17, T18 |
-| `transfer` transaction type | T19 |
-| Public `SELECT` on `ledger` (to look up public keys) | T14 |
-| `block_height()` / `block_time()` | T22 |
-| Node API: submit, signed query, account, subscribe | T40–T42 |
+| Sending a 256-byte body | 1000 plus the bytes of the SQL, about 1600 |
+| A fetch | 100 plus the bytes of the SQL, about 300 |
+| Deleting downloaded rows | about 1030 |
+| Reading the log | free |
+
+## 6. Security notes
+
+- Node operators see who writes to whom, when, and the size bucket of each message, but not the
+  content (MESSAGING.md §1).
+- The phone trusts its node for the account data and log it reads. A dishonest node can hide
+  messages or show wrong balances. It cannot forge messages: those are authenticated by the
+  sender's key inside the ciphertext, and by the transaction signature that the chain checks.
+- The words are as safe as the phone's app sandbox. Locking them behind the screen lock or
+  biometrics is still to do (§7).
+
+## 7. Not done yet
+
+- **Background delivery:** syncing stops when the app leaves the screen. Next steps:
+  - `WorkManager` polling;
+  - push through a `/subscribe` WebSocket (T44) with a relay;
+  - or UnifiedPush.
+- Keystore protection with user authentication; biometric unlock.
+- Scanning QR codes (the app shows one but cannot read one yet); a checksummed address format (D6).
+- Several devices for one account. The `lastInboxId` cursor and deletion assume a single reader.
+- Attachments and read receipts (message kinds other than text); groups; forward secrecy
+  (MESSAGING.md §4).
