@@ -1,8 +1,9 @@
 """API daemon: HTTP/JSON in front of one node's database (D2).
 
 Clients (wallets, the Android app, miners, other nodes) talk to this; PostgreSQL itself only
-listens on localhost. Everything a client sends is either signed (transactions), checked by the
-database (proofs of work), or read-only. Run with `python -m sqlchaind api`.
+listens on localhost. Everything a client sends is signed (transactions, blocks), checked against
+a proof of work (blocks), or read-only. Run with `python -m sqlchaind api` (or `node`, with the
+network daemon in the same process).
 """
 
 from __future__ import annotations
@@ -13,18 +14,20 @@ import threading
 import time
 from typing import Any
 
-import httpx
 from fastapi import Body, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
+from psycopg.types.json import Jsonb
 
 from . import __version__
+from .consensus import Consensus
 from .db import Chain, ChainError
 from .keys import Key
-from .tx import seal_message
+from .tx import pow_hash, seal_message
 
 log = logging.getLogger("sqlchaind.api")
 
 MAX_BODY = 1 << 20
+MAX_BLOCK = 64 << 20        # a block: up to 500 entries of up to max_payload_bytes
 HEX = re.compile(r"^(0x|\\x)?[0-9a-fA-F]*$")
 
 
@@ -50,15 +53,20 @@ def unhex(s: str, what: str, length: int | None = None) -> bytes:
 
 
 class Node:
-    """What the handlers need: the database, node settings (cached briefly), the producer key
-    (producers only) and an HTTP client for the upstream node (followers only)."""
+    """What the handlers need: the database, node settings (cached briefly), the node key (signs
+    the blocks this node builds; without it the node hands out no templates) and the block store
+    (consensus.py). `on_block` is called when a block was stored (the network daemon of the same
+    process wakes up)."""
 
-    def __init__(self, chain: Chain, key: Key | None = None, http: httpx.Client | None = None):
-        self.chain, self.key = chain, key
-        self.http = http or httpx.Client(timeout=15)
+    TEMPLATE_MAX_AGE = 30.0          # seconds; a template is rebuilt sooner when the tip or the pool changes
+
+    def __init__(self, chain: Chain, key: Key | None = None, on_block=None):
+        self.chain, self.key, self.on_block = chain, key, on_block
+        self.consensus = Consensus(chain)
         self._settings: dict[str, str] = {}
         self._settings_at = 0.0
         self._lock = threading.Lock()
+        self._template_lock = threading.Lock()
 
     def settings(self) -> dict[str, str]:
         with self._lock:
@@ -68,27 +76,39 @@ class Node:
                 self._settings_at = time.monotonic()
             return self._settings
 
-    @property
-    def role(self) -> str:
-        return self.settings().get("role", "producer")
+    def store(self, block: dict, source: str) -> dict:
+        r = self.consensus.add(block, source, apply=True)
+        if r.get("stored") and self.on_block is not None:
+            self.on_block()
+        return r
 
-    @property
-    def node_pub(self) -> str | None:
-        return self.settings().get("node_pub")
-
-    def upstream(self) -> str | None:
-        """Where a follower sends what it cannot handle itself: the configured upstream, else
-        the most recently seen producer among its peers."""
-        url = self.settings().get("upstream_url")
-        if url:
-            return url.rstrip("/")
-        return self.chain.value(
-            "SELECT url FROM node.peers WHERE role = 'producer' AND failures < 3 "
-            "ORDER BY last_seen DESC NULLS LAST LIMIT 1")
-
-    def require(self, role: str) -> None:
-        if self.role != role:
-            raise ChainError("SQ008", f"this node is a {self.role}; this needs the {role}")
+    def template(self, miner_pub: bytes) -> dict:
+        """The header to mine for `miner_pub`, signed by this node. The same one while the tip and
+        the pool stay the same (for TEMPLATE_MAX_AGE at most), so miners can poll it to know
+        when to start over."""
+        if self.key is None:
+            raise ChainError("SQ008", "this node has no key to sign blocks (start it with --key-file)")
+        with self._template_lock:
+            fp = self.chain.rows(
+                "SELECT (SELECT pow_hash FROM sqlchain.blocks ORDER BY height DESC LIMIT 1) AS tip, "
+                "(SELECT count(*) FROM node.mempool) AS n, (SELECT max(received_at) FROM node.mempool) AS t")[0]
+            cached = self.chain.rows(
+                "SELECT block -> 'header' AS header FROM node.templates WHERE miner_pub = %s AND prev_hash = %s "
+                "AND created_at > now() - make_interval(secs => %s) AND created_at > coalesce(%s::timestamptz, '-infinity') "
+                "AND (block ->> 'pool')::bigint = %s ORDER BY created_at DESC LIMIT 1",
+                miner_pub, fp["tip"], self.TEMPLATE_MAX_AGE, fp["t"], fp["n"])
+            if cached:
+                return cached[0]["header"]
+            t = self.chain.call("build_block", self.key.pub.hex(), miner_pub.hex())
+            h = t["header"]
+            h["server_sig"] = self.key.sign(seal_message(bytes.fromhex(h["block_hash"]))).hex()
+            self.chain.execute(
+                "INSERT INTO node.templates (block_hash, prev_hash, miner_pub, block) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (block_hash) DO NOTHING",
+                bytes.fromhex(h["block_hash"]), bytes.fromhex(h["prev_hash"]), miner_pub,
+                Jsonb({"header": h, "entries": t["entries"], "pool": fp["n"]}))
+            self.chain.execute("DELETE FROM node.templates WHERE created_at < now() - interval '10 minutes'")
+            return h
 
 
 def create_app(node: Node) -> FastAPI:
@@ -102,7 +122,8 @@ def create_app(node: Node) -> FastAPI:
     @app.middleware("http")
     async def limit_body(request: Request, call_next):
         n = request.headers.get("content-length")
-        if n and n.isdigit() and int(n) > MAX_BODY:
+        limit = MAX_BLOCK if request.url.path == "/p2p/block" else MAX_BODY
+        if n and n.isdigit() and int(n) > limit:
             return JSONResponse({"error": {"code": "SQ001", "message": "request body too large"}},
                                 status_code=413)
         return await call_next(request)
@@ -118,10 +139,8 @@ def create_app(node: Node) -> FastAPI:
     def status():
         s = chain.status()
         s["version"] = __version__
-        s["signing"] = node.role == "producer" and node.key is not None
-        s["peers"] = chain.value("SELECT count(*) FROM node.peers WHERE failures < 3")
-        if node.role == "follower":
-            s["upstream"] = node.upstream()
+        s["signing"] = node.key is not None
+        s["peers"] = chain.value("SELECT count(*) FROM node.peers WHERE failures < 3 AND chain_id IS NOT NULL")
         if node.settings().get("sync_error"):
             s["sync_error"] = node.settings()["sync_error"]
         return s
@@ -129,22 +148,13 @@ def create_app(node: Node) -> FastAPI:
     @app.get("/genesis")
     def genesis():
         """The genesis document of this chain, rebuilt from block 0, so new nodes can join."""
-        b0 = chain.rows("SELECT ts FROM sqlchain.blocks WHERE height = 0")
-        if not b0:
-            raise ChainError("SQ008", "this node has no genesis block")
-        allocations = chain.rows(
-            "SELECT to_pub AS pub, amount AS credits FROM sqlchain.tx_log "
-            "WHERE height = 0 AND kind = 'genesis' AND nonce > 0 ORDER BY nonce")
-        return {"timestamp": b0[0]["ts"],
-                "config": chain.value("SELECT config FROM sqlchain.chain_state"),
-                "allocations": to_json(allocations)}
+        return chain.call("genesis_doc")
 
     @app.get("/headers")
     def headers(from_: int = Query(0, alias="from", ge=0), limit: int = Query(100, ge=1, le=1000)):
         return chain.value(
             "SELECT coalesce(jsonb_agg(sqlchain.block_json(b) ORDER BY height), '[]') FROM "
-            "(SELECT * FROM sqlchain.blocks WHERE height >= %s AND pow_hash IS NOT NULL "
-            " ORDER BY height LIMIT %s) b", from_, limit)
+            "(SELECT * FROM sqlchain.blocks WHERE height >= %s ORDER BY height LIMIT %s) b", from_, limit)
 
     @app.get("/blocks/{height}")
     def block(height: int):
@@ -156,6 +166,18 @@ def create_app(node: Node) -> FastAPI:
             raise
         if b is None:
             raise ChainError("not_found", f"block {height} is not mined yet")
+        return b
+
+    @app.get("/blocks/hash/{pow_hash}")
+    def block_by_hash(pow_hash: str):
+        """A block of this node's chain, or one it stored (another branch), by its pow_hash."""
+        pw = unhex(pow_hash, "pow_hash", 32)
+        h = chain.value("SELECT height FROM sqlchain.blocks WHERE pow_hash = %s", pw)
+        if h is not None:
+            return block(h)
+        b = chain.value("SELECT block FROM node.block_store WHERE pow_hash = %s AND invalid IS NULL", pw)
+        if b is None:
+            raise ChainError("not_found", "unknown block")
         return b
 
     @app.get("/log")
@@ -190,21 +212,7 @@ def create_app(node: Node) -> FastAPI:
     @app.get("/account/{ref}")
     def account(ref: str):
         """An account by id or public key (hex), with what it can spend now and the next nonce
-        to use (counting transactions waiting in this node's pool). A follower answers with its
-        upstream's view, which is ahead of its own; from its own only if the upstream is down."""
-        if node.role == "follower" and (up := node.upstream()):
-            try:
-                r = node.http.get(f"{up}/account/{ref}", timeout=5)
-                if r.status_code in (200, 404):
-                    body = r.json()
-                    if r.status_code == 200:
-                        pooled = chain.value("SELECT max(nonce) FROM node.mempool WHERE acc_id = %s "
-                                             "AND kind <> 'query'", body["id"]) or 0
-                        body["next_nonce"] = max(body["next_nonce"], pooled + 1)
-                        body["source"] = "upstream"
-                    return JSONResponse(body, status_code=r.status_code)
-            except (httpx.HTTPError, ValueError, KeyError):
-                pass
+        to use (counting transactions waiting in this node's pool)."""
         if ref.isdigit():
             rows = chain.rows("SELECT * FROM sqlchain.ledger WHERE id = %s", int(ref))
         else:
@@ -217,45 +225,28 @@ def create_app(node: Node) -> FastAPI:
                              a["id"]) or 0
         a["spendable"] = max(0, a["credits"] - max(0, h - 1 - a["rent_paid_height"]) * a["rent_per_block"])
         a["next_nonce"] = max(a["nonce"], pooled) + 1
-        a["source"] = "local"
         return to_json(a)
 
     @app.post("/tx")
     def submit(tx: dict = Body(...)):
-        """Send a signed transaction. The producer executes it now and returns the outcome; a
-        follower serves queries addressed to it (fee_to = its node_pub) and forwards the rest."""
-        if node.role == "follower":
-            if tx.get("kind") == "query" and tx.get("fee_to") and node.node_pub and \
-                    tx["fee_to"].removeprefix("0x").lower() == node.node_pub.lower():
-                return chain.call("serve_query", tx)
-            return forward(tx)
-        try:
-            return chain.call("submit_tx", tx)
-        except ChainError as e:
-            if e.code != "SQ005":
-                raise
-            r = chain.call("pool_add", tx)          # nonce ahead: wait for its turn
-            return JSONResponse({"status": "pooled", "tx_hash": r["tx_hash"], "reason": e.message},
-                                status_code=202)
-
-    def forward(tx: dict):
-        up = node.upstream()
-        if up:
-            try:
-                r = node.http.post(f"{up}/tx", json=tx)
-                return JSONResponse(r.json(), status_code=r.status_code,
-                                    headers={"X-Forwarded-To": up})
-            except (httpx.HTTPError, ValueError) as e:
-                log.warning("upstream %s unreachable (%s); pooling the transaction", up, e)
-        r = chain.call("pool_add", tx)              # the network daemon forwards it later
-        return JSONResponse({"status": "pooled", "tx_hash": r["tx_hash"]}, status_code=202)
+        """Send a signed transaction. A query must name this node in fee_to: it is answered now,
+        and its receipt goes into a block later. An exec or transfer is checked, dry-run and
+        pooled: 202 {"status": "pending", "tx_hash", "dry_run": {...}}; GET /tx/{tx_hash} tells
+        when a block includes it."""
+        if tx.get("kind") == "query":
+            return chain.call("serve_query", tx)
+        return JSONResponse(chain.call("submit_tx", tx), status_code=202)
 
     @app.get("/tx/{tx_hash}")
     def tx_status(tx_hash: str):
+        """Where a transaction is: in a block (with its confirmations; `final` once the node's
+        checkpoint has it), in the pool, or unknown (never seen, or dropped)."""
         h = unhex(tx_hash, "tx_hash", 32)
         e = chain.value("SELECT sqlchain.entry_json(l) FROM sqlchain.tx_log l WHERE tx_hash = %s", h)
         if e is not None:
-            return {"in": "log", "entry": e}
+            st = chain.status()
+            return {"in": "block", "height": e["height"], "confirmations": st["height"] - e["height"] + 1,
+                    "final": e["height"] <= (st.get("final_height") or 0), "entry": e}
         p = chain.rows("SELECT kind::text, acc_id, nonce, received_at, forwarded_at, last_error "
                        "FROM node.mempool WHERE tx_hash = %s", h)
         if p:
@@ -276,43 +267,56 @@ def create_app(node: Node) -> FastAPI:
             "SELECT encode(tx_hash, 'hex') AS tx_hash, kind::text, acc_id, nonce, received_at, "
             "forwarded_at, last_error FROM node.mempool ORDER BY received_at LIMIT %s", limit))
 
-    # mining (producer) -----------------------------------------------------------------------
+    # mining ----------------------------------------------------------------------------------
 
     @app.get("/mining/template")
-    def template():
-        """The sealed block to mine, signed by the producer."""
-        node.require("producer")
-        t = chain.call("get_block_template")
-        if "producer_sig" not in t:
-            if node.key is None:
-                raise ChainError("SQ008", "this producer has no key to sign blocks (start the API with --key-file)")
-            msg = seal_message(bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"]))
-            t = chain.call("sign_block", t["height"], node.key.sign(msg).hex())
-        return t
+    def template(miner_pub: str = Query(...)):
+        """A block header to mine, built from this node's pool and signed by it: find a nonce
+        with sha256(block_hash || nonce) below 2^(256 - difficulty). The coinbase pays the block
+        reward to miner_pub. Poll it: a new block_hash means start over."""
+        return node.template(unhex(miner_pub, "miner_pub", 33))
 
     @app.post("/mining/submit")
     def mining_submit(body: dict = Body(...)):
-        node.require("producer")
         try:
-            height, pub, nonce = int(body["height"]), str(body["miner_pub"]), int(body["nonce"])
+            bh, nonce = unhex(str(body["block_hash"]), "block_hash", 32), int(body["nonce"])
         except (KeyError, TypeError, ValueError):
-            raise ChainError("SQ010", "body must be {\"height\", \"miner_pub\", \"nonce\"}") from None
-        r = chain.call("submit_block", height, pub, nonce)
-        log.info("block %s mined by %s", height, pub[:16])
+            raise ChainError("SQ010", "body must be {\"block_hash\", \"nonce\"}") from None
+        t = chain.value("SELECT block FROM node.templates WHERE block_hash = %s", bh)
+        if t is None:
+            raise ChainError("SQ010", "unknown template (built by another node, or expired)")
+        h = {**t["header"], "nonce": nonce, "pow_hash": pow_hash(bh, nonce).hex()}
+        r = node.store({"header": h, "entries": t["entries"]}, "mined")
+        if r.get("stored"):
+            log.info("block %s %s mined", h["height"], h["pow_hash"][:16])
         return r
 
     # peer to peer ----------------------------------------------------------------------------
 
+    @app.post("/p2p/block")
+    def p2p_block(request: Request, block: dict = Body(...)):
+        """A block from a peer (or anyone): stored if its header checks out, imported when it
+        extends this node's chain; fork choice does the rest (consensus.py)."""
+        return node.store(block, f"push:{request.client.host if request.client else '?'}")
+
     @app.post("/p2p/tx")
-    def p2p_tx(tx: dict = Body(...)):
-        """A transaction from another node's pool: checked and pooled here."""
-        return chain.call("pool_add", tx)
+    def p2p_tx(tx: dict | list = Body(...)):
+        """Transactions from another node's pool (one, or a list): checked and pooled here."""
+        if isinstance(tx, dict):
+            return chain.call("pool_add", tx)
+        out = []
+        for t in tx[:500]:
+            try:
+                out.append(chain.call("pool_add", t))
+            except ChainError as e:
+                out.append(e.to_json())
+        return out
 
     @app.get("/peers")
     def peers(limit: int = Query(50, ge=1, le=200)):
         return to_json(chain.rows(
-            "SELECT url, role, height, last_seen FROM node.peers WHERE failures < 3 AND chain_id IS NOT NULL "
-            "ORDER BY last_seen DESC NULLS LAST LIMIT %s", limit))
+            "SELECT url, node_pub, height, chain_work, last_seen FROM node.peers "
+            "WHERE failures < 3 AND chain_id IS NOT NULL ORDER BY last_seen DESC NULLS LAST LIMIT %s", limit))
 
     @app.post("/peers")
     def announce(body: dict = Body(...)):

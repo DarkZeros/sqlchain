@@ -1,13 +1,18 @@
 """sqlchaind command line.
 
-    python -m sqlchaind api    --db DSN [--listen 127.0.0.1:8400] [--key-file F]   API daemon
-    python -m sqlchaind net    --db DSN [--interval 1]                            network daemon
-    python -m sqlchaind node   --db DSN [--listen …] [--key-file F]               both in one process
+    python -m sqlchaind api    --db DSN [--listen 127.0.0.1:8400] --key-file F    API daemon
+    python -m sqlchaind net    --db DSN --admin-db DSN                          network daemon
+    python -m sqlchaind node   --db DSN --admin-db DSN [--listen …] --key-file F  both in one process
     python -m sqlchaind miner  --api URL (--key-index N | --key-file F | --pub HEX) [--workers N]
     python -m sqlchaind wallet --api URL (--key-index N | --key-file F) <command> …
 
 Keys: --key-file holds a hex private key; --key-index N derives key N from --mnemonic (by
-default the public development mnemonic: for local chains only).
+default the public development mnemonic: for local chains only). The API's key is the node key:
+it signs the blocks the node builds, and must match the node_pub setting.
+
+--admin-db is a superuser connection to the node's cluster: the network daemon keeps a
+checkpoint database with it and switches branches (sqlchaind/checkpoint.py). Without it a node
+can only extend its chain.
 """
 
 from __future__ import annotations
@@ -51,25 +56,41 @@ def api_arg(p: argparse.ArgumentParser) -> None:
                    help="node API URL (env SQLCHAIN_API)")
 
 
+def admin_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--admin-db", default=os.environ.get("SQLCHAIN_ADMIN_DB"),
+                   help="superuser connection to the node's cluster, for checkpoints and "
+                        "reorganisations (env SQLCHAIN_ADMIN_DB)")
+
+
+def net_daemon(chain, args, wake: threading.Event | None = None):
+    from .checkpoint import Databases, database_of
+    from .net import NetDaemon
+
+    dbs = None
+    if args.admin_db:
+        dbs = Databases(args.admin_db, database_of(args.db))
+    else:
+        logging.warning("no --admin-db: this node cannot switch to another branch of the chain")
+    return NetDaemon(chain, dbs, interval=args.interval, wake=wake)
+
+
 def serve(args, with_net: bool) -> None:
     import uvicorn
 
     from .api import Node, create_app
     from .db import Chain
-    from .net import NetDaemon
 
     chain = Chain(args.db)
-    node = Node(chain, load_key(args, required=False))
-    st = chain.status()
-    if node.role == "producer":
-        if node.key is None:
-            logging.warning("no key: this producer cannot sign blocks, so it cannot be mined")
-        elif node.key.pub.hex() != st["config"]["producer_pub"]:
-            sys.exit(f"the key {node.key.pub.hex()} is not this chain's producer_pub "
-                     f"{st['config']['producer_pub']}")
+    wake = threading.Event()
+    node = Node(chain, load_key(args, required=False), on_block=wake.set)
+    node_pub = chain.status().get("node_pub")
+    if node.key is None:
+        logging.warning("no key: this node builds no blocks (miners cannot use it)")
+    elif node_pub and node.key.pub.hex() != node_pub:
+        sys.exit(f"the key {node.key.pub.hex()} is not this node's node_pub {node_pub}")
     stop = threading.Event()
     if with_net:
-        threading.Thread(target=NetDaemon(chain, interval=args.interval).run, args=(stop,),
+        threading.Thread(target=net_daemon(chain, args, wake).run, args=(stop,),
                          daemon=True, name="net").start()
     host, _, port = args.listen.rpartition(":")
     try:
@@ -89,13 +110,15 @@ def main(argv=None) -> None:
         db_arg(p)
         key_args(p)
         p.add_argument("--listen", default="127.0.0.1:8400", help="host:port")
-        p.add_argument("--interval", type=float, default=1.0, help="network round, seconds")
+        p.add_argument("--interval", type=float, default=0.5, help="network round, seconds")
+        admin_arg(p)
 
     p = sub.add_parser("net", help="network daemon")
     db_arg(p)
-    p.add_argument("--interval", type=float, default=1.0)
+    admin_arg(p)
+    p.add_argument("--interval", type=float, default=0.5)
 
-    p = sub.add_parser("miner", help="mine blocks for a producer")
+    p = sub.add_parser("miner", help="mine blocks on a node's templates")
     api_arg(p)
     key_args(p)
     p.add_argument("--pub", help="miner public key (hex), instead of a key")
@@ -106,6 +129,8 @@ def main(argv=None) -> None:
     api_arg(p)
     key_args(p)
     p.add_argument("--fee", type=int, help="fee (default: the minimum)")
+    p.add_argument("--no-wait", action="store_true",
+                   help="exec, transfer: return once the node pooled it, not when a block includes it")
     w = p.add_subparsers(dest="wcmd", required=True)
     w.add_parser("keygen", help="print a new random private key")
     w.add_parser("address", help="print the public key")
@@ -136,8 +161,7 @@ def main(argv=None) -> None:
         serve(args, with_net=args.cmd == "node")
     elif args.cmd == "net":
         from .db import Chain
-        from .net import NetDaemon
-        NetDaemon(Chain(args.db), interval=args.interval).run()
+        net_daemon(Chain(args.db), args).run()
     elif args.cmd == "miner":
         from .client import Client
         from .miner import Miner
@@ -177,13 +201,13 @@ def wallet(args) -> None:
             if out is None:
                 sys.exit("no account (it is created when it first receives credits)")
         elif args.wcmd == "exec":
-            out = c.exec(args.sql, **fee)
+            out = c.exec(args.sql, wait=not args.no_wait, **fee)
         elif args.wcmd == "query":
             out = c.query(args.sql, **fee)
         elif args.wcmd == "read":
             out = c.read(args.sql)
         elif args.wcmd == "transfer":
-            out = c.transfer(args.to_pub, args.amount, **fee)
+            out = c.transfer(args.to_pub, args.amount, wait=not args.no_wait, **fee)
         elif args.wcmd == "log":
             acc = c.account() if args.mine else None
             out = c.log(limit=args.limit, acc_id=acc["id"] if acc else None)

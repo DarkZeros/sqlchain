@@ -1,64 +1,123 @@
-"""The daemons over HTTP: API, network daemon, miner, client and wallet."""
+"""The daemons over HTTP: API, miner, client and wallet on one node; then three equal nodes with
+their network daemons (blocks and transactions spread, a partition heals, messages)."""
 
 import json
 import subprocess
 import sys
+import time
 
 import httpx
 import pytest
 
-from conftest import (ALICE, BOB, CAROL, FOLLOWER, MINER, PRODUCER, ROOT, TEST_CONFIG, Wallet,
-                      genesis)
+from conftest import (ALICE, BOB, CAROL, MINER, ROOT, SERVER, SERVER2, SERVER3, TEST_CONFIG, genesis,
+                      mining, running, wait_for)
 from sqlchaind.client import ApiError, Client
-from sqlchaind.keys import Key
+from sqlchaind.keys import Key, verify
+from sqlchaind.messaging import fetch_sql, install_sql, open_message, seal, send_sql
 from sqlchaind.miner import Miner, solve
 from sqlchaind.tx import leading_zero_bits, pow_hash, seal_message
 
 GENESIS = genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 1000)])
+REWARD = TEST_CONFIG["block_reward"]
+
+
+def exec_fee(sql: str) -> int:
+    return TEST_CONFIG["min_fee_exec"] + len(sql.encode()) * TEST_CONFIG["fee_per_byte"]
 
 
 @pytest.fixture
-def producer(make_node, make_api):
+def api(make_node, make_api):
     n = make_node()
     n.init(GENESIS)
-    return make_api(n, PRODUCER)
+    return make_api(n, SERVER)
 
 
-def follower(make_node, make_api, upstream=None, key=FOLLOWER, **settings):
-    n = make_node()
-    if upstream:
-        settings["upstream_url"] = upstream.url
-    n.init(GENESIS, role="follower", node_key=key, **settings)
-    return make_api(n)
+def nodes(make_node, make_api, keys=(SERVER, SERVER2, SERVER3), connect=True):
+    """Equal nodes on the same genesis, each with its own key. With `connect`, every node has
+    the first as its seed (they find each other from there)."""
+    apis = []
+    for key in keys:
+        n = make_node()
+        n.init(GENESIS, node_key=key)
+        a = make_api(n, key)
+        a.configure(public_url=a.url, seeds=apis[0].url if apis and connect else "")
+        apis.append(a)
+    return apis
+
+
+def settle(apis, rounds=8) -> str:
+    """Network rounds on every node (three at least: discovery takes that many) until they have
+    the same tip; returns its pow_hash."""
+    for i in range(rounds):
+        for a in apis:
+            a.step()
+        tips = {Client(a.url).status()["tip_hash"] for a in apis}
+        if len(tips) == 1 and i >= 2:
+            return tips.pop()
+    raise AssertionError(f"tips differ: {[Client(a.url).status()['height'] for a in apis]}")
+
+
+def isolate(a, others) -> None:
+    """Cut `a` off from `others` (until it gets seeds again)."""
+    a.configure(seeds="")
+    a.node.su.execute("DELETE FROM node.peers")
+    for o in others:
+        o.node.su.execute("DELETE FROM node.peers WHERE url = %s", [a.url])
 
 
 # API ------------------------------------------------------------------------------------------
 
-def test_status_and_genesis(producer):
-    c = Client(producer.url)
+def test_status_and_genesis(api):
+    c = Client(api.url)
     st = c.status()
-    assert st["chain_id"] == producer.node.chain_id.hex() and st["signing"] is True
-    g = c.get("/genesis")
-    assert g == GENESIS
-    assert set(c.get("/")["endpoints"]) >= {"/tx", "/status", "/mining/template", "/p2p/tx"}
+    assert st["chain_id"] == api.node.chain_id.hex() and st["signing"] is True
+    assert st["node_pub"] == SERVER.pub.hex() and st["height"] == 0 and st["chain_work"] == 1
+    assert c.get("/genesis") == GENESIS
+    assert set(c.get("/")["endpoints"]) >= {"/tx", "/status", "/mining/template", "/mining/submit",
+                                             "/p2p/block", "/p2p/tx", "/blocks/hash/{pow_hash}"}
+    assert c.get("/headers")[0]["height"] == 0
 
 
-def test_transactions_through_the_api(producer):
-    alice = Client(producer.url, ALICE)
+def test_transactions_wait_in_the_pool_for_a_block(api):
+    alice = Client(api.url, ALICE)
     r = alice.exec("CREATE TABLE t(x int); INSERT INTO t VALUES (1), (2) RETURNING x")
-    assert r["status"] == "ok" and r["result"]["rows"] == [[1], [2]]
-    assert alice.exec("INSERT INTO t VALUES (3)")["status"] == "ok"      # nonce tracked
-    q = alice.query("SELECT sum(x) FROM t")
-    assert q["status"] == "ok" and q["result"]["rows"] == [[6]]
-    assert alice.transfer(CAROL.pub, 500)["status"] == "ok"
+    assert r["status"] == "pending" and r["accepted"] is True
+    assert r["dry_run"]["status"] == "ok" and r["dry_run"]["result"]["rows"] == [[1], [2]]
+    st = alice.tx_status(r["tx_hash"])
+    assert st["in"] == "pool" and st["nonce"] == 1
+    assert alice.account()["next_nonce"] == 2
+    # The dry run of the next one runs after the pooled one.
+    r2 = alice.exec("SELECT count(*) FROM t")
+    assert r2["dry_run"]["result"]["rows"] == [[2]]
+
+    api.mine()
+    st = alice.tx_status(r["tx_hash"])
+    assert st["in"] == "block" and st["height"] == 1 and st["confirmations"] == 1 and not st["final"]
+    assert alice.tx_status(r2["tx_hash"])["entry"]["seq"] == st["entry"]["seq"] + 1
+    q = alice.query("SELECT sum(x) FROM t")                 # served now, its receipt is pooled
+    assert q["status"] == "ok" and q["result"]["rows"] == [[3]] and q["served_by"] == SERVER.pub.hex()
+
+    with mining(api):
+        t = alice.transfer(CAROL.pub, 500, wait=True, timeout=30)
+        assert t["status"] == "ok" and t["height"] >= 2
+        e = alice.exec("INSERT INTO t VALUES (3) RETURNING x", wait=True, timeout=30)
+        assert e["status"] == "ok" and e["result"]["rows"] == [[3]] and e["height"] > t["height"]
+        wait_for(lambda: Client(api.url).get("/mempool") == [])     # the query's receipt too
     acc = alice.account()
-    assert acc["nonce"] == 3 and acc["next_nonce"] == 4 and acc["spendable"] <= acc["credits"]
+    assert acc["nonce"] == 4 and acc["next_nonce"] == 5
     assert alice.account(CAROL.pub)["credits"] == 1500
-    found = alice.tx_status(r["tx_hash"])
-    assert found["in"] == "log" and found["entry"]["seq"] == r["seq"]
-    entries = alice.log(acc_id=acc["id"])
-    assert [e["kind"] for e in entries] == ["exec", "exec", "query", "transfer"]
-    assert alice.log(from_seq=1, limit=2)[0]["seq"] == 1
+    assert sorted(e["kind"] for e in alice.log(acc_id=acc["id"])) == ["exec", "exec", "exec", "query", "transfer"]
+    assert alice.tx_status(r["tx_hash"])["confirmations"] == Client(api.url).status()["height"]
+
+
+def test_dropped_transaction_is_reported(api):
+    alice = Client(api.url, ALICE)
+    r = alice.exec("SELECT count(*) FROM generate_series(1, 10000000000)")   # beyond tx_timeout_ms
+    assert r["status"] == "pending" and r["dry_run"]["code"] == "SQ013"
+    api.mine()
+    with pytest.raises(ApiError) as e:
+        alice.wait(r["tx_hash"], timeout=5)
+    assert e.value.code == "dropped"
 
 
 @pytest.mark.parametrize("change,status,code", [
@@ -67,8 +126,8 @@ def test_transactions_through_the_api(producer):
     (lambda t: setattr(t, "acc_id", 77), 404, "SQ003"),
     (lambda t: setattr(t, "nonce", 0), 409, "SQ004"),
 ])
-def test_error_mapping(producer, change, status, code):
-    c = Client(producer.url, ALICE)
+def test_error_mapping(api, change, status, code):
+    c = Client(api.url, ALICE)
     tx = c.build("exec", "SELECT 1")
     change(tx)
     if code != "SQ002":
@@ -78,173 +137,262 @@ def test_error_mapping(producer, change, status, code):
     assert (e.value.status, e.value.code) == (status, code)
 
 
-def test_request_limits(producer):
-    r = httpx.post(producer.url + "/tx", content=b"{" + b" " * (2 << 20) + b"}",
-                   headers={"content-type": "application/json"})
-    assert r.status_code == 413
-    assert httpx.post(producer.url + "/peers", json={"url": "file:///etc/passwd"}).status_code == 400
+def test_request_limits(api):
+    big = b"{" + b" " * (2 << 20) + b"}"
+    headers = {"content-type": "application/json"}
+    assert httpx.post(api.url + "/tx", content=big, headers=headers).status_code == 413
+    r = httpx.post(api.url + "/p2p/block", content=big, headers=headers)      # blocks may be larger
+    assert r.status_code == 422 and r.json()["error"]["code"] == "SQ011"
+    assert httpx.post(api.url + "/peers", json={"url": "file:///etc/passwd"}).status_code == 400
 
 
-def test_free_reads(producer):
-    c = Client(producer.url)
+def test_free_reads(api):
+    c = Client(api.url)
     with pytest.raises(ApiError) as e:
         c.read("SELECT 1")
     assert e.value.status == 403
-    producer.node.call("configure_node", {"free_reads": "on"}, conn=producer.node.su)
-    producer.api_node._settings_at = 0
+    api.configure(free_reads="on")
     assert c.read("SELECT count(*) FROM ledger")["rows"] == [[3]]
 
 
-def test_nonce_ahead_is_pooled_until_its_turn(producer):
-    alice = Client(producer.url, ALICE)
-    later = alice.build("exec", "SELECT 2", nonce=2)
-    assert alice.post("/tx", later.to_json())["status"] == "pooled"
-    assert alice.tx_status(later.tx_hash(alice.chain_id).hex())["in"] == "pool"
+def test_nonce_ahead_waits_for_its_turn(api):
+    alice = Client(api.url, ALICE)
+    later = alice.send(alice.build("exec", "SELECT 2", nonce=2))
+    assert later["status"] == "pending" and later["dry_run"]["code"] == "SQ005"
     assert alice.account()["next_nonce"] == 3
+    api.mine()
+    assert alice.tx_status(later["tx_hash"])["in"] == "pool"
     alice.exec("SELECT 1", nonce=1)
-    assert producer.net().step()["pool"]["executed"] == 1
+    api.mine()
     assert alice.account()["nonce"] == 2
+    assert alice.tx_status(later["tx_hash"])["in"] == "block"
 
 
 # mining ---------------------------------------------------------------------------------------
 
-def test_miner_mines_through_the_api(producer):
-    Client(producer.url, ALICE).exec("SELECT 1")
-    m = Miner(Client(producer.url), MINER.pub, workers=1)
-    m.run(blocks=2)
-    st = Client(producer.url).status()
-    assert st["mined_height"] == 2
-    b = Client(producer.url).block(1)
-    assert b["header"]["miner_pub"] == MINER.pub.hex() and len(b["entries"]) == 1
-    assert Client(producer.url).account(MINER.pub)["credits"] > 0
+def test_miner_and_node_share_the_block(api):
+    sql = "SELECT 1"
+    Client(api.url, ALICE).exec(sql)
+    r = Miner(Client(api.url), MINER.pub).mine_one()
+    assert r["stored"] and r["imported"] and r["height"] == 1
+    c = Client(api.url)
+    b = c.block(1)
+    assert b["header"]["server_pub"] == SERVER.pub.hex() and b["header"]["miner_pub"] == MINER.pub.hex()
+    assert [e["kind"] for e in b["entries"]] == ["exec", "coinbase", "coinbase"]
+    assert c.account(MINER.pub)["credits"] == REWARD
+    assert c.account(SERVER.pub)["credits"] == exec_fee(sql) // 2       # the other half is burned
+    assert c.get(f"/blocks/hash/{r['pow_hash']}") == b
 
 
-def test_producer_without_key_cannot_hand_out_templates(make_node, make_api):
+def test_templates_are_signed_and_cached(api):
+    c = Client(api.url)
+    t1 = c.template(MINER.pub)
+    bh = bytes.fromhex(t1["block_hash"])
+    assert t1["server_pub"] == SERVER.pub.hex() and t1["height"] == 1 and t1["n_entries"] == 1
+    assert verify(SERVER.pub, seal_message(bh), bytes.fromhex(t1["server_sig"]))
+    assert c.template(MINER.pub) == t1                                  # same tip, same pool
+    assert c.template(BOB.pub)["block_hash"] != t1["block_hash"]        # another miner's coinbase
+    Client(api.url, ALICE).exec("SELECT 1")
+    t2 = c.template(MINER.pub)
+    assert t2["block_hash"] != t1["block_hash"] and t2["n_entries"] == 3
+
+
+def test_mining_submit_errors(api):
+    c = Client(api.url)
+    with pytest.raises(ApiError) as e:
+        c.submit_block("00" * 32, 1)
+    assert (e.value.status, e.value.code) == (422, "SQ010")
+    with pytest.raises(ApiError) as e:
+        c.post("/mining/submit", {"nonce": 1})
+    assert e.value.code == "SQ010"
+    t = c.template(MINER.pub)
+    bh = bytes.fromhex(t["block_hash"])
+    bad = next(n for n in range(1000) if leading_zero_bits(pow_hash(bh, n)) < t["difficulty"])
+    with pytest.raises(ApiError) as e:
+        c.submit_block(t["block_hash"], bad)
+    assert e.value.code == "SQ011" and "proof of work" in e.value.message
+    # A solution that comes after the tip moved: stored for fork choice, not imported.
+    late = c.template(BOB.pub)
+    api.mine()
+    nonce = solve(bytes.fromhex(late["block_hash"]), late["difficulty"])
+    r = c.submit_block(late["block_hash"], nonce)
+    assert r["stored"] and not r.get("imported") and r["height"] == 1
+    assert c.status()["height"] == 1 and c.block(1)["header"]["miner_pub"] == MINER.pub.hex()
+    assert c.submit_block(late["block_hash"], nonce)["known"]
+
+
+def test_node_without_key_hands_out_no_templates(make_node, make_api):
     n = make_node()
     n.init(GENESIS)
-    api = make_api(n, key=None)
     with pytest.raises(ApiError) as e:
-        Client(api.url).template()
-    assert e.value.code == "SQ008"
+        Client(make_api(n, key=None).url).template(MINER.pub)
+    assert (e.value.status, e.value.code) == (403, "SQ008")
 
 
-def test_parallel_solver():
-    bh, lh = bytes(range(32)), bytes(32)
-    nonce = solve(bh, lh, MINER.pub, 12, workers=3, is_stale=lambda: False, poll=0.2)
-    assert leading_zero_bits(pow_hash(bh, lh, MINER.pub, nonce)) >= 12
-    assert solve(bh, lh, MINER.pub, 60, workers=2, is_stale=lambda: True, poll=0.1) is None
+def test_solver_inline_and_parallel():
+    bh = bytes(range(32))
+    for workers in (1, 3):
+        nonce = solve(bh, 12, workers=workers, is_stale=lambda: False, poll=0.2)
+        assert leading_zero_bits(pow_hash(bh, nonce)) >= 12
+    assert solve(bh, 60, workers=1, is_stale=lambda: True, poll=0.05) is None
+    assert solve(bh, 60, workers=2, is_stale=lambda: True, poll=0.1) is None
 
 
-# follower over HTTP ---------------------------------------------------------------------------
+def test_miner_starts_over_on_a_new_template(api):
+    """A slow search on an old template ends when the node hands out another."""
+    c = Client(api.url)
+    t = c.template(MINER.pub)
+    checks = []
 
-def test_follower_syncs_forwards_and_serves(producer, make_node, make_api):
-    f = follower(make_node, make_api, upstream=producer)
-    alice_p, alice_f = Client(producer.url, ALICE), Client(f.url, ALICE)
-    alice_p.exec("CREATE TABLE t(x int); INSERT INTO t VALUES (42)")
-    Miner(Client(producer.url), MINER.pub).run(blocks=1)
-    assert f.net().step()["imported"] == 1
+    def stale():
+        checks.append(1)
+        if len(checks) == 2:
+            Client(api.url, ALICE).exec("SELECT 1")             # the pool changes: a new template
+        return c.template(MINER.pub)["block_hash"] != t["block_hash"]
 
-    # exec sent to the follower is forwarded to the producer and executed there.
-    r = alice_f.exec("INSERT INTO t VALUES (43)")
-    assert r["status"] == "ok" and r["height"] == 2
-    # A paid query sent to the follower is served by it (fee_to = its node_pub, set by the client).
-    q = alice_f.query("SELECT count(*) FROM t")
-    assert q["status"] == "ok" and q["result"]["rows"] == [[1]] and q["served_by"] == FOLLOWER.pub.hex()
-    assert Client(f.url).get("/mempool")[0]["kind"] == "query"
-    # The receipt reaches the producer, is logged, and pays the follower.
-    d = f.net()
-    assert d.step()["forwarded"] == 1
-    assert producer.net().step()["pool"]["executed"] == 1
-    Miner(Client(producer.url), MINER.pub).run(blocks=1)
-    assert d.step()["imported"] == 1
-    fee = TEST_CONFIG["min_fee_query"] + len("SELECT count(*) FROM t")
-    assert Client(f.url).account(FOLLOWER.pub)["credits"] == fee
-    assert Client(f.url).get("/mempool") == []
-    assert Client(f.url).status()["mined_height"] == 2
+    assert solve(bytes.fromhex(t["block_hash"]), 60, is_stale=stale, poll=0.05) is None
+    assert len(checks) == 2
 
-
-def test_follower_pools_while_upstream_is_down(producer, make_node, make_api):
-    f = follower(make_node, make_api, upstream=producer)
-    url = producer.url
-    producer.stop()
-    alice_f = Client(f.url, ALICE)
-    r = alice_f.exec("CREATE TABLE t(x int)")
-    assert r["status"] == "pooled"
-    assert alice_f.exec("INSERT INTO t VALUES (1)")["status"] == "pooled"    # next nonce from the pool
-    assert f.net().step()["forwarded"] == 0
-    p2 = make_api(producer.node, PRODUCER)                                    # back, on another port
-    f.node.su.execute("UPDATE node.settings SET value = %s WHERE key = 'upstream_url'", [p2.url])
-    assert url != p2.url
-    assert f.net().step()["forwarded"] == 2
-    assert p2.net().step()["pool"]["executed"] == 2
-    assert Wallet(producer.node, ALICE).rows("SELECT count(*) FROM t") == [[1]]
-
-
-def test_peer_discovery(producer, make_node, make_api):
-    p = producer
-    p.node.call("configure_node", {"public_url": p.url}, conn=p.node.su)
-    f1 = follower(make_node, make_api, seeds=p.url, key=FOLLOWER)
-    f1.node.call("configure_node", {"public_url": f1.url}, conn=f1.node.su)
-    f2 = follower(make_node, make_api, seeds=p.url, key=CAROL)
-    assert f1.net().step()["peers"] == 1           # finds the producer, announces itself to it
-    assert p.net().step()["peers"] == 1            # the producer checks the announced follower
-    assert f2.net().step()["peers"] == 1           # learns f1 from the producer's list …
-    assert f2.net().step()["peers"] == 2           # … and checks it the next round
-    peers = {x["url"]: x["role"] for x in Client(f2.url).get("/peers")}
-    assert peers == {p.url: "producer", f1.url: "follower"}
-    # Without an upstream setting, f2 syncs from the producer it found.
-    Miner(Client(p.url), MINER.pub).run(blocks=1)
-    assert f2.net().step()["imported"] == 1
-
-
-def test_bad_peer_is_skipped(producer, make_node, make_api):
-    forger_node = make_node()
-    forger_node.init(GENESIS)
-    Wallet(forger_node, BOB).transfer(Key.from_mnemonic(index=9), 10**8)
-    # The forger signs its block with its own key, writing straight to its database.
-    t = forger_node.call("get_block_template")
-    bh, lh = bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"])
-    forger_node.su.execute("UPDATE sqlchain.blocks SET producer_sig = %s WHERE height = 1",
-                           [BOB.sign(seal_message(bh, lh))])
-    nonce = next(n for n in range(10**7) if leading_zero_bits(pow_hash(bh, lh, MINER.pub, n)) >= 8)
-    forger_node.call("submit_block", 1, MINER.pub.hex(), nonce)
-    forger = make_api(forger_node)
-    f = follower(make_node, make_api, upstream=forger, seeds=producer.url)
-    d = f.net()
-    d.step()                                       # forger refused and marked bad; producer has nothing yet
-    assert f.node.q1("SELECT failures FROM node.peers WHERE url = %s", forger.url) == 99
-    Miner(Client(producer.url), MINER.pub).run(blocks=1)
-    assert d.step()["imported"] == 1
-    assert "sync_error" not in Client(f.url).status()
-
-
-def test_divergence_is_reported(producer, make_node, make_api):
-    f = follower(make_node, make_api, upstream=producer)
-    Client(producer.url, ALICE).exec("CREATE TABLE t(x int); INSERT INTO t VALUES (1)")
-    Miner(Client(producer.url), MINER.pub).run(blocks=1)
-    d = f.net()
-    d.step()
-    f.node.su.execute("UPDATE schema_1.t SET x = 2")
-    Miner(Client(producer.url), MINER.pub).run(blocks=1)
-    assert d.step()["imported"] == 0
-    f.api_node._settings_at = 0
-    assert "ledger differs" in Client(f.url).status()["sync_error"]
-
-
-# wallet ---------------------------------------------------------------------------------------
 
 def wallet(api, *args):
     r = subprocess.run([sys.executable, "-m", "sqlchaind", "wallet", "--api", api.url, *args],
-                       cwd=ROOT, capture_output=True, text=True, timeout=60)
+                       cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
-    return r.stdout
+    return json.loads(r.stdout) if r.stdout.lstrip().startswith(("{", "[")) else r.stdout.strip()
 
 
-def test_wallet_cli(producer):
-    assert wallet(producer, "--key-index", "1", "address").strip() == ALICE.pub.hex()
-    k = json.loads(wallet(producer, "keygen"))
+def test_wallet_cli(api):
+    assert wallet(api, "--key-index", "1", "address") == ALICE.pub.hex()
+    k = wallet(api, "keygen")
     assert Key.from_hex(k["private_key"]).pub.hex() == k["pub"]
-    assert json.loads(wallet(producer, "--key-index", "1", "exec", "SELECT 40 + 2"))["result"]["rows"] == [[42]]
-    assert json.loads(wallet(producer, "--key-index", "1", "transfer", k["pub"], "777"))["status"] == "ok"
-    assert json.loads(wallet(producer, "account", k["pub"]))["credits"] == 777
-    assert json.loads(wallet(producer, "--key-index", "1", "log", "--mine"))[-1]["kind"] == "transfer"
+    pending = wallet(api, "--key-index", "1", "--no-wait", "exec", "SELECT 40 + 2")
+    assert pending["status"] == "pending" and pending["dry_run"]["result"]["rows"] == [[42]]
+    with mining(api):
+        assert wallet(api, "--key-index", "1", "exec", "SELECT 6 * 7")["result"]["rows"] == [[42]]
+        assert wallet(api, "--key-index", "1", "transfer", k["pub"], "777")["status"] == "ok"
+    assert wallet(api, "account", k["pub"])["credits"] == 777
+    assert wallet(api, "--key-index", "1", "log", "--mine")[-1]["kind"] == "transfer"
+    assert wallet(api, "tx", pending["tx_hash"])["in"] == "block"
+
+
+# three nodes ----------------------------------------------------------------------------------
+
+def test_nodes_find_each_other(make_node, make_api):
+    a, b, c = nodes(make_node, make_api)
+    settle([a, b, c])
+    for x in (a, b, c):
+        peers = Client(x.url).get("/peers")
+        assert sorted(p["url"] for p in peers) == sorted(y.url for y in (a, b, c) if y is not x)
+    assert {p["node_pub"] for p in Client(a.url).get("/peers")} == {SERVER2.pub.hex(), SERVER3.pub.hex()}
+    assert Client(a.url).status()["peers"] == 2
+
+
+def test_blocks_and_transactions_spread(make_node, make_api):
+    a, b, c = nodes(make_node, make_api)
+    settle([a, b, c])
+    sql = "CREATE TABLE t(x int); INSERT INTO t VALUES (7)"
+    r = Client(c.url, ALICE).exec(sql)
+    assert c.step()["gossiped"] == 1
+    assert Client(b.url).tx_status(r["tx_hash"])["in"] == "pool"
+    b.mine()                                     # b builds the block (its key signs it)
+    tip = settle([a, b, c])
+    for x in (a, b, c):
+        st = Client(x.url).tx_status(r["tx_hash"])
+        assert st["in"] == "block" and st["height"] == 1
+        assert Client(x.url).get("/mempool") == []
+    assert Client(a.url).block(1)["header"]["server_pub"] == SERVER2.pub.hex()
+    assert Client(a.url).account(SERVER2.pub)["credits"] == exec_fee(sql) // 2
+    assert Client(c.url).status()["tip_hash"] == tip
+    # Any node can build the next one, on the same chain.
+    Client(a.url, BOB).transfer(CAROL.pub, 10)
+    c.step()                                     # nothing to gossip from c …
+    a.step()                                     # … a sends Bob's transfer to b and c
+    c.mine()
+    settle([a, b, c])
+    assert Client(b.url).block(2)["header"]["server_pub"] == SERVER3.pub.hex()
+    assert Client(b.url).account(CAROL.pub)["credits"] == 1010
+
+
+def test_partition_heals_by_reorganisation(make_node, make_api):
+    a, b, c = nodes(make_node, make_api)
+    settle([a, b, c])
+    Client(a.url, ALICE).exec("CREATE TABLE t(x int)")
+    a.mine()
+    settle([a, b, c])
+
+    isolate(c, [a, b])
+    bob = Client(c.url, BOB).transfer(CAROL.pub, 1000)        # only c sees it
+    c.mine()                                                  # c: block 2
+    Client(a.url, ALICE).exec("INSERT INTO t VALUES (1)")
+    a.mine()
+    a.step()                                                  # b follows a
+    a.mine()                                                  # a, b: blocks 2 and 3: more work
+    a.step()
+    assert Client(b.url).status()["height"] == 3 and Client(c.url).status()["height"] == 2
+    assert Client(c.url).account(CAROL.pub)["credits"] == 2000
+
+    c.configure(seeds=a.url)
+    out = c.step()                     # pulls a's branch, switches to it, gossips Bob's transfer
+    assert out["reorg"] == {"fork": 1, "undone": 1, "imported": 2, "repooled": 1}
+    assert out["gossiped"] == 1
+    cc = Client(c.url)
+    assert cc.status()["tip_hash"] == Client(a.url).status()["tip_hash"]
+    assert cc.account(CAROL.pub)["credits"] == 1000
+    assert cc.tx_status(bob["tx_hash"])["in"] == "pool"
+    assert Client(a.url).tx_status(bob["tx_hash"])["in"] == "pool"
+    a.mine()                                                  # back in a block, on the one chain
+    settle([a, b, c])
+    for x in (a, b, c):
+        assert Client(x.url).tx_status(bob["tx_hash"])["height"] == 4
+        assert Client(x.url).account(CAROL.pub)["credits"] == 2000
+    assert c.node.q1("SELECT x FROM schema_1.t") == 1
+
+
+def test_messages_across_three_nodes(make_node, make_api):
+    a, b, c = nodes(make_node, make_api)
+    settle([a, b, c])
+    with running(a, b, c), mining(a):
+        alice_a = Client(a.url, ALICE)
+        assert alice_a.exec(install_sql(), wait=True, timeout=60)["status"] == "ok"
+        alice_id = alice_a.account()["id"]
+        body = seal(BOB, ALICE.pub, "hello from b", sent_ms=int(time.time() * 1000))
+        sent = Client(b.url, BOB).exec(send_sql(alice_id, body), wait=True, timeout=60)   # via b, mined on a
+        assert sent["status"] == "ok"
+        alice_c = Client(c.url, ALICE)
+        wait_for(lambda: alice_c.status()["height"] >= sent["height"], timeout=30)
+        q = alice_c.query(fetch_sql())                        # read on c, paid to c
+        assert q["served_by"] == SERVER3.pub.hex() and len(q["result"]["rows"]) == 1
+        m = open_message(ALICE, bytes.fromhex(q["result"]["rows"][0][5][2:]))
+        assert m.text == "hello from b" and m.sender_pub == BOB.pub
+        fee = TEST_CONFIG["min_fee_query"] + len(fetch_sql().encode())
+        # The receipt goes from c's pool to a's miner, and pays c.
+        wait_for(lambda: (Client(b.url).account(SERVER3.pub) or {}).get("credits") == fee, timeout=30)
+
+
+# bad peers ------------------------------------------------------------------------------------
+
+def test_peer_on_another_chain_is_dropped(make_node, make_api):
+    a, = nodes(make_node, make_api, keys=(SERVER,))
+    other = make_node()
+    other.init(genesis(allocations=[(ALICE, 5)]))
+    o = make_api(other, SERVER2)
+    a.configure(seeds=o.url)
+    assert a.step()["peers"] == 0
+    assert a.node.q1("SELECT failures FROM node.peers WHERE url = %s", o.url) == 99
+    assert Client(a.url).get("/peers") == []
+
+
+def test_refused_blocks_are_reported(make_node, make_api):
+    a, b = nodes(make_node, make_api, keys=(SERVER, SERVER2))
+    settle([a, b])
+    Client(a.url, ALICE).exec("CREATE TABLE t(x int); INSERT INTO t VALUES (1)")
+    a.mine()
+    settle([a, b])
+    b.node.su.execute("UPDATE schema_1.t SET x = 2")      # b's state no longer matches the chain
+    a.mine()
+    a.step()                                              # pushed to b, refused there
+    b.step()
+    assert Client(b.url).status()["height"] == 1
+    b.api_node._settings_at = 0
+    err = Client(b.url).status()["sync_error"]
+    assert "block 2" in err and "ledger_hash" in err

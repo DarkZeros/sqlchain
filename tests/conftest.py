@@ -10,6 +10,7 @@ pg_ecdsa_verify and sqlchain_exec extensions installed (`./sqlchain.py build`).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -294,7 +295,8 @@ class Wallet:
 
 
 class Api:
-    """The API daemon of a node, served by uvicorn in a thread on a free port."""
+    """The API daemon of a node, served by uvicorn in a thread on a free port, and its network
+    daemon (stepped by the tests)."""
 
     def __init__(self, node: Node, key: Key | None = None):
         import uvicorn
@@ -306,6 +308,7 @@ class Api:
         self.dsn = f"postgresql://sqlchain_node@127.0.0.1:{node.port}/sqlchain"
         self.chain = Chain(self.dsn, max_size=4)
         self.api_node = ApiNode(self.chain, key)
+        self._net = None
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.server = uvicorn.Server(uvicorn.Config(create_app(self.api_node), host="127.0.0.1",
@@ -314,15 +317,92 @@ class Api:
         self.thread.start()
         wait_for(lambda: self.server.started)
 
-    def net(self, **kw):
-        from sqlchaind.net import NetDaemon
-        return NetDaemon(self.chain, discover_every=kw.pop("discover_every", 0), **kw)
+    def net(self, admin: bool = True, **kw):
+        """The node's network daemon (one per API; discovery and pulls every round)."""
+        if self._net is None:
+            from sqlchaind.checkpoint import Databases
+            from sqlchaind.net import NetDaemon
+            dbs = Databases(self.node.dsn("root", "postgres")) if admin else None
+            kw.setdefault("discover_every", 0)
+            kw.setdefault("pull_every", 0)
+            self._net = NetDaemon(self.chain, dbs, **kw)
+        return self._net
+
+    def step(self) -> dict:
+        """A round of the network daemon; the test connections are reopened after a swap."""
+        out = self.net().step()
+        if out.get("reorg"):
+            self.node.reconnect()
+        return out
+
+    def configure(self, **settings) -> None:
+        self.node.call("configure_node", settings, conn=self.node.su)
+        self.api_node._settings_at = 0
+
+    def mine(self, blocks: int = 1) -> None:
+        """Mine `blocks` blocks on this node's templates (MINER's key)."""
+        from sqlchaind.client import Client
+        from sqlchaind.miner import Miner
+        with Client(self.url) as c:
+            m = Miner(c, MINER.pub, poll=0.2)
+            for _ in range(blocks):
+                if not any(m.mine_one() for _ in range(5)):       # None: replaced or refused
+                    raise AssertionError(f"{self.url} took no block (see the log)")
 
     def stop(self) -> None:
         if self.thread.is_alive():
             self.server.should_exit = True
             self.thread.join(5)
         self.chain.close()
+
+
+@contextlib.contextmanager
+def mining(api: Api, poll: float = 0.05):
+    """A miner on `api` in a thread, for the duration of the block: it mines a block whenever
+    the node's pool is not empty (transactions, or receipts of served queries)."""
+    from sqlchaind.client import Client
+    from sqlchaind.miner import Miner
+    stop = threading.Event()
+
+    def run():
+        with Client(api.url) as c:
+            m = Miner(c, MINER.pub, poll=0.2)
+            while not stop.is_set():
+                try:
+                    if c.get("/mempool"):
+                        m.mine_one()
+                        continue
+                except Exception:
+                    pass
+                stop.wait(poll)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(10)
+
+
+@contextlib.contextmanager
+def running(*apis: Api, interval: float = 0.1):
+    """The network daemons of `apis` running in threads, for the duration of the block."""
+    stop = threading.Event()
+    threads = []
+    for a in apis:
+        d = a.net()
+        d.interval = interval
+        threads.append(threading.Thread(target=d.run, args=(stop,), daemon=True))
+        threads[-1].start()
+    try:
+        yield
+    finally:
+        stop.set()
+        for a in apis:
+            a.net().wake.set()
+        for t in threads:
+            t.join(10)
 
 
 # fixtures -------------------------------------------------------------------------------------

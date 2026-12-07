@@ -10,8 +10,9 @@ parent. The node follows the valid branch with the most chain work (the sum of 2
   the checkpoint from genesis first. The transactions of the undone blocks go back to the pool.
 A block that fails its import is marked invalid, with its descendants, and never tried again.
 
-Only the engine applies blocks to the live database (the network daemon runs it). The API stores
-blocks it is sent, with `add`, and returns.
+The network daemon runs the engine. The API stores the blocks it is sent with `add`, and imports
+at once one that extends the live tip (a miner's block, or a peer's next block); anything else
+waits for the daemon's next round.
 """
 
 from __future__ import annotations
@@ -91,9 +92,10 @@ class Consensus:
             raise invalid("n_entries does not match the entries")
         return h
 
-    def add(self, block: dict, source: str) -> dict:
+    def add(self, block: dict, source: str, apply: bool = False) -> dict:
         """Check a block's header and store it. Returns {"known"} or {"stored", "orphan",
-        "height", "pow_hash"}; raises SQ011 for a bad header."""
+        "invalid", "height", "pow_hash"}; raises SQ011 for a bad header. With `apply`, a block that
+        extends the live tip is imported right away ("imported"); anything else waits for step()."""
         h = self.check_header(block)
         pw = bytes.fromhex(h["pow_hash"])
         if self.chain.value("SELECT EXISTS (SELECT 1 FROM node.block_store WHERE pow_hash = %s) "
@@ -108,10 +110,30 @@ class Consensus:
             "invalid, source) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             pw, bytes.fromhex(h["prev_hash"]), h["height"], h["difficulty"], work,
             Jsonb({"header": h, "entries": block["entries"]}), bad, source)
+        out = {"stored": True, "orphan": work is None, "invalid": bad, "height": h["height"],
+               "pow_hash": h["pow_hash"]}
         if work is not None:
             self.link(pw)
-        return {"stored": True, "orphan": work is None, "invalid": bad, "height": h["height"],
-                "pow_hash": h["pow_hash"]}
+            if apply and bad is None and self.parent_is_tip(bytes.fromhex(h["prev_hash"])):
+                out["imported"] = self.import_now(pw, {"header": h, "entries": block["entries"]}, out)
+        return out
+
+    def parent_is_tip(self, prev: bytes) -> bool:
+        return bool(self.chain.value("SELECT pow_hash = %s FROM sqlchain.blocks ORDER BY height DESC LIMIT 1", prev))
+
+    def import_now(self, pw: bytes, block: dict, out: dict) -> bool:
+        """import_block on the live database; False if it must wait (the tip moved, or the
+        database is being swapped: step() will import it)."""
+        try:
+            self.chain.call("import_block", block)
+            return True
+        except ChainError as e:
+            if e.code == "SQ011":
+                self.mark_invalid(pw, e.message)
+                out["invalid"] = e.message
+            elif e.code != "SQ012":
+                log.warning("block %s stored, not imported yet: %s", pw.hex()[:16], e)
+            return False
 
     def parent(self, prev: bytes) -> dict | None:
         """{height, chain_work, invalid} of a block by pow_hash, stored or on the live chain;
@@ -236,6 +258,8 @@ class Consensus:
             try:
                 self.chain.call("import_block", self.stored(pw))
             except ChainError as e:
+                if e.code == "SQ012":               # the API imported it (or another) meanwhile
+                    break
                 if e.code != "SQ011":
                     raise
                 self.mark_invalid(pw, e.message)

@@ -1,8 +1,9 @@
 """Client for a node's API: builds, signs and sends transactions, reads the chain.
 
     c = Client("http://127.0.0.1:8400", Key.from_mnemonic(index=1))
-    c.exec("CREATE TABLE notes(body text)")
-    c.query("SELECT * FROM notes")          # paid read, served by this node
+    c.exec("CREATE TABLE notes(body text)")             # pooled: {"status": "pending", "dry_run"}
+    c.exec("INSERT INTO notes VALUES ('hi')", wait=True)  # … until a block includes it
+    c.query("SELECT * FROM notes")          # paid read, served by this node at once
     c.read("SELECT count(*) FROM ledger")   # free read, if the node allows it
     c.transfer(other_pub, 1000)
 """
@@ -10,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 import httpx
@@ -119,7 +121,9 @@ class Client:
         if kind == "query":
             st = self.status()
             kw.setdefault("ref_height", st["open_height"])
-            if "fee_to" not in kw and st.get("node_pub"):
+            if "fee_to" not in kw:
+                if not st.get("node_pub"):
+                    raise ApiError(503, "SQ008", "this node has no node_pub: it serves no queries")
                 kw["fee_to"] = bytes.fromhex(st["node_pub"])     # paid to the node that serves it
             if nonce is None:
                 nonce = int.from_bytes(os.urandom(7), "big")   # any unused value
@@ -130,26 +134,55 @@ class Client:
                 kw[k] = unhex(kw[k])
         return Tx(kind, acc["id"], nonce, fee, payload, **kw).sign(self.key, self.chain_id)
 
-    def send(self, tx: Tx) -> dict:
+    def send(self, tx: Tx, wait: bool = False, timeout: float = 120.0) -> dict:
+        """POST /tx. An exec or transfer is pending until a block includes it; with `wait`, this
+        returns then: {"status", "error", "height", "seq", "tx_hash", "result"}, where `result`
+        is the dry run's (the rows as the node computed them when it was sent)."""
         r = self.post("/tx", tx.to_json())
-        if tx.kind != "query":
-            self._next_nonce = max(self._next_nonce or 0, tx.nonce + 1)
-        return r
+        if tx.kind == "query":
+            return r
+        self._next_nonce = max(self._next_nonce or 0, tx.nonce + 1)
+        if not wait:
+            return r
+        e = self.wait(r["tx_hash"], timeout)
+        out = {k: e[k] for k in ("status", "error", "height", "seq", "tx_hash") if k in e}
+        if e["status"] == "ok" and "result" in r.get("dry_run", {}):
+            out["result"] = r["dry_run"]["result"]
+        return out
 
-    def exec(self, sql: str, **kw) -> dict:
-        return self.send(self.build("exec", sql, **kw))
+    def wait(self, tx_hash: str, timeout: float = 120.0, confirmations: int = 1, poll: float = 0.5) -> dict:
+        """The log entry of a transaction once it has `confirmations`. Raises ApiError if the
+        node dropped it (never valid, timed out where a block was built, or replaced)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                st = self.tx_status(tx_hash)
+            except ApiError as e:
+                if e.code == "not_found":
+                    raise ApiError(410, "dropped", f"transaction {tx_hash} is neither in a block nor "
+                                                   "in the pool: it will not be included") from None
+                raise
+            if st["in"] == "block" and st["confirmations"] >= confirmations:
+                return st["entry"]
+            if time.monotonic() > deadline:
+                raise ApiError(504, "timeout", f"transaction {tx_hash} is not in a block after {timeout:.0f} s")
+            time.sleep(poll)
+
+    def exec(self, sql: str, wait: bool = False, timeout: float = 120.0, **kw) -> dict:
+        return self.send(self.build("exec", sql, **kw), wait, timeout)
 
     def query(self, sql: str, **kw) -> dict:
         return self.send(self.build("query", sql, **kw))
 
-    def transfer(self, to: bytes | str, amount: int, **kw) -> dict:
+    def transfer(self, to: bytes | str, amount: int, wait: bool = False, timeout: float = 120.0,
+                 **kw) -> dict:
         to_pub = unhex(to) if isinstance(to, str) else to
-        return self.send(self.build("transfer", to_pub=to_pub, amount=amount, **kw))
+        return self.send(self.build("transfer", to_pub=to_pub, amount=amount, **kw), wait, timeout)
 
     # mining ----------------------------------------------------------------------------------
 
-    def template(self) -> dict:
-        return self.get("/mining/template")
+    def template(self, miner_pub: bytes) -> dict:
+        return self.get("/mining/template", miner_pub=miner_pub.hex())
 
-    def submit_block(self, height: int, miner_pub: bytes, nonce: int) -> dict:
-        return self.post("/mining/submit", {"height": height, "miner_pub": miner_pub.hex(), "nonce": nonce})
+    def submit_block(self, block_hash: str, nonce: int) -> dict:
+        return self.post("/mining/submit", {"block_hash": block_hash, "nonce": nonce})
