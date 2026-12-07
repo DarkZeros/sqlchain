@@ -17,7 +17,7 @@ Node N keeps its PostgreSQL data in postgres_data (N = 0) or postgres_data_N, li
 127.0.0.1:5400+N, serves its API on 127.0.0.1:8400+N, and keeps its key, logs and pid files in
 run/nodeN/. The port bases can be changed with SQLCHAIN_PG_PORT_BASE and SQLCHAIN_API_PORT_BASE,
 and the API's address with SQLCHAIN_API_HOST (e.g. 0.0.0.0 to serve other machines).
-Every node of a chain must run the same PostgreSQL build (docs/ARCHITECTURE.md §8).
+Every node of a chain must run the same PostgreSQL build (docs/ARCHITECTURE.md §9).
 """
 
 from __future__ import annotations

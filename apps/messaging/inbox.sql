@@ -13,12 +13,13 @@
 --   inbox_info()   for everyone: version, open or not, maximum body size
 --
 -- Why a function and not `GRANT INSERT ON inbox TO PUBLIC`: a statement on someone else's table
--- fires that table's triggers with the privileges of the account that runs the statement, so an
--- inbox owner could make every sender run code as the sender. send() is SECURITY DEFINER: it
--- runs as the owner, and so do any triggers. The sender is sqlchain.tx_account(), the account
--- that signed the transaction, which no function in between can change.
+-- fires that table's triggers with the privileges of the account that runs the statement. The
+-- sandbox refuses such triggers (docs/ARCHITECTURE.md §5), so the owner could add none. send() is
+-- SECURITY DEFINER: it runs as the owner, and so do any triggers. The sender is
+-- sqlchain.tx_account(), the account that signed the transaction, which no function in between
+-- can change.
 --
--- Bodies should be ciphertext (docs/ANDROID.md §5): every node operator can read every table.
+-- Bodies are ciphertext (docs/MESSAGING.md §2): every node operator can read every table.
 -- The owner pays rent for the stored messages, so the app deletes them once it has them.
 
 CREATE TABLE inbox_config (

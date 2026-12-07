@@ -1,345 +1,411 @@
 # SQLChain architecture
 
-This document describes the **target design** of a single SQLChain node and how it differs from the
-code today. Multi-node sync is in [NETWORK.md](NETWORK.md), the messaging app in
-[ANDROID.md](ANDROID.md), and the work items in [../TASKS.md](../TASKS.md) (referenced as `Txx`).
-
-Markers: **[done]** implemented and verified, **[partial]** exists but has known problems,
-**[proposed]** not implemented.
+How one SQLChain node works, as implemented in v1. Several nodes are covered in
+[NETWORK.md](NETWORK.md), the messaging app in [ANDROID.md](ANDROID.md), and open work in
+[../TASKS.md](../TASKS.md) (referenced as `Txx`). The code is the reference: `db/*.sql`,
+`ext/sqlchain_exec/src/lib.rs` and `sqlchaind/`.
 
 ---
 
 ## 1. Principles
 
-1. **PostgreSQL is the node.** Chain rules, ledger, execution and block validation live in SQL
-   (plus small extensions). Any process around it (miner, API daemon, peer sync) is thin and holds no consensus state.
+1. **PostgreSQL is the node.** Chain rules, ledger, execution and block validation are SQL
+   functions, plus two small extensions. The daemons around the database (API, network, miner) hold
+   no consensus state. They only move JSON between the database and the network.
 2. **Accounts are database roles.** Postgres's own permission system (`GRANT`, row-level security,
    `SECURITY DEFINER` functions) is the permission model between users.
-3. **Everything that changes state is a signed, ordered, replayable log entry.** Another node must be
-   able to replay the log and end up with the same state.
-4. **Users pay for what they use:** a fee per transaction and rent per byte stored per block.
+3. **Everything that changes state is a signed, ordered, replayable log entry.** A follower replays
+   the log and must reach the same state, byte for byte. If it does not, it stops.
+4. **Users pay for what they use:** a fee per transaction and rent per KiB stored per block.
 
 ---
 
-## 2. Accounts, roles and schemas
+## 2. Processes and database roles
 
-| Object | Purpose | Status |
+```text
+ wallet / app ──HTTP──▶ API daemon ──────────▶ PostgreSQL
+ miner ───────HTTP──▶   (sqlchaind/api.py)      ├ sqlchain.*   consensus: chain_state, ledger,
+                                                │              tx_log, blocks + functions
+ peers ◀──────HTTP──▶ network daemon ─────────▶ ├ node.*       local: settings, mempool, peers
+                      (sqlchaind/net.py)        ├ schema_<id>  account data
+                                                └ extensions: pg_ecdsa_verify, sqlchain_exec
+```
+
+| Database role | Who | Can |
 |---|---|---|
-| `ledger(id, credits, nonce, pub)` | One row per account. `pub` is a 33-byte compressed secp256k1 key. `id` never gets reused (`BIGSERIAL`). | [done] |
-| `role_<id>` | Postgres role the account's SQL runs as. Created by `ledger_insert_trigger`. | [done] |
-| `schema_<id>` | Schema owned by `role_<id>`; the only place the account can create objects. | [done] |
-| Account deletion | When `credits` hits 0: `DROP OWNED BY role_<id> CASCADE`, `DROP ROLE`, delete the ledger row. | [partial] |
+| superuser (`root`) | the operator, `sqlchain.py` | everything; owns every chain function |
+| `sqlchain_node` | the daemons | call the entry points (`submit_tx`, `get_block_template`, `import_block`, …); read and write `node.*`; read the whole log |
+| `anonymous` | free reads | read-only, 5 s statement timeout; chain tables, and what accounts grant to `PUBLIC` |
+| `role_<id>` | account SQL, only inside `sqlchain_exec.run` | its own schema; what other accounts grant it; public chain state |
 
-Users share data with plain Postgres grants, run as a signed transaction by the owner:
+Entry points are `SECURITY DEFINER` functions owned by the superuser. Each starts with
+`sqlchain.entry_guard(role)`, which refuses three cases:
+- a call from inside account SQL;
+- a transaction isolation level other than `READ COMMITTED`;
+- the wrong node role, for example `submit_tx` on a follower.
 
-```sql
-GRANT USAGE ON SCHEMA schema_1 TO role_2;
-GRANT SELECT ON schema_1.prices TO role_2;      -- or TO PUBLIC
-```
-
-Since `public` no longer grants `CREATE` to everyone (Postgres 15+), accounts cannot create objects
-outside their own schema.
-
-**Contracts come for free.** A `SECURITY DEFINER` function that `role_2` creates in `schema_2` and grants
-to others runs with `role_2`'s rights. That is a user-published contract that can enforce rules on
-`role_2`'s own tables (an escrow, a mailbox with a size limit, a vote).
-
-**Proposed changes**
-
-- Move system objects (`ledger`, `blockchain`, functions) into a `sqlchain` schema owned by a
-  non-superuser `chain_admin` role that has `CREATEROLE`. (T14)
-- `REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sqlchain FROM PUBLIC` plus matching
-  `ALTER DEFAULT PRIVILEGES`, then grant only the public API. Today every function, `close_block` and
-  `process_storage_costs` included, can be executed by `anonymous` and every `role_<id>`. (T14)
-- `GRANT SELECT ON sqlchain.ledger, sqlchain.blockchain TO PUBLIC`: chain data is public anyway, and
-  accounts need to look up each other's public keys. (T14)
-- `REVOKE TEMP ON DATABASE sqlchain FROM PUBLIC`. (T13)
+All of them take `sqlchain.chain_lock()` (a transaction-level advisory lock) before they append to the
+log or seal a block. Log order is therefore execution order.
 
 ---
 
-## 3. Transactions
+## 3. Accounts
 
-### 3.1 Entry point
+| Object | Purpose |
+|---|---|
+| `sqlchain.ledger` row | `id`, `pub` (33-byte compressed secp256k1 key), `credits`, `nonce`, `storage_bytes`, `rent_per_block`, `rent_paid_height`, `state_hash`, `created_height`, `expires_at` (generated) |
+| `role_<id>` | `NOLOGIN` role that the account's SQL runs as |
+| `schema_<id>` | owned by `role_<id>`, and its `search_path` |
 
-```sql
-submit_transaction(acc_id, tx_type, sql, nonce, fee, signature)   -- [partial]
+There is no "create account" transaction. `sqlchain.credit(pub, amount)` creates the account the
+first time credits arrive at a public key: through a `transfer`, a coinbase, a fee or a genesis
+allocation. Ids are assigned in log order (`chain_state.next_account_id`), so they are the same on
+every node.
+
+An account deletes itself by running out of credits for rent (§8). `DROP OWNED BY role_<id> CASCADE`
+then removes everything it owns, including objects of other accounts that depend on them.
+
+**Contracts come for free.** A `SECURITY DEFINER` function that `role_2` creates and grants to others
+runs with `role_2`'s rights. Inside it, `current_user` is `role_2`, so `sqlchain.tx_account()` exists to
+say which account signed the running transaction. A mailbox can therefore record the real sender.
+
+---
+
+## 4. Transactions
+
+### 4.1 Format
+
+A transaction is JSON, sent to `POST /tx`:
+
+```json
+{"kind": "exec", "acc_id": 7, "nonce": 3, "fee": 1100, "ref_height": 0,
+ "fee_to": "<33-byte hex>", "to_pub": "<33-byte hex>", "amount": 0,
+ "payload": "INSERT INTO notes(body) VALUES ('hi')", "signature": "<64-byte hex r‖s>"}
 ```
 
-Steps today, in `db/04_functions_public.sql`:
+| Kind | Effect | Nonce | Fee goes to |
+|---|---|---|---|
+| `exec` | runs `payload` as `role_<acc_id>`; changes state; a failure is logged as `error` and still pays | strict: last + 1 | the producer |
+| `query` | runs `payload` read-only and returns rows; only the receipt is logged | any unused number; valid while the open height is within `query_window` blocks after `ref_height` | `fee_to`: the node that served it (zeros = the producer) |
+| `transfer` | moves `amount` to `to_pub`, creating that account if needed | strict | the producer |
 
-1. Lock the account row and check `nonce > ledger.nonce`. **[done]** Replays are rejected.
-2. Verify the ECDSA signature with `ecdsa_verify.ecdsa_verify(..., 'sha256', 'secp256k1')`.
-   **[broken]** A failure only raises a `NOTICE`, so forged transactions execute. (T10)
-3. Store the new nonce and append the transaction to `block_transactions_<open block>`.
-4. If `credits < fee`, set credits to 0 and stop; otherwise deduct the fee.
-5. `SET LOCAL ROLE role_<id>` and run the SQL inside a `BEGIN … EXCEPTION` block, so a failing
-   statement is rolled back but the fee stays charged. **[broken]** The SQL can escape the role, see §4.
+Two more kinds appear only in the log. `genesis` entries hold the config and the allocations of
+block 0. `coinbase` entries hold the block rewards (§7.5).
 
-### 3.2 Transaction types
+### 4.2 Signed message
 
-| Type | Meaning | Status |
+`sqlchain.tx_message()` in SQL and `sqlchaind/tx.py` in Python build the same bytes:
+
+```text
+msg = 'SQLCHAIN/tx/v1' ‖ chain_id (32) ‖ kind (1: exec 1, query 2, transfer 3)
+    ‖ int8(acc_id) ‖ int8(nonce) ‖ int8(fee) ‖ int8(ref_height)
+    ‖ fee_to (33) ‖ to_pub (33) ‖ int8(amount) ‖ sha256(utf8(payload))
+signature = secp256k1 ECDSA over sha256(msg), 64 bytes r‖s     (checked by pg_ecdsa_verify)
+tx_hash   = sha256(msg)
+```
+
+Integers are 8-byte big-endian (`int8send`). Absent keys are 33 zero bytes. The `chain_id` stops a
+signature from one chain being replayed on another.
+
+### 4.3 Checks, fees and nonces
+
+`sqlchain.check_tx` rejects, before anything runs:
+- duplicates (the same `tx_hash` is already in the log);
+- unknown accounts and bad signatures;
+- used nonces, and nonces ahead of the next one (those are pooled, §4.5);
+- queries outside their window;
+- fees below the minimum;
+- senders without enough spendable credits.
+
+```text
+minimum fee = min_fee_<kind> + fee_per_byte × octet_length(payload)
+spendable   = credits − rent due up to the last sealed block
+```
+
+A rejected transaction leaves no trace. An executed one pays its fee even if its SQL fails.
+
+### 4.4 Results
+
+`submit_tx` returns:
+
+```json
+{"status": "ok", "seq": 14, "height": 6, "tx_hash": "…",
+ "result": {"columns": ["id", "at"], "rows": [[1, "2026-12-07 12:21:02.961+00"]],
+            "rows_affected": 1, "truncated": false}}
+```
+
+The result describes the last statement of the payload. Numbers, booleans and JSON keep their JSON
+types; other values are in their text form. At most `max_result_rows` rows are returned. On failure,
+`"status": "error"` and `"error"` holds the message. Only the status goes into the log, not the rows.
+
+### 4.5 Errors
+
+Rejections are raised with SQLSTATE class `SQ`. The API maps each code to an HTTP status and returns
+`{"error": {"code", "message"}}`.
+
+| Code | Meaning | HTTP |
 |---|---|---|
-| `batch` → rename `exec` | SQL that changes state. Recorded in the chain. | [partial] |
-| `select` → rename `query` | Read-only query whose rows go back to the caller. | [partial] |
-| `transfer` | Move credits to a public key; creates the account if needed. | [proposed] (T19) |
+| SQ001 | malformed transaction | 400 |
+| SQ002 | bad signature | 400 |
+| SQ003 | unknown account | 404 |
+| SQ004 | stale: nonce already used, query window passed | 409 |
+| SQ005 | nonce ahead: pooled until its turn (`POST /tx` answers 202 `pooled`) | 202 |
+| SQ006 | fee too low | 402 |
+| SQ007 | not enough credits | 402 |
+| SQ008 | not allowed on this node (role, free reads off, pruned) | 403 (410 for pruned blocks) |
+| SQ009 | duplicate transaction | 409 |
+| SQ010 | bad block submission | 422 |
+| SQ011 | consensus mismatch (follower import) | 409 |
 
-`transfer_credits()` cannot work as written: it matches role names against `'role_s%'`, which never
-matches `role_<id>`; it reads `CURRENT_USER`, which inside `SECURITY DEFINER` is the function owner,
-not the caller; and it updates a `last_activity` column that no longer exists. A native `transfer`
-type avoids the caller-identity problem, because `submit_transaction` already knows the
-authenticated account.
+Also: `57014` (timeout) gives 408, a database that is unreachable gives 503, and other `42xxx` errors give 400.
 
-**Reads should not be on-chain** (decision D3). Recording every `SELECT` in the chain makes every
-other node replay it for nothing, and a messaging app polls a lot. Proposal: a `query` request is
-signed over `(acc_id, timestamp, sql)`, runs in a `READ ONLY` transaction as `role_<id>`, is never
-written to the log, and is rate-limited (or billed off-chain) by the node.
+### 4.6 Reads
 
-### 3.3 Signed message format
+Reading costs the node work, so by default it is paid (decision D3):
 
-Today the signature covers the text concatenation `acc_id || nonce || type || fee || sql`. That is
-ambiguous: `fee=10, sql='SELECT 1'` and `fee=1, sql='0SELECT 1'` produce the same bytes. A relaying
-node could rewrite a pending transaction into one that fails, which still burns the nonce and fee.
-There is also no chain id, so a signature from a test chain is valid on any other chain. (T15)
+- **Paid query** (`kind: query`): signed, and paid to the node that serves it. The client sets
+  `fee_to` to that node's `node_pub`, from `/status`. A follower serves it on its own state
+  (`sqlchain.serve_query`) and keeps the receipt in its pool. The receipt reaches the producer, which logs it
+  without running it again, and the fee then moves to the follower in every node's ledger.
+- **Free read** (`POST /read`, `sqlchain.free_read`): unsigned read-only SQL as `anonymous`, if the
+  node operator allows it (`free_reads` setting, `--free-reads` in `sqlchain.py`). A node may also
+  let `anonymous` connect to PostgreSQL directly.
 
-Proposed fixed-width layout, which can be computed with built-in functions (no `pgcrypto` needed):
+---
+
+## 5. The sandbox: `sqlchain_exec`
+
+Untrusted SQL cannot run under a plain `SET ROLE`, because `RESET ROLE` returns to the session user.
+`sqlchain_exec.run(role, account_id, search_path, sql, read_only, timeout_ms, max_rows, now_ms)` is a
+pgrx function that does the following:
+
+- **Switches identity** with `SetUserIdAndSecContext(role, SECURITY_LOCAL_USERID_CHANGE |
+  SECURITY_RESTRICTED_OPERATION)`. Postgres uses the same mechanism to run index expressions as the
+  table owner. Inside it, Postgres itself refuses `SET ROLE`, `RESET ROLE`,
+  `SET SESSION AUTHORIZATION`, temporary tables, `LISTEN`, `PREPARE`, `DISCARD` and `WITH HOLD` cursors.
+- **Opens a GUC nest level**, so any `SET` in the SQL is undone afterwards. It also fixes the settings
+  that change results: `TimeZone=UTC`, `DateStyle`, `IntervalStyle`, `extra_float_digits`,
+  `bytea_output`, `lc_*=C`, `jit=off`, no parallel workers, and others.
+- **Runs the SQL through SPI** in an atomic context, so `COMMIT` and `ROLLBACK` are impossible. It returns
+  the last statement's result as JSON (§4.4).
+- **Cancels the SQL** after `timeout_ms` (`tx_timeout_ms` from genesis). On the producer, a timeout is
+  an `error` outcome. Followers replay with a 10× longer limit, so a slower machine does not
+  diverge.
+- **Fixes the clock.** `now()`, `CURRENT_TIMESTAMP` and `'now'::timestamptz` return `now_ms`, the
+  timestamp recorded in the log entry.
+- **Resets sequence caches** before and after, so `currval()` and `lastval()` see only the same transaction.
+- **Runs another account's code only as its owner.** In plain Postgres, a function runs with the
+  privileges of whoever calls it. So do the triggers, column defaults, views and row-level security
+  policies that call functions. On a chain, one account could then make another run code with the
+  victim's privileges, for example a trigger on a table the victim inserts into. Inside the sandbox
+  (`fmgr_hook`, the hook sepgsql uses), a function owned by another, non-superuser account runs only
+  in two cases:
+  - it is `SECURITY DEFINER`;
+  - its owner is the current user, as inside the owner's own `SECURITY DEFINER` code.
+
+  Anything else is refused: "function … belongs to another account and is not SECURITY DEFINER".
+  Postgres does not inline functions that the hook covers, so inlined SQL functions are checked too.
+  Shared code is therefore written as `SECURITY DEFINER` with a fixed `search_path`
+  (`apps/messaging/inbox.sql` is an example).
+- For state-changing SQL, installs a **post-parse-analysis hook** that rejects values that differ
+  between nodes:
+  - system columns (`xmin`, `ctid`, …);
+  - OID, xid and LSN typed values (except the regclass constant in `nextval('seq')`);
+  - whole-row references to catalogs;
+  - `session_user` and `current_catalog`.
+
+The caller runs `run()` inside a PL/pgSQL `BEGIN … EXCEPTION` block. An error therefore rolls back the
+SQL's changes and restores the identity, while the fee and the log entry stay.
+
+Around it, in SQL (`db/90_permissions.sql`):
+- **Revoked from `PUBLIC`:**
+  - volatile and node-local functions: `random()`, `clock_timestamp()`, `pg_sleep()`, advisory
+    locks, large objects, `current_setting()`, `txid_current()`, relation sizes, statistics, …;
+  - catalog views that differ between nodes: `pg_settings`, `pg_stat_*`, `pg_roles`, …;
+  - the physical columns of `pg_class`.
+- **DDL guards (event triggers):**
+  - no `CREATE RULE`, schemas, extensions, publications or subscriptions from account SQL;
+  - no unlogged tables;
+  - sequences must use `CACHE 1`.
+- **Public chain state for account SQL:** `chain_state`, `ledger` and the header columns of `blocks`.
+  The log, the signatures and the miner fields are not included, because they can differ between
+  nodes at the same log position (pruning, and the time a block is imported).
+
+---
+
+## 6. The log
+
+`sqlchain.tx_log` holds every entry of every block, in execution order (`seq`). Each entry carries:
+- what was signed: kind, account, nonce, fee, `ref_height`, `fee_to`, `to_pub`, amount, payload,
+  signature;
+- the timestamp the SQL saw (`ts`);
+- the outcome (`status`, `error`);
+- who received the fee (`fee_acc`);
+- `entry_hash`:
 
 ```text
-msg = 'SQLCHAIN/tx/v1'            -- domain tag, UTF-8
-   || chain_id                    -- 32 bytes: hash of the genesis block
-   || int8send(acc_id)            -- 8 bytes, big-endian
-   || int8send(nonce)             -- 8 bytes
-   || tx_type                     -- 1 byte
-   || int8send(fee)               -- 8 bytes
-   || sha256(convert_to(sql, 'UTF8'))   -- 32 bytes
-signature = secp256k1 ECDSA over sha256(msg), 64 bytes r‖s
+entry_hash = sha256('SQLCHAIN/entry/v1' ‖ int8(seq) ‖ int8(ts) ‖ tx_hash ‖ ok (1 byte) ‖ int8(fee_acc))
+tx_root    = h_n, where h_0 = 32 zero bytes and h_i = sha256(h_{i−1} ‖ entry_hash_i)
 ```
 
-`crypto.py` must produce the same bytes. Add shared test vectors.
-
-### 3.4 Results
-
-`submit_transaction` returns `SETOF RECORD`, so the caller must know the column types in advance
-(`SELECT * FROM submit_transaction(...) AS t(body text)`). That is the unfinished "record returning" work. Proposal: return `jsonb`, e.g. `SELECT jsonb_agg(to_jsonb(t)) FROM (<sql>) t`
-for queries, plus a status object `{ "seq", "status", "sqlstate", "error" }` for every transaction. (T17, T18)
-
-Note that `SET LOCAL client_min_messages = WARNING` currently hides the "Transaction SQL failed"
-notice, so callers never learn that their SQL failed.
+Timestamps never decrease. `chain_state` keeps the open height, the last `seq` and `ts`, and the
+open block's running `tx_root`.
 
 ---
 
-## 4. Running untrusted SQL safely  ⚠️
+## 7. Blocks and mining
 
-This is the most important open problem.
-
-### 4.1 Why the current approach cannot be secured
-
-`SET LOCAL ROLE role_<id>` followed by `EXECUTE user_sql` is reversible by the user's SQL:
-
-- `RESET ROLE`, `SET ROLE NONE` and `SELECT set_config('role', 'none', true)` go back to the
-  **session user**, which is `root` (a superuser) when connecting with `sqlchain.py`'s settings.
-  Verified: a signed `batch` transaction `RESET ROLE; UPDATE public.ledger SET credits = 123456789`
-  succeeded.
-- With a superuser session, `SET SESSION AUTHORIZATION` is also available.
-- Plain `SET` changes outlive the transaction. Verified: a user's `SET statement_timeout = '1ms'`
-  stayed on the connection for the next caller.
-
-The obvious fix, making `submit_transaction` `SECURITY DEFINER` so `anonymous` can call it, is
-impossible: Postgres rejects `SET ROLE` inside security-definer functions
-(`cannot set parameter "role" within security-definer function`, verified). This is also why
-`anonymous` cannot use `submit_transaction` today: it lacks `UPDATE` on `ledger`, which the
-`SELECT … FOR UPDATE` needs.
-
-### 4.2 Option A (recommended): restricted execution in an extension
-
-Add a small pgrx function, e.g. `sqlchain_exec(role regrole, sql text) RETURNS jsonb`, that:
-
-1. switches identity with `SetUserIdAndSecContext(role, SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION)`.
-   Postgres uses the same mechanism to run index expressions and
-   `REFRESH MATERIALIZED VIEW` as the owner. Inside it, Postgres refuses `SET ROLE`,
-   `SET SESSION AUTHORIZATION` and temporary tables;
-2. opens a new GUC nest level so any `SET` the user's SQL does is rolled back afterwards;
-3. runs the SQL through SPI inside a subtransaction, captures the result as `jsonb`, and restores identity.
-
-`submit_transaction` then becomes `SECURITY DEFINER` (owned by `chain_admin`), `anonymous` gets
-`EXECUTE` on it and nothing else, and the session user no longer matters. The project already builds
-a pgrx extension, so the toolchain is in place. (T11)
-
-### 4.3 Option B: connect as the account
-
-The node daemon opens the database connection **as** `role_<id>` (login allowed only over a local
-socket the daemon controls), so `RESET ROLE` lands back on the account itself. Bookkeeping (signature, nonce, fee,
-log) runs in `SECURITY DEFINER` helpers; the user's SQL runs inside a PL/pgSQL wrapper so it cannot
-issue `COMMIT`/`ROLLBACK`. This works in pure SQL, but needs one connection per active account and a
-daemon in front of every client.
-
-### 4.4 Needed with either option
-
-- A `statement_timeout` (or similar budget) per transaction, so `pg_sleep()` or a huge cross join cannot stall
-  the node. The outcome (success or timeout) must be **recorded** so other nodes do not need to
-  reproduce timing. (T23)
-- Reset session state between transactions (GUCs, `search_path`), with no `TEMP`, and no `LISTEN` or
-  prepared statements left over. (T13)
-- Keep untrusted languages (`plpython3u`, enabled in `00_config.sql` for testing) out of a production database.
-
----
-
-## 5. Ordering: one transaction log
-
-**Today:** each block has its own table `block_transactions_<n>`. Rows get a `txid` at insert time,
-and concurrent submissions are not serialized, so the recorded order can differ from the order in
-which transactions actually saw each other's effects. A 10 s block time also produces 8,640 tables a day.
-
-**Proposed** (T16, T21):
-
-```sql
-CREATE TABLE sqlchain.tx_log (
-  seq        bigint PRIMARY KEY,      -- global execution order
-  height     bigint NOT NULL,         -- block it belongs to
-  kind       tx_kind NOT NULL,        -- exec | transfer | coinbase | rent | genesis
-  acc_id     bigint,
-  nonce      bigint,
-  fee        bigint,
-  payload    text,                    -- SQL, or transfer target/amount
-  signature  bytea,
-  status     tx_status NOT NULL,      -- ok | sql_error | no_funds | timeout
-  sqlstate   text,
-  error      text
-) PARTITION BY RANGE (height);
-```
-
-Every write path takes `pg_advisory_xact_lock(<chain lock>)` before assigning `seq` and executing, so
-the log order is the execution order. Replaying `tx_log` in `seq` order on an empty genesis database
-must reproduce the node's state.
-
----
-
-## 6. Blocks and mining
-
-### 6.1 Lifecycle
+### 7.1 Lifecycle
 
 ```text
- clients ──tx──▶ [open block n]  executes immediately, appends to tx_log
-                       │
- miner ──get_block_template()──▶ seal block n: apply rent, compute tx_root, ledger_hash, header
-                       │         new transactions now go to block n+1
- miner: search nonce   │
- miner ──submit_block(n, miner_pub, nonce)──▶ verify PoW, insert into blockchain,
-                                              credit reward (coinbase entry in tx_log)
+ clients ──tx──▶ open block n: each transaction executes at once and is logged
+ miner ──GET /mining/template──▶ seal block n (rent, account hashes, ledger_hash, header)
+                                 the API signs it with the producer key; new entries go to n+1
+ miner: search for a nonce
+ miner ──POST /mining/submit──▶ check the signature and proof of work, store miner_pub and nonce,
+                                 log the coinbase entries (in block n+1)
 ```
 
-Only one sealed block waits for proof of work at a time; clients are never blocked by mining.
+Only one sealed block waits for proof of work at a time (unique index `blocks_one_unmined`).
+Clients never wait for mining.
 
-### 6.2 Hashes [proposed] (T30, T33)
+### 7.2 Sealing (`sqlchain.seal_block`, shared by producer, followers and genesis)
+
+1. Delete accounts whose `expires_at` is before this block (§8).
+2. Recompute every account's logical size and content hash (`sqlchain.account_state`). Where they
+   changed, charge rent up to this block at the old rate, then set the new rate.
+3. Write the header:
 
 ```text
-tx_root     = h_k, where h_0 = 32 zero bytes, h_i = sha256(h_{i-1} || sha256(entry_i))
-              over the block's tx_log entries in seq order
-              (a Merkle tree instead would allow inclusion proofs for light clients such as the app)
-block_hash  = sha256('SQLCHAIN/block/v1' || int8send(height) || prev_hash || tx_root
-                     || int8send(timestamp) || int4send(difficulty_bits))
-ledger_hash = sha256 over ledger rows in id order, binary-encoded (the state after the block)
-pow_hash    = sha256(block_hash || ledger_hash || miner_pub || int8send(nonce))
-valid       = leading_zero_bits(pow_hash) >= difficulty_bits
-prev_hash(n+1) = pow_hash(n)
+block_hash  = sha256('SQLCHAIN/block/v1' ‖ int8(height) ‖ prev_hash ‖ tx_root ‖ int8(ts) ‖ int4(difficulty))
+ledger_hash = sha256 over the ledger rows in id order, each
+              sha256(int8 id ‖ pub ‖ int8 credits ‖ int8 nonce ‖ int8 storage_bytes
+                     ‖ int8 rent_per_block ‖ int8 rent_paid_height ‖ state_hash)
+prev_hash   = pow_hash of the previous block (zeros for block 0)
 ```
 
-`pow_hash` is exactly what `miner.py` computes today (`block_hash ‖ ledger_hash ‖ pub ‖ nonce`, nonce
-as 8 big-endian bytes), so the miner does not change. Two things the current schema lacks:
+`state_hash` covers each account's tables (rows in text form, sorted bytewise) and functions. The
+`ledger_hash` therefore commits to all account data, not just balances.
 
-- **`prev_hash`**: the `blockchain` table has no link to the previous block, so the blocks do not form a chain.
-- **`timestamp` and `difficulty`**: without them, difficulty cannot be adjusted or checked.
+### 7.3 Producer signature
 
-Verification in SQL needs only built-ins: `sha256(bytea)` (Postgres 11+) and `int8send()`. The
-`pgcrypto` extension that `00_config.sql` asks for is not needed. It is also never installed, which is
-why `--setup` fails.
-
-### 6.3 Functions [proposed] (T31, T32)
-
-```sql
-get_block_template() RETURNS (height, block_hash, ledger_hash, difficulty_bits)
-submit_block(height bigint, miner_pub bytea, nonce bigint) RETURNS (ok boolean, reason text)
-```
-
-`submit_block` creates the miner's account if it is new, credits `block_reward` minus
-`server_fee_percent`, and credits the fee to the node's `server_pub_account`, all as `coinbase` log
-entries. The old `close_block` and `mine_block` reference columns and tables that no longer exist
-(`blockchain.hash`, `pending_transactions`, `execute_pending_transaction`) and should be deleted. (T06)
-
-### 6.4 Difficulty [proposed] (T35)
-
-`difficulty` in `system_config` is measured in leading zero **bits** (the old code counted hex
-digits). Retarget every N blocks so the average gap stays at `block_rate`, e.g.
-`bits += round(log2(block_rate * N / actual_seconds))`, with each step clamped to ±2 bits.
-
-### 6.5 Genesis [proposed] (T36)
-
-Block 0 records the initial `system_config` and the initial accounts (today `99_test.sql` funds the
-default-mnemonic key with 10,000 credits). `chain_id = block_hash(genesis)`.
-
----
-
-## 7. Storage rent
-
-**Today** (`process_storage_costs()`): every block, for every account, it adds up
-`pg_total_relation_size()` of everything the role owns, adds 128 bytes, and charges `storage_cost`
-(0.1 credit) per byte.
-
-Measured: one table with a serial primary key and one row takes **40,960 bytes** on disk, so it costs
-**4,109 credits per block**. The 10,000-credit test account is deleted after 3 blocks.
-
-Problems:
-
-1. **Not deterministic.** Physical sizes depend on vacuum timing, free-space reuse and TOAST, so two
-   nodes would charge different amounts and their ledgers would diverge.
-2. **O(all accounts) per block,** plus a catalog scan per account. That will not scale to the
-   "billions of accounts" goal in `00_config.sql`.
-3. Postgres's per-table minimum (roughly 8–40 KB) makes many small tables expensive. That matters
-   when designing app schemas (see ANDROID.md).
-
-Proposal (T34):
-
-- Track a **logical** size, `ledger.storage_bytes`: the sum of `pg_column_size(row)` over the account's
-  tables plus a fixed charge per relation. Recompute it only after a transaction from that account.
-- **Lazy rent:** store `charged_at` (height). The amount owed is
-  `storage_bytes × rate × (height − charged_at)`, settled whenever the account is touched.
-- Store `expires_at = charged_at + credits / (storage_bytes × rate)` with an index. Each block deletes
-  only the accounts where `expires_at <= height`.
-
----
-
-## 8. Determinism rules
-
-Needed before a second node can replay the chain (T22):
-
-- **Volatile functions**: revoke `EXECUTE` from `PUBLIC` on `now()`, `clock_timestamp()`, `random()`,
-  `gen_random_uuid()`, `txid_current()`, `pg_backend_pid()`, `inet_*()`, etc. Provide
-  `sqlchain.block_time()` and `sqlchain.block_height()` instead. Column defaults count too.
-- **Fixed settings** in every executor session: `TimeZone=UTC`, `DateStyle`, `IntervalStyle`,
-  `extra_float_digits`, `lc_messages=C` (error texts are recorded), `default_toast_compression`.
-- **Same software everywhere**: the Postgres major version and extension versions are fixed in genesis.
-- **Record outcomes**: followers compare their outcome for each log entry with the recorded one and stop on a mismatch.
-- **Sequences** are fine when replayed in order (`nextval` consumed by a failed transaction is
-  consumed again on replay), as long as `CACHE` stays 1.
-
----
-
-## 9. Around the database
+Proof of work alone does not say *who* may produce blocks. Followers also accept the producer's
+`error` outcomes without question. So the producer signs every sealed block:
 
 ```text
- Android app ─┐
- CLI wallet  ─┼─ HTTPS/WebSocket ─▶ node daemon ─▶ PostgreSQL (rules, ledger, execution)
- peers       ─┘                        ▲
- miner.py  ─── template / submit ──────┘
+seal_message = 'SQLCHAIN/seal/v1' ‖ block_hash ‖ ledger_hash      signed by config.producer_pub
 ```
 
-A thin **node daemon** (Python, FastAPI + psycopg 3, is quickest to start with) is recommended
-(decision D2). It provides:
+The API daemon holds the producer key and signs when it hands out the template
+(`sqlchain.sign_block`). `submit_block` refuses unsigned blocks, and `import_block` checks the
+signature. Another node with the same genesis can mine, but it cannot produce blocks that followers
+accept.
 
-- a JSON API for clients (submit, query, account, blocks, block template, subscribe);
-- peer sync (NETWORK.md);
-- a bridge from `LISTEN/NOTIFY` to WebSockets for live updates.
+### 7.4 Proof of work and difficulty
 
-Exposing the Postgres port itself to the internet is possible with the `anonymous` role, but needs
-TLS, connection limits and a heavy client driver, which suits a phone poorly.
+```text
+pow_hash = sha256(block_hash ‖ ledger_hash ‖ miner_pub ‖ int8(nonce))
+valid    = leading_zero_bits(pow_hash) ≥ difficulty
+```
 
-`sqlchain.py` stays the developer tool to build, run and reset a local node.
+`sqlchaind/miner.py` searches with several processes. `miner.py` at the root does the same search
+standalone.
+
+`sqlchain.next_difficulty` looks at the average block time over the last `retarget_window` blocks:
+- faster than ⅔ of `block_rate_ms`: one bit more;
+- slower than 3⁄2 of it: one bit less;
+- the result stays within `[min_difficulty, max_difficulty]`.
+
+Followers recompute the difficulty and refuse a block that does not match.
+
+### 7.5 Coinbase
+
+`submit_block` logs up to two `coinbase` entries, in the next block:
+- output 0 pays `block_reward − share` to the miner;
+- output 1 pays `share = block_reward × producer_share_bp / 10000` to the producer.
+
+Fees of `exec` and `transfer` go to the producer as they happen.
+
+### 7.6 Genesis and `chain_id`
+
+A genesis document holds a timestamp, the consensus `config` (all keys required), and allocations:
+
+```json
+{"timestamp": 1796601600000,
+ "config": {"block_reward": 1000000000000, "producer_share_bp": 100, "block_rate_ms": 10000,
+            "initial_difficulty": 16, "min_difficulty": 8, "max_difficulty": 40, "retarget_window": 10,
+            "min_fee_exec": 1000, "min_fee_query": 100, "min_fee_transfer": 100, "fee_per_byte": 1,
+            "rent_per_kib_block": 10, "account_overhead_bytes": 256, "object_overhead_bytes": 256,
+            "tx_timeout_ms": 2000, "max_payload_bytes": 65536, "max_result_rows": 1000,
+            "query_window": 100, "producer_pub": "03…"},
+ "allocations": [{"pub": "03…", "credits": 1000000000000}]}
+```
+
+`sqlchain.init_genesis` logs it as block 0 and seals it with difficulty 0. It marks block 0 as mined
+by the zero key with nonce 0. `chain_id = pow_hash(block 0)`. Every node that applies the same
+document, with the same PostgreSQL build, gets the same `chain_id`. `GET /genesis` rebuilds the
+document from block 0 so that new nodes can join.
+
+---
+
+## 8. Storage rent
+
+Rent is charged on **logical** size, which is the same on every node; physical size depends on
+vacuum timing.
+
+```text
+storage_bytes  = account_overhead_bytes
+               + Σ over relations (object_overhead_bytes + Σ pg_column_size(row))
+               + Σ over functions (object_overhead_bytes + length(source))
+rent_per_block = ceil(storage_bytes × rent_per_kib_block / 1024)
+expires_at     = rent_paid_height + credits / rent_per_block      (generated, indexed)
+```
+
+Rent is **lazy**: `credits` is the balance at `rent_paid_height`. The rent owed since then is
+settled whenever the account sends a transaction, or when its size changes at a seal. A transaction
+can only spend `spendable` (credits minus the rent owed). At each seal, accounts with
+`expires_at < height` are deleted, found through the index.
+
+---
+
+## 9. Determinism
+
+Followers must compute exactly what the producer computed. Besides the sandbox rules (§5):
+
+- **Recorded inputs:** `now()` comes from the log entry's `ts`. Block timestamps and difficulty come
+  from the header and are checked. Execution timeouts are recorded outcomes.
+- **Recorded failures:** if an `exec` failed on the producer, the follower runs it too (sequences may
+  advance) and keeps nothing. If an `exec` succeeded on the producer but fails on the follower, that
+  is a consensus mismatch (`SQ011`).
+- **Sequences** are replayed in order with `CACHE 1`, and session state is reset (§5).
+- **Same software and cluster settings on every node:**
+  - the same PostgreSQL build and extension versions;
+  - a cluster made with `initdb --no-locale -E UTF8` (collation and encoding change sort order and
+    hashes);
+  - one chain database per cluster, named `sqlchain`, because account roles are cluster-wide.
+
+  `sqlchain.py init` does all of this. `--join` refuses a node whose genesis gives a different `chain_id`.
+- **Checked, not prevented:** SQL whose result depends on physical row order, such as `LIMIT` without
+  `ORDER BY`, or `TABLESAMPLE`, can give different results on different nodes. The follower then
+  finds a different `ledger_hash` and stops (§10).
+
+---
+
+## 10. Known limitations of the design
+
+- **O(state) per block.** Sealing recomputes the size and hash of every account, including those
+  that did not change. Track dirty accounts (event triggers and row triggers) to fix this.
+- **Row-order dependence** (§9) is detected, not prevented.
+- **Shared tables.** The sandbox refuses another account's code unless it runs as its owner (§5).
+  A table that grants writes to others therefore cannot have invoker triggers or defaults. The
+  pattern for shared data is the owner's `SECURITY DEFINER` functions, which identify the caller
+  with `sqlchain.tx_account()`, as in the messaging kit (docs/MESSAGING.md). A `SECURITY DEFINER`
+  function must set its own `search_path`. Otherwise, the caller's schema can shadow the names it
+  uses; the owner check then refuses the caller's functions, but tables and operators of the
+  caller's schema can still be picked up.
+- **Producer authority.** Followers accept the producer's `error` outcomes and the order of
+  transactions. The signature (§7.3) authenticates them, but only replacing the producer (NETWORK.md §7.1)
+  removes the trust.
+- **Paid queries on followers** run on the follower's state, which lags the producer by up to a block.
+  Their receipt is logged as `ok` whatever happened, because the producer cannot check another
+  node's result.
