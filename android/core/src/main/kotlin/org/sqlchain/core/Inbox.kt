@@ -26,16 +26,16 @@ class InboxInfo(val version: Int, val open: Boolean, val maxBodyBytes: Int)
 class Inbox(val wallet: Wallet) {
 
     /** Does account [accId] have an inbox, and may others write to it? Null if it has none.
-     *  A free read when the node allows them, otherwise a paid query; [fresh]: see [Wallet.build]. */
-    fun info(accId: Long, fresh: Boolean = false): InboxInfo? {
+     *  A free read when the node allows them, otherwise a paid query. */
+    fun info(accId: Long): InboxInfo? {
         val sql = "SELECT * FROM schema_$accId.inbox_info()"
         val rows: List<JSONArray> = try {
-            if (!fresh && wallet.status(refresh = false).optBoolean("free_reads")) {
+            if (wallet.status(refresh = false).optBoolean("free_reads")) {
                 val r = wallet.api.read(sql)
                 val a = r.getJSONArray("rows")
                 List(a.length()) { a.getJSONArray(it) }
             } else {
-                wallet.query(sql, fresh).rows()
+                wallet.query(sql).rows()
             }
         } catch (e: Exception) {
             val msg = (e as? TxFailed)?.message ?: (e as? ApiException)?.message ?: throw e
@@ -46,16 +46,19 @@ class Inbox(val wallet: Wallet) {
         return InboxInfo(r.getInt(0), r.getBoolean(1), r.getInt(2))
     }
 
-    /** Create this account's inbox (once). */
-    fun install(): JSONObject = wallet.exec(INSTALL_SQL).also { it.rows() }
+    /** Create this account's inbox (once). Returns when a block includes it. */
+    fun install(): JSONObject = wallet.exec(INSTALL_SQL, wait = true).also { it.rows() }
 
-    /** Encrypt [text] to [toPub] and deliver it to account [toAcc]'s inbox. Returns the transaction result. */
-    fun send(toAcc: Long, toPub: ByteArray, text: String, sentMs: Long = System.currentTimeMillis()): JSONObject =
-        wallet.exec(sendSql(toAcc, MessageV1.sealText(wallet.key, toPub, text, sentMs)))
+    /** Encrypt [text] to [toPub] and deliver it to account [toAcc]'s inbox. Returns the node's
+     *  answer: {"status": "pending", "tx_hash", "dry_run"}, or with [wait] the result once a block
+     *  includes it (see [Wallet.send]). */
+    fun send(toAcc: Long, toPub: ByteArray, text: String, sentMs: Long = System.currentTimeMillis(),
+             wait: Boolean = false): JSONObject =
+        wallet.exec(sendSql(toAcc, MessageV1.sealText(wallet.key, toPub, text, sentMs)), wait)
 
     /** Messages with id > [afterId], decrypted and checked (docs/MESSAGING.md §2, "Receiving"). */
-    fun fetch(afterId: Long, limit: Int = 100, fresh: Boolean = false): List<Received> =
-        wallet.query(fetchSql(afterId, limit), fresh).rows().map { r ->
+    fun fetch(afterId: Long, limit: Int = 100): List<Received> =
+        wallet.query(fetchSql(afterId, limit)).rows().map { r ->
             val senderPub = if (r.isNull(2)) null else r.getString(2).hexToBytes()
             var msg: Message? = null
             var problem: String? = null
@@ -70,15 +73,18 @@ class Inbox(val wallet: Wallet) {
             Received(r.getLong(0), r.getLong(1), senderPub, r.getLong(3), r.getString(4), msg, problem)
         }
 
-    /** Delete messages up to [upToId] (stops their rent). */
-    fun delete(upToId: Long): JSONObject = wallet.exec("DELETE FROM inbox WHERE id <= $upToId").also { it.rows() }
+    /** Delete messages up to [upToId] (stops their rent). Returns when a block includes it. */
+    fun delete(upToId: Long): JSONObject =
+        wallet.exec("DELETE FROM inbox WHERE id <= $upToId", wait = true).also { it.rows() }
 
-    fun setOpen(open: Boolean): JSONObject = wallet.exec("UPDATE inbox_config SET open = $open").also { it.rows() }
+    fun setOpen(open: Boolean): JSONObject =
+        wallet.exec("UPDATE inbox_config SET open = $open", wait = true).also { it.rows() }
 
     /** Allow (true) or block (false) account [accId]; null removes it from the list. */
     fun setContact(accId: Long, allowed: Boolean?): JSONObject = wallet.exec(
         if (allowed == null) "DELETE FROM contacts WHERE acc_id = $accId"
-        else "INSERT INTO contacts VALUES ($accId, $allowed) ON CONFLICT (acc_id) DO UPDATE SET allowed = $allowed"
+        else "INSERT INTO contacts VALUES ($accId, $allowed) ON CONFLICT (acc_id) DO UPDATE SET allowed = $allowed",
+        wait = true,
     ).also { it.rows() }
 
     /**

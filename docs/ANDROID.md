@@ -45,14 +45,15 @@ Android Studio opens `android/` as a project.
 
 **A node to talk to.** Start a local network with `./sqlchain.py local` (README.md). The app's default
 node is `http://10.0.2.2:8401`, node 1 of that network as the emulator sees the development
-machine. For a phone on the same Wi-Fi:
+machine. All nodes are equal: any of them serves the app. For a phone on the same Wi-Fi:
 1. restart the nodes with `SQLCHAIN_API_HOST=0.0.0.0 ./sqlchain.py start --all`;
 2. in the app, set the node (Account → Node) to `http://<computer's IP>:8401`.
 
 The app allows plain HTTP (`network_security_config.xml`) because v1 nodes have no TLS (T45). Use
 HTTPS on public networks.
 
-**Checked on an emulator** (Android 12) against a local producer, follower and miner:
+**Checked on an emulator** (Android 12) against a local network of the earlier design (a block
+producer and a follower):
 - creating a key; funding it from the Python wallet;
 - creating the inbox;
 - a message from a Python client (`sqlchaind/messaging.py`), and the app's reply, which the Python
@@ -60,13 +61,16 @@ HTTPS on public networks.
 - deletion after download;
 - adding a contact; blocking it, which the chain then enforced.
 
+The core library's `LiveNodeTest` was then run again against three equal nodes with a miner
+(below).
+
 **Tests against a running network:**
 
 ```bash
-SQLCHAIN_API=http://127.0.0.1:8401 ./gradlew :core:test   # LiveNodeTest: keys 1 and 2, a new key
+SQLCHAIN_API=http://127.0.0.1:8402 ./gradlew :core:test   # LiveNodeTest: keys 1 and 2, a new key
 ```
 
-The test does what the app does, through a follower:
+The test does what the app does, through a node that has no miner of its own:
 - activates a new key with a transfer;
 - creates an inbox and sends a message;
 - finds the message through the free log hint;
@@ -121,11 +125,16 @@ While the app is on screen, every 10 seconds it:
    default). One `exec` stops the storage rent. This is cheaper than keeping a message for more
    than a few minutes with the local genesis's prices.
 
-A follower's state is up to one block behind the producer. Its log and its inbox rows appear
-together, once the block is imported, so the hint and the fetch agree. After creating the inbox,
-the app waits until its node has that block before it reads the inbox from it. Otherwise the query
-would fail on a follower, and still cost its fee. `Wallet.query(sql, fresh = true)` asks the
-producer instead, which the follower forwards: `fee_to` is zero.
+**Writes wait for a block.** The node pools an `exec` or `transfer` and answers at once with a dry
+run (`{"status": "pending", "tx_hash", "dry_run"}`). The transaction takes effect when a block
+includes it, built by any node of the network. `Wallet.waitFor(txHash)` polls `GET /tx/{hash}`
+until then:
+- a message shows *sending…* until its block arrives, and the chain thread stays free meanwhile;
+- creating the inbox, deleting, the inbox mode, contacts and transfers return once included.
+
+A node's log and its inbox rows change together, when it imports a block, so the hint and the
+fetch agree. After creating the inbox, the app reads it only once its node has that block.
+Queries are always served by, and paid to, the node the app talks to (`fee_to` = its `node_pub`).
 
 Whether the account has an inbox is checked once, with a paid query unless the node allows free
 reads, and again only on *Refresh*.

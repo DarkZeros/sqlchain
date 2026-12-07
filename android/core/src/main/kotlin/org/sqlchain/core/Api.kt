@@ -29,7 +29,8 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
     fun log(fromSeq: Long, limit: Int = 500, kind: String? = null, accId: Long? = null): JSONArray =
         get("/log", mapOf("from_seq" to fromSeq, "limit" to limit, "kind" to kind, "acc_id" to accId)) as JSONArray
 
-    /** Send a signed transaction. The result has "status": ok, error or pooled. */
+    /** Send a signed transaction. A query's result has "status" ok or error; an exec or transfer
+     *  is pooled: {"status": "pending", "tx_hash", "accepted", "dry_run"} (see [Wallet.waitFor]). */
     fun submit(tx: Tx): JSONObject = post("/tx", tx.toJson()) as JSONObject
 
     fun txStatus(txHash: String): JSONObject = get("/tx/$txHash") as JSONObject

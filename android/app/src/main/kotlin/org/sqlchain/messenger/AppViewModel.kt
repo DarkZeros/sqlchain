@@ -239,7 +239,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         due = due || hinted
                     }
                     pendingFetch = pendingFetch || due
-                    val caughtUp = st.optString("role") == "producer" || st.optLong("mined_height", -1) >= readAfterHeight
+                    val caughtUp = st.optLong("height", -1) >= readAfterHeight
                     if (pendingFetch && caughtUp) {
                         newMessages = fetchNew(inbox)
                         pendingFetch = false
@@ -378,15 +378,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         markRead(peer)
         viewModelScope.launch {
             try {
-                val r = withContext(chainThread) {
+                // Signed and pooled on the chain thread (nonces in order) …
+                val (w, pending) = withContext(chainThread) {
                     val w = wallet()
                     val pub = contacts.firstOrNull { it.accId == peer }?.pub ?: knownKeys[peer]
                         ?: w.api.account(peer.toString())?.getString("pub")?.also { rememberKey(peer, it) }
                         ?: throw IllegalArgumentException("Account #$peer does not exist.")
-                    Inbox(w).send(peer, pub.hexToBytes(), body, msg.timeMs)
+                    w to Inbox(w).send(peer, pub.hexToBytes(), body, msg.timeMs)
                 }
+                // … then "sending…" until a block includes it, without holding up the chain thread.
+                val r = withContext(kotlinx.coroutines.Dispatchers.IO) { w.waitFor(pending.getString("tx_hash")) }
                 when (r.optString("status")) {
-                    "ok", "pooled" -> updateMessage(msg.localId) {
+                    "ok" -> updateMessage(msg.localId) {
                         it.copy(state = MsgState.SENT, height = r.optLong("height").takeIf { h -> h > 0 })
                     }
                     else -> updateMessage(msg.localId) { it.copy(state = MsgState.FAILED, error = humanError(r.optString("error"))) }
@@ -416,7 +419,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         require(Secp256k1.isPublicKey(pub)) { "That is not a valid public key." }
         require(amount > 0) { "The amount must be positive." }
-        w.transfer(pub, amount).rows()
+        w.transfer(pub, amount, wait = true).rows()
         "Sent $amount credits."
     }
 
