@@ -2,20 +2,23 @@
 """SQLChain node manager: build PostgreSQL and the extensions, create and run local nodes.
 
     ./sqlchain.py build                         PostgreSQL (postgres/ → postgres_build/) + extensions
-    ./sqlchain.py local [--followers 1]         a whole local network: producer, followers, miner
-    ./sqlchain.py init  -n N [--role …] [--genesis FILE | --join URL]
+    ./sqlchain.py local [--nodes 3] [--miners 1]  a whole local network: equal nodes and miners
+    ./sqlchain.py init  -n N [--genesis FILE | --join URL] [--seeds URLS]
     ./sqlchain.py start -n N | --all            PostgreSQL and the node daemon (API + network);
-                                                --all also starts the miner of `local`
+                                                --all also starts the miners of `local`
     ./sqlchain.py stop  -n N | --all
     ./sqlchain.py status
     ./sqlchain.py psql  -n N [-- psql args]
     ./sqlchain.py wipe  -n N                    delete a node's data (asks first)
-    ./sqlchain.py genesis --name NAME           a new chain: genesis file and producer key
+    ./sqlchain.py genesis --name NAME           a genesis file for a new chain
     ./sqlchain.py test  [pytest args]
 
 Node N keeps its PostgreSQL data in postgres_data (N = 0) or postgres_data_N, listens on
 127.0.0.1:5400+N, serves its API on 127.0.0.1:8400+N, and keeps its key, logs and pid files in
-run/nodeN/. The port bases can be changed with SQLCHAIN_PG_PORT_BASE and SQLCHAIN_API_PORT_BASE,
+run/nodeN/. Every node is equal: it builds blocks for the miners that use it (its key signs them
+and earns its share of the fees), and follows the chain with the most work. The node daemon gets
+a superuser connection to its cluster (--admin-db), for its checkpoint database and branch
+switches. The port bases can be changed with SQLCHAIN_PG_PORT_BASE and SQLCHAIN_API_PORT_BASE,
 and the API's address with SQLCHAIN_API_HOST (e.g. 0.0.0.0 to serve other machines).
 Every node of a chain must run the same PostgreSQL build (docs/ARCHITECTURE.md §9).
 """
@@ -43,7 +46,7 @@ DB_NAME = "sqlchain"
 PG_PORT = int(os.environ.get("SQLCHAIN_PG_PORT_BASE", 5400))
 API_PORT = int(os.environ.get("SQLCHAIN_API_PORT_BASE", 8400))
 API_HOST = os.environ.get("SQLCHAIN_API_HOST", "127.0.0.1")
-MINER_KEY_INDEX = 6
+MINER_KEY_INDEX = 6            # miner k of a local network: key 6 + k of the development mnemonic
 
 sys.path.insert(0, str(ROOT))
 
@@ -107,20 +110,14 @@ class NodeDir:
         return nodes
 
 
-def node_role(nd: NodeDir) -> str | None:
-    """producer or follower; None if the database is not a SQLChain node (or is down)."""
+def is_chain_node(nd: NodeDir) -> bool:
+    """Whether the node's database is a SQLChain node of this version (False if it is down)."""
     import psycopg
     try:
         with psycopg.connect(nd.dsn(), connect_timeout=5) as c:
-            if not c.execute("SELECT to_regclass('sqlchain.chain_state') IS NOT NULL").fetchone()[0]:
-                return None
-            return c.execute("SELECT sqlchain.node_setting('role', 'producer')").fetchone()[0]
+            return c.execute("SELECT to_regclass('node.block_store') IS NOT NULL").fetchone()[0]
     except psycopg.Error:
-        return None
-
-
-def is_chain_node(nd: NodeDir) -> bool:
-    return node_role(nd) is not None
+        return False
 
 
 def pg_start(nd: NodeDir) -> None:
@@ -140,7 +137,7 @@ def daemon_start(nd: NodeDir) -> None:
         log(f"node {nd.n}: daemon already running (pid {nd.daemon_pid()})")
         return
     cmd = [sys.executable, "-m", "sqlchaind", "node", "--db", nd.dsn("sqlchain_node"),
-           "--listen", f"{API_HOST}:{nd.api_port}"]
+           "--admin-db", nd.dsn("root", "postgres"), "--listen", f"{API_HOST}:{nd.api_port}"]
     if nd.key_file.exists():
         cmd += ["--key-file", nd.key_file]
     out = open(nd.run / "sqlchaind.log", "a")
@@ -214,34 +211,28 @@ def load_genesis(args) -> dict:
         return json.load(f)
 
 
-def node_key(args, nd: NodeDir, genesis: dict, role: str):
-    """The node's key: signs blocks on the producer; receives query fees everywhere."""
+def node_key(args):
+    """The node's key: signs the blocks it builds, and receives their fee share and the fees of
+    the queries it serves. A new random key unless one is given."""
     from sqlchaind.keys import Key
     if args.key_file:
         return Key.from_hex(Path(args.key_file).read_text().strip())
     if args.key_index is not None:
         return Key.from_mnemonic(index=args.key_index)
-    if role == "producer":
-        dev = Key.from_mnemonic(index=0)
-        if dev.pub.hex() == genesis["config"]["producer_pub"]:
-            log("using the public development key (mnemonic index 0) as producer key: local chains only", "WARN")
-            return dev
-        sys.exit("the producer needs the key of the genesis producer_pub: --key-file FILE")
     return Key.random()
 
 
-def cmd_init(args, n: int | None = None, role: str | None = None, extra: dict | None = None) -> NodeDir:
+def cmd_init(args, n: int | None = None) -> NodeDir:
     import psycopg
 
     nd = NodeDir(args.node if n is None else n)
-    role = role or args.role
     if nd.data.exists():
         if not args.force:
             sys.exit(f"{nd.data.name} already exists; `init --force` (or `wipe -n {nd.n}`) deletes it first")
         if not wipe(nd, args.yes):
             sys.exit("not wiped")
     genesis = load_genesis(args)
-    key = node_key(args, nd, genesis, role)
+    key = node_key(args)
     nd.run.mkdir(parents=True, exist_ok=True)
     nd.key_file.write_text(key.priv.hex() + "\n")
     nd.key_file.chmod(0o600)
@@ -257,14 +248,11 @@ def cmd_init(args, n: int | None = None, role: str | None = None, extra: dict | 
         for sql in sorted((ROOT / "db").glob("*.sql")):
             c.execute(sql.read_text())
         chain_id = c.execute("SELECT sqlchain.init_genesis(%s)", [json.dumps(genesis)]).fetchone()[0]
-        settings = {"role": role, "node_pub": key.pub.hex(), "public_url": args.public_url or nd.api_url,
-                    "free_reads": "on" if args.free_reads else "off", **(extra or {})}
-        if args.join:
-            settings["upstream_url"] = args.join.rstrip("/")
-        elif args.upstream:
-            settings["upstream_url"] = args.upstream
-        if args.seeds:
-            settings["seeds"] = args.seeds
+        settings = {"node_pub": key.pub.hex(), "public_url": args.public_url or nd.api_url,
+                    "free_reads": "on" if args.free_reads else "off"}
+        seeds = args.seeds or (args.join.rstrip("/") if args.join else None)
+        if seeds:
+            settings["seeds"] = seeds
         if args.keep_blocks:
             settings["keep_blocks"] = str(args.keep_blocks)
         c.execute("SELECT sqlchain.configure_node(%s)", [json.dumps(settings)])
@@ -274,7 +262,7 @@ def cmd_init(args, n: int | None = None, role: str | None = None, extra: dict | 
         theirs = httpx.get(args.join.rstrip("/") + "/status", timeout=10).json()["chain_id"]
         if theirs != chain_id:
             sys.exit(f"chain_id {chain_id} differs from {args.join}'s {theirs}: different PostgreSQL build?")
-    log(f"node {nd.n}: {role} of chain {chain_id[:16]}…, PostgreSQL on 127.0.0.1:{nd.pg_port}, "
+    log(f"node {nd.n}: chain {chain_id[:16]}…, PostgreSQL on 127.0.0.1:{nd.pg_port}, "
         f"node key {key.pub.hex()[:16]}… in {nd.key_file.relative_to(ROOT)}", "OK")
     return nd
 
@@ -305,27 +293,41 @@ def cmd_start(args) -> None:
         pg_start(nd)
         if not args.no_daemon:
             daemon_start(nd)
-    producer = NodeDir(0)
-    if args.all and args.miner and not args.no_daemon and producer.data.exists() \
-            and node_role(producer) == "producer":
-        miner_start(producer, args.workers)
+    if args.all and args.miner and not args.no_daemon:
+        miners_start(local_miners(), args.workers)
 
 
-def miner_start(producer: NodeDir, workers: int) -> None:
-    """The miner of a local network: key MINER_KEY_INDEX of the development mnemonic."""
-    if _alive(RUN / "miner.pid"):
+def local_miners() -> int:
+    """How many miners `local` set up (run/miners)."""
+    try:
+        return int((RUN / "miners").read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def miners_start(count: int, workers: int) -> None:
+    """The miners of a local network: miner k mines on node k mod N with key MINER_KEY_INDEX + k
+    of the development mnemonic."""
+    nodes = [nd for nd in NodeDir.all() if nd.daemon_pid()]
+    if not nodes:
         return
-    out = open(RUN / "miner.log", "a")
-    p = subprocess.Popen([sys.executable, "-m", "sqlchaind", "miner", "--api", producer.api_url,
-                          "--key-index", str(MINER_KEY_INDEX), "--workers", str(workers)],
-                         cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-    (RUN / "miner.pid").write_text(str(p.pid))
-    log(f"miner started (log: {RUN / 'miner.log'})")
+    for k in range(count):
+        pid_file = RUN / f"miner{k}.pid"
+        if _alive(pid_file):
+            continue
+        nd = nodes[k % len(nodes)]
+        out = open(RUN / f"miner{k}.log", "a")
+        p = subprocess.Popen([sys.executable, "-m", "sqlchaind", "miner", "--api", nd.api_url,
+                              "--key-index", str(MINER_KEY_INDEX + k), "--workers", str(workers)],
+                             cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        pid_file.write_text(str(p.pid))
+        log(f"miner {k} started on node {nd.n} (log: {RUN / f'miner{k}.log'})")
 
 
 def cmd_stop(args) -> None:
     if getattr(args, "all", False):
-        stop_pid(RUN / "miner.pid")
+        for pid_file in RUN.glob("miner*.pid"):
+            stop_pid(pid_file)
     for nd in selected(args):
         stop_pid(nd.pid_file)
         pg_stop(nd)
@@ -342,8 +344,8 @@ def cmd_status(args) -> None:
         if nd.daemon_pid():
             try:
                 s = httpx.get(nd.api_url + "/status", timeout=2).json()
-                line += (f", {s['role']} at height {s['mined_height']}, {s['accounts']} accounts, "
-                         f"pool {s['pool']}, peers {s['peers']} — {nd.api_url}")
+                line += (f", height {s['height']} ({s['tip_hash'][:12]}…, final {s.get('final_height')}), "
+                         f"{s['accounts']} accounts, pool {s['pool']}, peers {s['peers']} — {nd.api_url}")
                 if s.get("sync_error"):
                     line += f"\n    SYNC ERROR: {s['sync_error']}"
             except (httpx.HTTPError, KeyError, ValueError):
@@ -351,37 +353,37 @@ def cmd_status(args) -> None:
         else:
             line += ", daemon down"
         print(line)
-    pid = RUN / "miner.pid"
-    if _alive(pid):
-        print(f"miner: pid {pid.read_text().strip()}, log {RUN / 'miner.log'}")
+    for pid in sorted(RUN.glob("miner*.pid")):
+        if _alive(pid):
+            print(f"{pid.stem}: pid {pid.read_text().strip()}, log {RUN / (pid.stem + '.log')}")
 
 
 def cmd_local(args) -> None:
-    """A producer (node 0) and followers (1…), all started, and a miner for the producer."""
-    producer = NodeDir(0)
+    """Equal nodes 0…N-1 on genesis/local.json (node 0 is everyone's seed), all started, and
+    miners spread over them."""
+    first = NodeDir(0)
     args.public_url = None                    # each node announces its own local URL
-    if producer.data.exists() and not args.force:
-        pg_start(producer)
-        if not is_chain_node(producer):
-            sys.exit(f"{producer.data.name} holds a database that is not a SQLChain node (the old schema?).\n"
-                     f"`./sqlchain.py local --force` replaces it (asks first); `./sqlchain.py stop` stops it.")
-    if not producer.data.exists() or args.force:
-        args.node, args.role, args.join, args.upstream, args.seeds = 0, "producer", None, None, None
-        cmd_init(args, 0, "producer")
-    for i in range(1, args.followers + 1):
+    args.key_file, args.key_index, args.join = None, None, None
+    if first.data.exists() and not args.force:
+        pg_start(first)
+        if not is_chain_node(first):
+            sys.exit(f"{first.data.name} holds a database that is not a SQLChain node of this version "
+                     f"(an old schema?).\n`./sqlchain.py local --force` replaces it (asks first); "
+                     f"`./sqlchain.py stop` stops it.")
+    for i in range(args.nodes):
         nd = NodeDir(i)
         if not nd.data.exists() or args.force:
-            args.join, args.key_file, args.key_index = None, None, None
-            args.upstream, args.seeds = producer.api_url, producer.api_url
-            cmd_init(args, i, "follower")
-    for nd in [producer] + [NodeDir(i) for i in range(1, args.followers + 1)]:
-        pg_start(nd)
-        daemon_start(nd)
+            args.seeds = None if i == 0 else first.api_url
+            cmd_init(args, i)
+    for i in range(args.nodes):
+        pg_start(NodeDir(i))
+        daemon_start(NodeDir(i))
+    (RUN / "miners").write_text(str(args.miners))
     if args.miner:
-        miner_start(producer, args.workers)
+        miners_start(args.miners, args.workers)
     print()
     cmd_status(args)
-    print(f"\nTry: python -m sqlchaind wallet --api {NodeDir(min(1, args.followers)).api_url} "
+    print(f"\nTry: python -m sqlchaind wallet --api {NodeDir(args.nodes - 1).api_url} "
           f"--key-index 1 exec \"CREATE TABLE notes(body text)\"")
 
 
@@ -400,29 +402,19 @@ def cmd_psql(args) -> None:
 
 
 def cmd_genesis(args) -> None:
-    """Write genesis/<name>.json for a new chain, with a fresh producer key unless one is given."""
-    from sqlchaind.keys import Key
+    """Write genesis/<name>.json for a new chain: the local chain's rules, a new timestamp, the
+    given difficulty and allocations. Nodes join with `init --genesis FILE --seeds URL`."""
     out = GENESIS_DIR / f"{args.name}.json"
     if out.exists() and not args.force:
         sys.exit(f"{out} exists (--force to overwrite)")
     with open(GENESIS_DIR / "local.json") as f:
         base = json.load(f)
-    if args.producer_key_file and Path(args.producer_key_file).exists():
-        key = Key.from_hex(Path(args.producer_key_file).read_text().strip())
-    else:
-        key = Key.random()
-        path = Path(args.producer_key_file or RUN / f"{args.name}-producer.key")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(key.priv.hex() + "\n")
-        path.chmod(0o600)
-        log(f"new producer key in {path}: keep it secret and backed up", "WARN")
     allocations = []
     for a in args.alloc:
         pub, _, credits = a.partition(":")
         allocations.append({"pub": pub, "credits": int(credits)})
     doc = {"timestamp": int(time.time() * 1000),
-           "config": {**base["config"], "producer_pub": key.pub.hex(),
-                      "initial_difficulty": args.difficulty},
+           "config": {**base["config"], "initial_difficulty": args.difficulty},
            "allocations": allocations}
     out.write_text(json.dumps(doc, indent=2) + "\n")
     log(f"wrote {out}", "OK")
@@ -446,10 +438,9 @@ def main() -> None:
     def init_args(p, single=True):
         if single:
             p.add_argument("-n", "--node", type=int, default=0)
-            p.add_argument("--role", choices=["producer", "follower"], default="producer")
         p.add_argument("--genesis", help="genesis file (default genesis/local.json)")
-        p.add_argument("--join", metavar="URL", help="follow this node's chain (fetches its genesis)")
-        p.add_argument("--upstream", metavar="URL", help="follower: where to sync from and send transactions")
+        p.add_argument("--join", metavar="URL", help="join this node's chain (fetches its genesis; "
+                                                     "it is the seed unless --seeds is given)")
         p.add_argument("--seeds", help="comma-separated peer URLs")
         p.add_argument("--public-url", metavar="URL",
                        help="URL other nodes reach this node at (default: its local API URL)")
@@ -463,9 +454,11 @@ def main() -> None:
     init_args(sub.add_parser("init", help="create a node"))
     p = sub.add_parser("local", help="init and start a local network")
     init_args(p, single=False)
-    p.add_argument("--followers", type=int, default=1)
-    p.add_argument("--miner", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--workers", type=int, default=1, help="miner processes")
+    p.add_argument("--nodes", type=int, default=3, help="how many nodes (default 3)")
+    p.add_argument("--miners", type=int, default=1, help="how many miners, spread over the nodes")
+    p.add_argument("--miner", action=argparse.BooleanOptionalAction, default=True,
+                   help="start the miners (default)")
+    p.add_argument("--workers", type=int, default=1, help="processes per miner")
 
     for name in ("start", "stop"):
         p = sub.add_parser(name, help=f"{name} PostgreSQL and the node daemon")
@@ -474,8 +467,8 @@ def main() -> None:
         if name == "start":
             p.add_argument("--no-daemon", action="store_true", help="PostgreSQL only")
             p.add_argument("--miner", action=argparse.BooleanOptionalAction, default=True,
-                           help="with --all: the local miner too (default)")
-            p.add_argument("--workers", type=int, default=1, help="miner processes")
+                           help="with --all: the miners of `local` too (default)")
+            p.add_argument("--workers", type=int, default=1, help="processes per miner")
     sub.add_parser("status", help="all nodes")
     p = sub.add_parser("psql", help="psql as root on a node")
     p.add_argument("-n", "--node", type=int, default=0)
@@ -485,7 +478,6 @@ def main() -> None:
     p.add_argument("--yes", "-y", action="store_true")
     p = sub.add_parser("genesis", help="create a genesis file for a new chain")
     p.add_argument("--name", required=True)
-    p.add_argument("--producer-key-file", help="existing key, or where to write a new one")
     p.add_argument("--alloc", action="append", default=[], metavar="PUB:CREDITS")
     p.add_argument("--difficulty", type=int, default=20, help="initial difficulty (bits)")
     p.add_argument("--force", action="store_true")
