@@ -120,6 +120,17 @@ fn forbidden_type(t: pg_sys::Oid) -> bool {
     .contains(&t)
 }
 
+fn is_sequence_function(f: pg_sys::Oid) -> bool {
+    [
+        pg_sys::F_NEXTVAL,
+        pg_sys::F_CURRVAL,
+        pg_sys::F_SETVAL_REGCLASS_INT8,
+        pg_sys::F_SETVAL_REGCLASS_INT8_BOOL,
+    ]
+    .iter()
+    .any(|&o| pg_sys::Oid::from(o) == f)
+}
+
 unsafe fn check_type(t: pg_sys::Oid) {
     if t == pg_sys::InvalidOid {
         return;
@@ -183,6 +194,20 @@ unsafe extern "C-unwind" fn determinism_walker(node: *mut pg_sys::Node, ctx: *mu
             {
                 error!("session_user and current_catalog are not allowed in transactions: they differ between nodes");
             }
+        }
+        T_FuncExpr if is_sequence_function((*(node as *mut pg_sys::FuncExpr)).funcid) => {
+            // nextval('seq') and friends take the sequence as a regclass literal: the name is the
+            // same on every node, only the OID differs, and the OID is never returned. Check the
+            // other arguments as usual.
+            let args = pgrx::PgList::<pg_sys::Node>::from_pg((*(node as *mut pg_sys::FuncExpr)).args);
+            for arg in args.iter_ptr() {
+                let is_regclass_const = (*arg).type_ == T_Const
+                    && (*(arg as *mut pg_sys::Const)).consttype == pg_sys::REGCLASSOID;
+                if !is_regclass_const && determinism_walker(arg, ctx) {
+                    return true;
+                }
+            }
+            return false;
         }
         T_Const | T_Param | T_FuncExpr | T_OpExpr | T_DistinctExpr | T_NullIfExpr
         | T_ScalarArrayOpExpr | T_RelabelType | T_CoerceViaIO | T_ArrayCoerceExpr
@@ -368,6 +393,9 @@ fn run(
                     as c_int,
         );
 
+        // currval() and lastval() read per-session state, and every node runs transactions in
+        // different sessions: each transaction starts without any, and leaves none behind.
+        ResetSequenceCaches();
         if timeout_ms > 0 {
             enable_timeout_after(STATEMENT_TIMEOUT, timeout_ms);
         }
@@ -379,6 +407,7 @@ fn run(
                 }
                 SANDBOX_ACCOUNT.store(i64::MIN, Ordering::Relaxed);
                 DETERMINISTIC.store(false, Ordering::Relaxed);
+                ResetSequenceCaches();
                 if now_ms > 0 {
                     set_start_timestamps(save_xact_ts, save_stmt_ts);
                 }
@@ -389,6 +418,12 @@ fn run(
         pg_sys::SetUserIdAndSecContext(save_userid, save_sec_context);
         JsonB(result)
     }
+}
+
+// commands/sequence.h, not in pgrx's bindings: what DISCARD SEQUENCES does. It forgets this
+// session's currval()/lastval() state and cannot raise an error.
+extern "C-unwind" {
+    fn ResetSequenceCaches();
 }
 
 /// Override the transaction and statement start timestamps (what `now()` returns).
