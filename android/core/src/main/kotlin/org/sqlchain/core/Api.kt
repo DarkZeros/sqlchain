@@ -1,0 +1,80 @@
+package org.sqlchain.core
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+/** An error from the node ({"error": {"code", "message"}}), or "http"/"network" for other failures. */
+class ApiException(val status: Int, val code: String, override val message: String) :
+    Exception("$code: $message" + if (status > 0) " (HTTP $status)" else "")
+
+/** The node's HTTP API (README.md, "API"). Blocking: call it off the main thread. */
+class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
+    val url: String = baseUrl.trim().trimEnd('/')
+
+    fun status(): JSONObject = get("/status") as JSONObject
+
+    /** An account by id or hex public key, or null if there is none. */
+    fun account(ref: String): JSONObject? = try {
+        get("/account/$ref") as JSONObject
+    } catch (e: ApiException) {
+        if (e.code == "SQ003") null else throw e
+    }
+
+    /** Log entries from [fromSeq] on, oldest first. */
+    fun log(fromSeq: Long, limit: Int = 500, kind: String? = null, accId: Long? = null): JSONArray =
+        get("/log", mapOf("from_seq" to fromSeq, "limit" to limit, "kind" to kind, "acc_id" to accId)) as JSONArray
+
+    /** Send a signed transaction. The result has "status": ok, error or pooled. */
+    fun submit(tx: Tx): JSONObject = post("/tx", tx.toJson()) as JSONObject
+
+    fun txStatus(txHash: String): JSONObject = get("/tx/$txHash") as JSONObject
+
+    /** Free read-only SQL, if the node allows it ("free_reads" in /status). */
+    fun read(sql: String): JSONObject = post("/read", JSONObject().put("sql", sql)) as JSONObject
+
+    fun get(path: String, params: Map<String, Any?> = emptyMap()): Any {
+        val q = params.filterValues { it != null }
+            .map { (k, v) -> "$k=" + URLEncoder.encode(v.toString(), "UTF-8") }.joinToString("&")
+        return request("GET", if (q.isEmpty()) path else "$path?$q", null)
+    }
+
+    fun post(path: String, body: JSONObject): Any = request("POST", path, body.toString())
+
+    private fun request(method: String, path: String, body: String?): Any {
+        val conn = try {
+            (URL(url + path).openConnection() as HttpURLConnection)
+        } catch (e: Exception) {
+            throw ApiException(0, "network", "bad node URL $url: ${e.message}")
+        }
+        try {
+            conn.requestMethod = method
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.setRequestProperty("Accept", "application/json")
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            val stream = if (code >= 400) conn.errorStream else conn.inputStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val json = runCatching { JSONTokener(text).nextValue() }.getOrNull()
+            if (code >= 400) {
+                val err = (json as? JSONObject)?.optJSONObject("error")
+                if (err != null) throw ApiException(code, err.optString("code", "?"), err.optString("message"))
+                throw ApiException(code, "http", text.take(200))
+            }
+            return json ?: throw ApiException(code, "http", "not JSON: ${text.take(200)}")
+        } catch (e: IOException) {
+            throw ApiException(0, "network", "cannot reach $url: ${e.message}")
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
