@@ -19,14 +19,15 @@ iterations = 0
 start_time = None
 pbar = None
 
-
-def count_leading_zero_bits(data: bytes) -> int:
+def count_leading_zero_bits(data: bytes, target: int) -> int:
     """Count the number of leading zero bits in a byte string."""
     leading_zeros = 0
     for byte in data:
         if byte == 0:
             leading_zeros += 8
         else:
+            if leading_zeros + 7 < target:
+                return leading_zeros # It is not a good hash anyway...
             # Count leading zeros in this byte
             for i in range(7, -1, -1):
                 if byte & (1 << i):
@@ -66,7 +67,7 @@ def signal_handler(sig, frame):
     sys.exit(0)
 
 
-def mine(block_hash: bytes, ledger_hash: bytes, pub: bytes, target_zeros: int = None, max_iterations: int = None):
+def mine(block_hash: bytes, ledger_hash: bytes, pub: bytes, target_zeros: int = None, start_nonce: int = 0,max_iterations: int = None):
     """
     Mine a block by brute-forcing nonces.
     
@@ -80,7 +81,7 @@ def mine(block_hash: bytes, ledger_hash: bytes, pub: bytes, target_zeros: int = 
     global best_nonce, best_hash, best_leading_zeros, iterations, start_time, pbar
     
     start_time = time.time()
-    nonce = 0
+    nonce = start_nonce
     
     print("=" * 70)
     print("MINING STARTED")
@@ -99,12 +100,12 @@ def mine(block_hash: bytes, ledger_hash: bytes, pub: bytes, target_zeros: int = 
     total_iterations = max_iterations if max_iterations else (2 ** target_zeros if target_zeros else None)
     
     # Create progress bar
-    pbar = tqdm(total=total_iterations, desc="Mining", unit=" hashes", dynamic_ncols=True)
+    pbar = tqdm(total=total_iterations, unit_scale=True, desc="Mining", unit=" hashes", dynamic_ncols=True)
     
+    # Concatenate: block_hash || ledger_hash || pub || nonce
     pre_data = block_hash + ledger_hash + pub
 
     while True:
-        # Concatenate: block_hash || ledger_hash || pub || nonce
         # nonce is 8 bytes (BIGINT in PostgreSQL)
         nonce_bytes = nonce.to_bytes(8, byteorder='big')
         data_to_hash = pre_data + nonce_bytes
@@ -113,7 +114,7 @@ def mine(block_hash: bytes, ledger_hash: bytes, pub: bytes, target_zeros: int = 
         hash_result = sha256(data_to_hash)
         
         # Count leading zero bits
-        leading_zeros = count_leading_zero_bits(hash_result)
+        leading_zeros = count_leading_zero_bits(hash_result, best_leading_zeros)
         
         # Update best if this is better
         if leading_zeros > best_leading_zeros:
@@ -161,10 +162,11 @@ def main():
     key_group.add_argument("--priv-key", type=str, help="Hex private key (with or without 0x prefix)")
     
     # Block data arguments
-    parser.add_argument("--block-hash", type=str, required=True, help="Block hash (hex string with \\x prefix)")
-    parser.add_argument("--ledger-hash", type=str, required=True, help="Ledger hash (hex string with \\x prefix)")
+    parser.add_argument("--block-hash", type=str, required=True, help="Block hash (hex, optionally with a \\x or 0x prefix)")
+    parser.add_argument("--ledger-hash", type=str, required=True, help="Ledger hash (hex, optionally with a \\x or 0x prefix)")
     
     # Optional arguments
+    parser.add_argument("--start-nonce", type=int, default=0, help="Starting nonce")
     parser.add_argument("--target-zeros", type=int, help="Target number of leading zero bits (will estimate iterations as 2^N)")
     parser.add_argument("--max-iterations", type=int, help="Maximum iterations before stopping (default: infinite)")
     
@@ -209,7 +211,7 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
     
     # Start mining
-    mine(block_hash, ledger_hash, pub_compressed, args.target_zeros, args.max_iterations)
+    mine(block_hash, ledger_hash, pub_compressed, args.target_zeros, args.start_nonce, args.max_iterations)
 
 
 if __name__ == "__main__":
