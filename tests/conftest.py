@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -211,6 +212,38 @@ class Wallet:
         return r["result"]["rows"]
 
 
+class Api:
+    """The API daemon of a node, served by uvicorn in a thread on a free port."""
+
+    def __init__(self, node: Node, key: Key | None = None):
+        import uvicorn
+
+        from sqlchaind.api import Node as ApiNode, create_app
+        from sqlchaind.db import Chain
+
+        self.node = node
+        self.dsn = f"postgresql://sqlchain_node@127.0.0.1:{node.port}/sqlchain"
+        self.chain = Chain(self.dsn, max_size=4)
+        self.api_node = ApiNode(self.chain, key)
+        self.port = free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.server = uvicorn.Server(uvicorn.Config(create_app(self.api_node), host="127.0.0.1",
+                                                    port=self.port, log_level="warning", lifespan="off"))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self.thread.start()
+        wait_for(lambda: self.server.started)
+
+    def net(self, **kw):
+        from sqlchaind.net import NetDaemon
+        return NetDaemon(self.chain, discover_every=kw.pop("discover_every", 0), **kw)
+
+    def stop(self) -> None:
+        if self.thread.is_alive():
+            self.server.should_exit = True
+            self.thread.join(5)
+        self.chain.close()
+
+
 # fixtures -------------------------------------------------------------------------------------
 
 @pytest.fixture(scope="session")
@@ -256,6 +289,20 @@ def make_node(pristine):
         except Exception:
             pass
     shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.fixture
+def make_api(make_node):
+    apis = []
+
+    def make(node: Node, key: Key | None = None) -> Api:
+        a = Api(node, key)
+        apis.append(a)
+        return a
+
+    yield make
+    for a in apis:
+        a.stop()
 
 
 @pytest.fixture
