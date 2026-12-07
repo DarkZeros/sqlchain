@@ -11,7 +11,11 @@
 //! * temporary tables, `LISTEN`, `PREPARE`, `DISCARD` and `WITH HOLD` cursors are rejected;
 //! * every setting the SQL changes (`SET …`) is rolled back when it returns;
 //! * `COMMIT`/`ROLLBACK` are impossible (SPI runs in an atomic context);
-//! * an optional timeout cancels the SQL with `query_canceled`.
+//! * an optional timeout cancels the SQL with `query_canceled`;
+//! * a function that belongs to another account runs only if it is `SECURITY DEFINER`. In plain
+//!   PostgreSQL, triggers, column defaults, views, policies and functions of another role run
+//!   with the privileges of whoever uses them, so one account could make another run its code
+//!   as that account ("trojan horse"). Here such code can only ever act as its owner.
 //!
 //! For consensus, every node must compute the same result from the same transaction:
 //!
@@ -76,6 +80,8 @@ static SANDBOX_ACCOUNT: AtomicI64 = AtomicI64::new(i64::MIN);
 /// True while state-changing account SQL runs: the determinism guard is active.
 static DETERMINISTIC: AtomicBool = AtomicBool::new(false);
 static mut PREV_POST_PARSE_ANALYZE_HOOK: pg_sys::post_parse_analyze_hook_type = None;
+static mut PREV_NEEDS_FMGR_HOOK: pg_sys::needs_fmgr_hook_type = None;
+static mut PREV_FMGR_HOOK: pg_sys::fmgr_hook_type = None;
 
 #[pg_guard]
 unsafe extern "C-unwind" {
@@ -87,6 +93,74 @@ unsafe extern "C-unwind" {
 pub unsafe extern "C-unwind" fn _PG_init() {
     PREV_POST_PARSE_ANALYZE_HOOK = pg_sys::post_parse_analyze_hook;
     pg_sys::post_parse_analyze_hook = Some(determinism_hook);
+    PREV_NEEDS_FMGR_HOOK = pg_sys::needs_fmgr_hook;
+    pg_sys::needs_fmgr_hook = Some(needs_owner_check);
+    PREV_FMGR_HOOK = pg_sys::fmgr_hook;
+    pg_sys::fmgr_hook = Some(owner_check);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Other accounts' code runs as its owner
+// ---------------------------------------------------------------------------------------------
+
+/// The owner of an account function that runs with its caller's privileges (not SECURITY
+/// DEFINER, owned by a non-superuser); None for chain and built-in functions and for SECURITY
+/// DEFINER ones.
+unsafe fn invoker_function_owner(fn_oid: pg_sys::Oid) -> Option<pg_sys::Oid> {
+    let tup = pg_sys::SearchSysCache1(
+        pg_sys::SysCacheIdentifier::PROCOID as c_int,
+        pg_sys::Datum::from(fn_oid),
+    );
+    if tup.is_null() {
+        return None;
+    }
+    let p = pg_sys::heap_tuple_get_struct::<pg_sys::FormData_pg_proc>(tup);
+    let (owner, secdef) = ((*p).proowner, (*p).prosecdef);
+    pg_sys::ReleaseSysCache(tup);
+    if secdef || pg_sys::superuser_arg(owner) {
+        None
+    } else {
+        Some(owner)
+    }
+}
+
+/// `needs_fmgr_hook`: inside the sandbox, calls of account functions go through `owner_check`.
+/// (PostgreSQL then also stops inlining those SQL functions, so none escapes the check.)
+#[pg_guard]
+unsafe extern "C-unwind" fn needs_owner_check(fn_oid: pg_sys::Oid) -> bool {
+    if let Some(prev) = PREV_NEEDS_FMGR_HOOK {
+        if prev(fn_oid) {
+            return true;
+        }
+    }
+    SANDBOX_ACCOUNT.load(Ordering::Relaxed) != i64::MIN && invoker_function_owner(fn_oid).is_some()
+}
+
+/// `fmgr_hook`: refuse to start an account function that is not SECURITY DEFINER unless its
+/// owner is the current user (inside a SECURITY DEFINER function, its owner).
+#[pg_guard]
+unsafe extern "C-unwind" fn owner_check(
+    event: pg_sys::FmgrHookEventType::Type,
+    flinfo: *mut pg_sys::FmgrInfo,
+    arg: *mut pg_sys::Datum,
+) {
+    if let Some(prev) = PREV_FMGR_HOOK {
+        prev(event, flinfo, arg);
+    }
+    if event != pg_sys::FmgrHookEventType::FHET_START || SANDBOX_ACCOUNT.load(Ordering::Relaxed) == i64::MIN {
+        return;
+    }
+    let fn_oid = (*flinfo).fn_oid;
+    if let Some(owner) = invoker_function_owner(fn_oid) {
+        if owner != pg_sys::GetUserId() {
+            let name = cstring(pg_sys::get_func_name(fn_oid));
+            let schema = cstring(pg_sys::get_namespace_name(pg_sys::get_func_namespace(fn_oid)));
+            error!(
+                "function {schema}.{name} belongs to another account and is not SECURITY DEFINER: \
+                 it would run with your privileges"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

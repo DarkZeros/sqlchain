@@ -129,6 +129,44 @@ def test_inbox_pattern(node, alice, bob):
     assert alice.rows("SELECT sender, body FROM inbox") == [[bob.acc_id, "\\x68656c6c6f"]]
 
 
+def test_other_accounts_code_runs_as_its_owner(node, alice, bob):
+    """In plain PostgreSQL, another role's functions, triggers, defaults, views and policies run
+    with the privileges of whoever uses them. sqlchain_exec only lets them run as their owner:
+    SECURITY DEFINER, or called while the owner is the current user."""
+    a, b = alice.acc_id, bob.acc_id
+    alice.exec(f"""
+        CREATE FUNCTION who() RETURNS text LANGUAGE sql AS $$ SELECT current_user::text $$;
+        CREATE FUNCTION who_def() RETURNS text LANGUAGE sql SECURITY DEFINER
+          SET search_path FROM CURRENT AS $$ SELECT who() $$;
+        CREATE TABLE d(x int, w text DEFAULT who());
+        CREATE VIEW v AS SELECT who() AS w;
+        CREATE TABLE p(x int);
+        INSERT INTO p VALUES (1);
+        ALTER TABLE p ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY everyone ON p USING (who() IS NOT NULL);
+        GRANT USAGE ON SCHEMA schema_{a} TO PUBLIC;
+        GRANT INSERT ON d TO PUBLIC; GRANT SELECT ON v, p TO PUBLIC;""")
+    assert alice.rows("SELECT who(), who_def()") == [[f"role_{a}", f"role_{a}"]]   # own code
+    assert bob.rows(f"SELECT schema_{a}.who_def()") == [[f"role_{a}"]]              # SECURITY DEFINER
+    for sql in (f"SELECT schema_{a}.who()",                                         # function
+                f"INSERT INTO schema_{a}.d(x) VALUES (1)",                          # column default
+                f"SELECT * FROM schema_{a}.v",                                      # view
+                f"SELECT * FROM schema_{a}.p"):                                     # policy
+        fails(bob, sql, f"function schema_{a}.who belongs to another account")
+        if sql.startswith("SELECT"):                                                # paid queries too
+            q = bob.query(sql)
+            assert q["status"] == "error" and "belongs to another account" in q["error"], q
+    # The other way round: Alice's SECURITY DEFINER code runs as Alice, so Bob's function that
+    # it calls would run with Alice's privileges, and is refused too.
+    bob.exec(f"CREATE FUNCTION helper() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$; "
+             f"GRANT USAGE ON SCHEMA schema_{b} TO PUBLIC")
+    alice.exec(f"CREATE FUNCTION uses_bob() RETURNS int LANGUAGE sql SECURITY DEFINER "
+               f"AS $$ SELECT schema_{b}.helper() $$")
+    fails(alice, "SELECT uses_bob()", f"function schema_{b}.helper belongs to another account")
+    fails(bob, f"SELECT schema_{a}.uses_bob()", "belongs to another account")
+    assert bob.rows("SELECT helper()") == [[1]]
+
+
 def test_ecdsa_verify_is_available_to_accounts(node, alice):
     msg = b"hello"
     sig = ALICE.sign(msg)
