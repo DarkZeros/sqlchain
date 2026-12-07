@@ -1,15 +1,21 @@
--- SQLChain node schema, part 4: blocks, mining, follower import, genesis, pruning.
+-- SQLChain node schema, part 4: blocks, mining, import, genesis, pruning.
 --
--- Block lifecycle (producer):
---   1. Entries accumulate in the open block (chain_state.open_height).
---   2. get_block_template() seals it: expired accounts are deleted, account sizes and content
---      hashes are recomputed, the header is written; new entries go to the next block.
---   3. A miner finds a nonce such that
---        pow_hash = sha256(block_hash || ledger_hash || miner_pub || int8(nonce))
---      has at least `difficulty` leading zero bits, and calls submit_block().
---   4. submit_block() verifies it, stores it and logs the coinbase entries (in the next block).
--- Followers import mined blocks with import_block(): they replay the entries, seal the block
--- themselves with the producer's timestamp and difficulty, and check that every hash matches.
+-- Open proof of work (D4, docs/NETWORK.md): any node builds blocks and any miner mines them;
+-- every node follows the chain with the most work it knows.
+--
+--   1. A node builds a template from its pool (build_block): the transactions it can apply on
+--      top of its chain, then the coinbase (the block reward to the miner, server_fee_share_bp
+--      of the block's fees to the node; the rest of the fees is burned). It seals the block:
+--      expired accounts are deleted, account sizes and content hashes are recomputed, and the
+--      header commits to the state hash of the database after the block (ledger_hash). All of it
+--      is rolled back: the node signs the header (the API daemon holds the key) and keeps the
+--      template for miners.
+--   2. A miner finds a nonce such that pow_hash = sha256(block_hash || int8(nonce)) has at
+--      least `difficulty` leading zero bits.
+--   3. Every node, the builder included, applies the mined block with import_block(): it
+--      replays the entries, seals the block itself and checks that every hash, the signature and
+--      the proof of work match. The network daemon decides which blocks to import (fork choice,
+--      sqlchaind/consensus.py).
 
 -- Difficulty for block p_height sealed at p_ts: one bit up if recent blocks came faster than
 -- 2/3 of block_rate_ms, one bit down if slower than 3/2 of it.
@@ -38,8 +44,42 @@ BEGIN
 END
 $$;
 
--- Seal the open block. Shared by the producer, followers and genesis, so all compute the same.
-CREATE FUNCTION sqlchain.seal_block(p_ts bigint, p_difficulty int) RETURNS sqlchain.blocks
+-- Coinbase of the open block, its last entries: 0 = the block reward to the miner, 1 = the
+-- server's share of the block's exec and transfer fees. Outputs of zero are left out.
+CREATE FUNCTION sqlchain.coinbase_outputs(p_miner_pub bytea, p_server_pub bytea)
+RETURNS TABLE (idx int, to_pub bytea, amount bigint)
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+  SELECT 0, p_miner_pub, sqlchain.cfg('block_reward') WHERE sqlchain.cfg('block_reward') > 0
+  UNION ALL
+  SELECT 1, p_server_pub, share
+    FROM (SELECT block_fees * sqlchain.cfg('server_fee_share_bp') / 10000 AS share
+            FROM sqlchain.chain_state) f
+   WHERE share > 0
+  ORDER BY 1
+$$;
+
+CREATE FUNCTION sqlchain.apply_coinbase(p_idx int, p_miner_pub bytea, p_server_pub bytea, p_ts bigint)
+RETURNS sqlchain.tx_log
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  o record;
+  h bigint := sqlchain.block_height();
+BEGIN
+  SELECT * INTO o FROM sqlchain.coinbase_outputs(p_miner_pub, p_server_pub) WHERE idx = p_idx;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'block % has no coinbase output %', h, p_idx USING ERRCODE = 'SQ011';
+  END IF;
+  PERFORM sqlchain.credit(o.to_pub, o.amount);
+  RETURN sqlchain.log_entry(p_ts, 'coinbase', NULL, p_idx, 0, h, NULL, NULL, o.to_pub, o.amount,
+                            NULL, NULL,
+                            sqlchain.unsigned_tx_hash('coinbase', h, p_idx, o.to_pub, o.amount, NULL),
+                            'ok', NULL);
+END
+$$;
+
+-- Seal the open block. Shared by templates, imports and genesis, so all compute the same.
+CREATE FUNCTION sqlchain.seal_block(p_ts bigint, p_difficulty int, p_server_pub bytea, p_miner_pub bytea)
+RETURNS sqlchain.blocks
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
   st sqlchain.chain_state;
@@ -52,6 +92,7 @@ BEGIN
   b.height := st.open_height;
   IF b.height = 0 THEN
     b.prev_hash := sqlchain.zero_hash();
+    b.chain_work := 0;
   ELSE
     SELECT * INTO prev FROM sqlchain.blocks WHERE height = b.height - 1;
     IF prev.pow_hash IS NULL THEN
@@ -62,6 +103,7 @@ BEGIN
         USING ERRCODE = 'SQ011';
     END IF;
     b.prev_hash := prev.pow_hash;
+    b.chain_work := prev.chain_work;
   END IF;
   IF p_ts < st.last_ts THEN
     RAISE EXCEPTION 'block % timestamp % is before its last entry (%)', b.height, p_ts, st.last_ts
@@ -88,154 +130,122 @@ BEGIN
   b.ledger_hash := sqlchain.ledger_hash();
   b.ts := p_ts;
   b.difficulty := p_difficulty;
+  b.server_pub := p_server_pub;
+  b.miner_pub := p_miner_pub;
+  b.chain_work := b.chain_work + sqlchain.block_work(p_difficulty);
   SELECT count(*) INTO b.n_entries FROM sqlchain.tx_log WHERE height = b.height;
-  b.block_hash := sqlchain.block_hash(b.height, b.prev_hash, b.tx_root, b.ts, b.difficulty);
+  b.block_hash := sqlchain.block_hash(b.height, b.prev_hash, b.tx_root, b.ledger_hash, b.ts,
+                                      b.difficulty, b.server_pub, b.miner_pub);
   INSERT INTO sqlchain.blocks VALUES (b.*);
   UPDATE sqlchain.chain_state
-     SET open_height = b.height + 1, block_root = sqlchain.zero_hash(), last_ts = p_ts;
+     SET open_height = b.height + 1, block_root = sqlchain.zero_hash(), last_ts = p_ts, block_fees = 0;
   RETURN b;
 END
 $$;
 
--- Coinbase outputs of a mined block: 0 = the miner, 1 = the producer's share.
-CREATE FUNCTION sqlchain.coinbase_outputs(p_height bigint)
-RETURNS TABLE (idx int, to_pub bytea, amount bigint)
+CREATE FUNCTION sqlchain.tip() RETURNS sqlchain.blocks
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-  WITH r AS (
-    SELECT b.miner_pub,
-           sqlchain.cfg('block_reward') AS reward,
-           sqlchain.cfg('block_reward') * sqlchain.cfg('producer_share_bp') / 10000 AS share,
-           sqlchain.hex(s.config ->> 'producer_pub') AS producer
-      FROM sqlchain.blocks b, sqlchain.chain_state s
-     WHERE b.height = p_height AND b.pow_hash IS NOT NULL
-  )
-  SELECT 0, miner_pub, reward - share FROM r WHERE reward - share > 0
-  UNION ALL
-  SELECT 1, producer, share FROM r WHERE share > 0
+  SELECT b.* FROM sqlchain.blocks b, sqlchain.chain_state s WHERE b.height = s.open_height - 1
 $$;
 
-CREATE FUNCTION sqlchain.apply_coinbase(p_height bigint, p_idx int, p_ts bigint) RETURNS sqlchain.tx_log
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-  o record;
-BEGIN
-  SELECT * INTO o FROM sqlchain.coinbase_outputs(p_height) WHERE idx = p_idx;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'block % has no coinbase output %', p_height, p_idx USING ERRCODE = 'SQ011';
-  END IF;
-  PERFORM sqlchain.credit(o.to_pub, o.amount);
-  RETURN sqlchain.log_entry(p_ts, 'coinbase', NULL, p_idx, 0, p_height, NULL, NULL, o.to_pub,
-                            o.amount, NULL, NULL,
-                            sqlchain.unsigned_tx_hash('coinbase', p_height, p_idx, o.to_pub, o.amount, NULL),
-                            'ok', NULL);
-END
-$$;
+-- Building blocks ------------------------------------------------------------------------------
 
--- Producer entry points ------------------------------------------------------------------------
-
--- The block to mine: the sealed, unmined block, sealing the open block first if needed.
-CREATE FUNCTION sqlchain.get_block_template() RETURNS jsonb
+-- Build the next block on this node's chain from its pool, for p_miner_pub, signed later by
+-- p_server_pub (this node's key). Nothing is kept: returns
+--   {"header": {...without server_sig, nonce, pow_hash}, "entries": [...],
+--    "results": {tx_hash: {"status", "error", "result"}}, "dropped": n}
+-- Pooled transactions that can never apply are dropped from the pool; those that may apply
+-- later (an earlier nonce or the account itself still missing, not enough credits yet) stay.
+CREATE FUNCTION sqlchain.build_block(p_server_pub text, p_miner_pub text, p_max_entries int DEFAULT 500)
+RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
-  b sqlchain.blocks;
+  server bytea;
+  miner bytea;
   st sqlchain.chain_state;
+  seqs jsonb;
   v_ts bigint;
-BEGIN
-  PERFORM sqlchain.entry_guard('producer');
-  PERFORM sqlchain.chain_lock();
-  SELECT * INTO b FROM sqlchain.blocks WHERE pow_hash IS NULL;
-  IF NOT FOUND THEN
-    SELECT * INTO st FROM sqlchain.chain_state;
-    IF st.chain_id IS NULL THEN
-      RAISE EXCEPTION 'this node has no genesis block' USING ERRCODE = 'SQ008';
-    END IF;
-    v_ts := greatest(sqlchain.now_ms(), st.last_ts,
-                   (SELECT ts + 1 FROM sqlchain.blocks WHERE height = st.open_height - 1));
-    b := sqlchain.seal_block(v_ts, sqlchain.next_difficulty(st.open_height, v_ts));
-  END IF;
-  RETURN sqlchain.block_json(b);
-END
-$$;
-
--- Producer: store the producer's signature of the sealed block (the API daemon holds the key and
--- signs before handing the template to miners). Returns the template, now signed.
-CREATE FUNCTION sqlchain.sign_block(p_height bigint, p_sig text) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE
-  b sqlchain.blocks;
-  sig bytea;
-BEGIN
-  PERFORM sqlchain.entry_guard('producer');
-  PERFORM sqlchain.chain_lock();
-  SELECT * INTO b FROM sqlchain.blocks WHERE height = p_height AND height > 0 FOR UPDATE;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'block % is not sealed', p_height USING ERRCODE = 'SQ010';
-  END IF;
-  IF b.producer_sig IS NOT NULL THEN
-    RETURN sqlchain.block_json(b);
-  END IF;
-  BEGIN
-    sig := sqlchain.hex(p_sig);
-  EXCEPTION WHEN data_exception THEN
-    sig := NULL;
-  END;
-  IF sig IS NULL OR NOT sqlchain.verify_signature(sqlchain.producer_pub(),
-                                                  sqlchain.seal_message(b.block_hash, b.ledger_hash), sig) THEN
-    RAISE EXCEPTION 'not a signature of block % by the producer key %', p_height,
-      sqlchain.to_hex(sqlchain.producer_pub()) USING ERRCODE = 'SQ010';
-  END IF;
-  UPDATE sqlchain.blocks SET producer_sig = sig WHERE height = p_height RETURNING * INTO b;
-  RETURN sqlchain.block_json(b);
-END
-$$;
-
--- Submit a proof of work for the sealed (and signed) block.
-CREATE FUNCTION sqlchain.submit_block(p_height bigint, p_miner_pub text, p_nonce bigint) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE
-  b sqlchain.blocks;
-  pub bytea;
-  pow bytea;
+  r record;
   o record;
-  v_ts bigint;
+  res jsonb;
+  results jsonb := '{}';
+  done bytea[] := '{}';
+  dropped bytea[] := '{}';
+  n int := 0;
+  progress boolean;
+  b sqlchain.blocks;
+  out jsonb;
 BEGIN
-  PERFORM sqlchain.entry_guard('producer');
-  PERFORM sqlchain.chain_lock();
+  PERFORM sqlchain.entry_guard();
   BEGIN
-    pub := sqlchain.hex(p_miner_pub);
+    server := sqlchain.hex(p_server_pub);
+    miner := sqlchain.hex(p_miner_pub);
   EXCEPTION WHEN data_exception THEN
-    pub := NULL;
+    NULL;
   END;
-  IF NOT sqlchain.valid_pub(pub) THEN
-    RAISE EXCEPTION 'miner_pub must be a 33-byte compressed public key' USING ERRCODE = 'SQ010';
+  IF NOT sqlchain.valid_pub(server) OR NOT sqlchain.valid_pub(miner) THEN
+    RAISE EXCEPTION 'server and miner keys must be 33-byte compressed public keys (hex)'
+      USING ERRCODE = 'SQ010';
   END IF;
-  SELECT * INTO b FROM sqlchain.blocks WHERE height = p_height FOR UPDATE;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'block % is not sealed', p_height USING ERRCODE = 'SQ010';
+  PERFORM sqlchain.chain_lock();
+  SELECT * INTO st FROM sqlchain.chain_state;
+  IF st.chain_id IS NULL THEN
+    RAISE EXCEPTION 'this node has no genesis block' USING ERRCODE = 'SQ008';
   END IF;
-  IF b.pow_hash IS NOT NULL THEN
-    RAISE EXCEPTION 'block % is already mined', p_height USING ERRCODE = 'SQ010';
-  END IF;
-  IF b.producer_sig IS NULL THEN
-    RAISE EXCEPTION 'block % is not signed by the producer yet', p_height USING ERRCODE = 'SQ010';
-  END IF;
-  pow := sqlchain.pow_hash(b.block_hash, b.ledger_hash, pub, p_nonce);
-  IF sqlchain.leading_zero_bits(pow) < b.difficulty THEN
-    RAISE EXCEPTION 'proof of work has % leading zero bits, % needed',
-      sqlchain.leading_zero_bits(pow), b.difficulty USING ERRCODE = 'SQ010';
-  END IF;
-  UPDATE sqlchain.blocks SET miner_pub = pub, nonce = p_nonce, pow_hash = pow WHERE height = p_height;
-  v_ts := greatest(sqlchain.now_ms(), (SELECT last_ts FROM sqlchain.chain_state));
-  FOR o IN SELECT idx FROM sqlchain.coinbase_outputs(p_height) ORDER BY idx LOOP
-    PERFORM sqlchain.apply_coinbase(p_height, o.idx, v_ts);
-  END LOOP;
-  RETURN jsonb_build_object('accepted', true, 'height', p_height, 'pow_hash', sqlchain.to_hex(pow));
+  v_ts := greatest(sqlchain.now_ms(), st.last_ts, (sqlchain.tip()).ts + 1);
+  seqs := sqlchain.sequence_state();
+  BEGIN
+    -- Several passes: a transaction can make another one valid (a transfer creates the account
+    -- that sends the next one).
+    LOOP
+      progress := false;
+      FOR r IN SELECT tx_hash, tx FROM node.mempool
+                WHERE NOT tx_hash = ANY (done) AND NOT tx_hash = ANY (dropped)
+                ORDER BY acc_id, kind = 'query', nonce, received_at
+      LOOP
+        EXIT WHEN n >= p_max_entries;
+        BEGIN
+          res := sqlchain.apply_tx(sqlchain.parse_tx(r.tx), v_ts, NULL);
+          results := results || jsonb_build_object(sqlchain.to_hex(r.tx_hash),
+                                                   res - 'seq' - 'height' - 'tx_hash');
+          done := done || r.tx_hash;
+          n := n + 1;
+          progress := true;
+        EXCEPTION
+          WHEN SQLSTATE 'SQ003' OR SQLSTATE 'SQ005' OR SQLSTATE 'SQ007' THEN
+            NULL;                                   -- not yet
+          WHEN others THEN
+            dropped := dropped || r.tx_hash;        -- never: stale, bad, timed out
+        END;
+      END LOOP;
+      EXIT WHEN NOT progress OR n >= p_max_entries;
+    END LOOP;
+    FOR o IN SELECT idx FROM sqlchain.coinbase_outputs(miner, server) LOOP
+      PERFORM sqlchain.apply_coinbase(o.idx, miner, server, v_ts);
+    END LOOP;
+    b := sqlchain.seal_block(v_ts, sqlchain.next_difficulty(st.open_height, v_ts), server, miner);
+    out := jsonb_build_object(
+      'header', sqlchain.block_json(b),
+      'entries', coalesce((SELECT jsonb_agg(sqlchain.entry_json(l) ORDER BY l.seq)
+                             FROM sqlchain.tx_log l WHERE l.height = b.height), '[]'::jsonb),
+      'results', results);
+    RAISE SQLSTATE 'SQ098';
+  EXCEPTION
+    WHEN SQLSTATE 'SQ098' THEN
+      NULL;                                         -- rolled back: only `out` remains
+    WHEN others THEN
+      PERFORM sqlchain.restore_sequences(seqs);
+      RAISE;
+  END;
+  PERFORM sqlchain.restore_sequences(seqs);
+  DELETE FROM node.mempool WHERE tx_hash = ANY (dropped);
+  RETURN out || jsonb_build_object('dropped', cardinality(dropped));
 END
 $$;
 
 -- Export and import ----------------------------------------------------------------------------
 
--- A mined block with all its entries: {"header": {...}, "entries": [...]}.
+-- A block of this node's chain with all its entries: {"header": {...}, "entries": [...]}.
 CREATE FUNCTION sqlchain.block_export(p_height bigint) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -256,12 +266,12 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION sqlchain.replay_entry(e jsonb) RETURNS void
+CREATE FUNCTION sqlchain.replay_entry(e jsonb, p_miner_pub bytea, p_server_pub bytea) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
   st sqlchain.chain_state;
   k sqlchain.tx_kind;
-  got bytea;
+  got sqlchain.tx_log;
 BEGIN
   SELECT * INTO st FROM sqlchain.chain_state;
   IF (e ->> 'seq')::bigint IS DISTINCT FROM st.last_seq + 1
@@ -274,7 +284,7 @@ BEGIN
     IF k IN ('exec', 'query', 'transfer') THEN
       PERFORM sqlchain.apply_tx(sqlchain.parse_tx(e), (e ->> 'ts')::bigint, e);
     ELSIF k = 'coinbase' THEN
-      PERFORM sqlchain.apply_coinbase((e ->> 'ref_height')::bigint, (e ->> 'nonce')::int,
+      PERFORM sqlchain.apply_coinbase((e ->> 'nonce')::int, p_miner_pub, p_server_pub,
                                       (e ->> 'ts')::bigint);
     ELSE
       RAISE EXCEPTION 'unexpected % entry', k USING ERRCODE = 'SQ011';
@@ -282,89 +292,138 @@ BEGIN
   EXCEPTION WHEN others THEN
     RAISE EXCEPTION 'entry % (%) rejected: %', e ->> 'seq', k, SQLERRM USING ERRCODE = 'SQ011';
   END;
-  SELECT entry_hash INTO got FROM sqlchain.tx_log WHERE seq = st.last_seq + 1;
-  IF got IS DISTINCT FROM sqlchain.hex(e ->> 'entry_hash') THEN
-    RAISE EXCEPTION 'entry % differs: hash % here, % on the producer', e ->> 'seq',
-      sqlchain.to_hex(got), e ->> 'entry_hash' USING ERRCODE = 'SQ011';
+  -- The whole entry as logged here, not only its hash: a block says nothing it did not do.
+  SELECT * INTO got FROM sqlchain.tx_log WHERE seq = st.last_seq + 1;
+  IF sqlchain.entry_json(got) IS DISTINCT FROM e THEN
+    RAISE EXCEPTION 'entry % differs: % here, % in the block', e ->> 'seq',
+      sqlchain.entry_json(got), e USING ERRCODE = 'SQ011';
   END IF;
 END
 $$;
 
--- Follower: import the next mined block from the producer (the output of block_export).
--- Everything is checked; on any difference nothing is applied and SQ011 is raised.
+-- Any node: apply a mined block (the output of block_export) on top of this node's chain.
+-- Everything is checked; on any difference nothing is applied and SQ011 is raised. A block
+-- that does not extend this node's tip raises SQ012 (fork choice handles those).
 CREATE FUNCTION sqlchain.import_block(p_block jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   hd jsonb := p_block -> 'header';
   h bigint;
+  tip sqlchain.blocks;
   e jsonb;
   b sqlchain.blocks;
-  v_ts bigint := (hd ->> 'ts')::bigint;
-  d int := (hd ->> 'difficulty')::int;
-  pub bytea := sqlchain.hex(hd ->> 'miner_pub');
-  v_nonce bigint := (hd ->> 'nonce')::bigint;
-  sig bytea := sqlchain.hex(hd ->> 'producer_sig');
+  v_ts bigint;
+  d int;
+  server bytea;
+  miner bytea;
+  v_nonce bigint;
+  sig bytea;
   pow bytea;
+  cb int[] := '{}';
+  seqs jsonb;
 BEGIN
-  PERFORM sqlchain.entry_guard('follower');
+  PERFORM sqlchain.entry_guard();
   PERFORM sqlchain.chain_lock();
+  BEGIN
+    v_ts := (hd ->> 'ts')::bigint;
+    d := (hd ->> 'difficulty')::int;
+    v_nonce := (hd ->> 'nonce')::bigint;
+    server := sqlchain.hex(hd ->> 'server_pub');
+    miner := sqlchain.hex(hd ->> 'miner_pub');
+    sig := sqlchain.hex(hd ->> 'server_sig');
+  EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'malformed block header: %', SQLERRM USING ERRCODE = 'SQ011';
+  END;
   h := sqlchain.block_height();
-  IF (hd ->> 'height')::bigint IS DISTINCT FROM h THEN
-    RAISE EXCEPTION 'expected block %, got %', h, hd ->> 'height' USING ERRCODE = 'SQ010';
+  tip := sqlchain.tip();
+  IF (hd ->> 'height')::bigint IS DISTINCT FROM h
+     OR sqlchain.hex(hd ->> 'prev_hash') IS DISTINCT FROM tip.pow_hash THEN
+    RAISE EXCEPTION 'block % (on %) does not extend this node''s tip %:%', hd ->> 'height',
+      hd ->> 'prev_hash', h - 1, sqlchain.to_hex(tip.pow_hash) USING ERRCODE = 'SQ012';
   END IF;
-  FOR e IN SELECT value FROM jsonb_array_elements(p_block -> 'entries') ORDER BY (value ->> 'seq')::bigint
-  LOOP
-    PERFORM sqlchain.replay_entry(e);
-  END LOOP;
+  IF NOT sqlchain.valid_pub(server) OR NOT sqlchain.valid_pub(miner) OR v_ts IS NULL OR d IS NULL
+     OR v_nonce IS NULL THEN
+    RAISE EXCEPTION 'block %: incomplete header', h USING ERRCODE = 'SQ011';
+  END IF;
+  -- Cheap checks first: the header's hash, its proof of work and its signature.
+  IF sqlchain.block_hash(h, tip.pow_hash, sqlchain.hex(hd ->> 'tx_root'), sqlchain.hex(hd ->> 'ledger_hash'),
+                         v_ts, d, server, miner) IS DISTINCT FROM sqlchain.hex(hd ->> 'block_hash') THEN
+    RAISE EXCEPTION 'block %: block_hash does not match the header', h USING ERRCODE = 'SQ011';
+  END IF;
+  pow := sqlchain.pow_hash(sqlchain.hex(hd ->> 'block_hash'), v_nonce);
+  IF pow IS DISTINCT FROM sqlchain.hex(hd ->> 'pow_hash') OR sqlchain.leading_zero_bits(pow) < d THEN
+    RAISE EXCEPTION 'block %: invalid proof of work', h USING ERRCODE = 'SQ011';
+  END IF;
+  IF sig IS NULL OR NOT sqlchain.verify_signature(server,
+                                                  sqlchain.seal_message(sqlchain.hex(hd ->> 'block_hash')), sig) THEN
+    RAISE EXCEPTION 'block %: not signed by its server %', h, hd ->> 'server_pub' USING ERRCODE = 'SQ011';
+  END IF;
   IF d IS DISTINCT FROM sqlchain.next_difficulty(h, v_ts) THEN
     RAISE EXCEPTION 'block %: difficulty % should be %', h, d, sqlchain.next_difficulty(h, v_ts)
       USING ERRCODE = 'SQ011';
   END IF;
-  b := sqlchain.seal_block(v_ts, d);
-  IF b.n_entries IS DISTINCT FROM (hd ->> 'n_entries')::int
-     OR b.tx_root IS DISTINCT FROM sqlchain.hex(hd ->> 'tx_root') THEN
-    RAISE EXCEPTION 'block %: entries differ (tx_root % here, % on the producer)', h,
-      sqlchain.to_hex(b.tx_root), hd ->> 'tx_root' USING ERRCODE = 'SQ011';
-  END IF;
-  IF b.ledger_hash IS DISTINCT FROM sqlchain.hex(hd ->> 'ledger_hash') THEN
-    RAISE EXCEPTION 'block %: ledger differs (ledger_hash % here, % on the producer)', h,
-      sqlchain.to_hex(b.ledger_hash), hd ->> 'ledger_hash' USING ERRCODE = 'SQ011';
-  END IF;
-  IF b.block_hash IS DISTINCT FROM sqlchain.hex(hd ->> 'block_hash') THEN
-    RAISE EXCEPTION 'block %: header differs (block_hash % here, % on the producer)', h,
-      sqlchain.to_hex(b.block_hash), hd ->> 'block_hash' USING ERRCODE = 'SQ011';
-  END IF;
-  IF sig IS NULL OR NOT sqlchain.verify_signature(sqlchain.producer_pub(),
-                                                  sqlchain.seal_message(b.block_hash, b.ledger_hash), sig) THEN
-    RAISE EXCEPTION 'block %: not signed by the producer', h USING ERRCODE = 'SQ011';
-  END IF;
-  IF NOT sqlchain.valid_pub(pub) OR v_nonce IS NULL THEN
-    RAISE EXCEPTION 'block % is not mined', h USING ERRCODE = 'SQ011';
-  END IF;
-  pow := sqlchain.pow_hash(b.block_hash, b.ledger_hash, pub, v_nonce);
-  IF pow IS DISTINCT FROM sqlchain.hex(hd ->> 'pow_hash') OR sqlchain.leading_zero_bits(pow) < d THEN
-    RAISE EXCEPTION 'block %: invalid proof of work', h USING ERRCODE = 'SQ011';
-  END IF;
-  UPDATE sqlchain.blocks SET producer_sig = sig, miner_pub = pub, nonce = v_nonce, pow_hash = pow
-   WHERE height = h;
+
+  -- A rejected block is rolled back, but sequence positions are not: they are put back, or this
+  -- node would number rows differently from the others in the next blocks.
+  seqs := sqlchain.sequence_state();
+  BEGIN
+    FOR e IN SELECT value FROM jsonb_array_elements(p_block -> 'entries') ORDER BY (value ->> 'seq')::bigint
+    LOOP
+      IF e ->> 'kind' = 'coinbase' THEN
+        cb := cb || (e ->> 'nonce')::int;
+      ELSIF cardinality(cb) > 0 THEN
+        RAISE EXCEPTION 'block %: transactions after the coinbase', h USING ERRCODE = 'SQ011';
+      END IF;
+      PERFORM sqlchain.replay_entry(e, miner, server);
+    END LOOP;
+    IF cb IS DISTINCT FROM ARRAY(SELECT idx FROM sqlchain.coinbase_outputs(miner, server)) THEN
+      RAISE EXCEPTION 'block %: the coinbase must be outputs % (has %)', h,
+        ARRAY(SELECT idx FROM sqlchain.coinbase_outputs(miner, server)), cb USING ERRCODE = 'SQ011';
+    END IF;
+    b := sqlchain.seal_block(v_ts, d, server, miner);
+    IF b.n_entries IS DISTINCT FROM (hd ->> 'n_entries')::int
+       OR b.tx_root IS DISTINCT FROM sqlchain.hex(hd ->> 'tx_root') THEN
+      RAISE EXCEPTION 'block %: entries differ (tx_root % here, % in the block)', h,
+        sqlchain.to_hex(b.tx_root), hd ->> 'tx_root' USING ERRCODE = 'SQ011';
+    END IF;
+    IF b.ledger_hash IS DISTINCT FROM sqlchain.hex(hd ->> 'ledger_hash') THEN
+      RAISE EXCEPTION 'block %: state differs (ledger_hash % here, % in the block)', h,
+        sqlchain.to_hex(b.ledger_hash), hd ->> 'ledger_hash' USING ERRCODE = 'SQ011';
+    END IF;
+    IF b.block_hash IS DISTINCT FROM sqlchain.hex(hd ->> 'block_hash') THEN
+      RAISE EXCEPTION 'block %: header differs (block_hash % here, % in the block)', h,
+        sqlchain.to_hex(b.block_hash), hd ->> 'block_hash' USING ERRCODE = 'SQ011';
+    END IF;
+    UPDATE sqlchain.blocks SET server_sig = sig, nonce = v_nonce, pow_hash = pow WHERE height = h
+    RETURNING * INTO b;
+    IF sqlchain.block_json(b) IS DISTINCT FROM hd THEN
+      RAISE EXCEPTION 'block %: header differs: % here, % in the block', h, sqlchain.block_json(b), hd
+        USING ERRCODE = 'SQ011';
+    END IF;
+  EXCEPTION WHEN others THEN
+    PERFORM sqlchain.restore_sequences(seqs);
+    RAISE;
+  END;
   PERFORM sqlchain.pool_prune();
   RETURN jsonb_build_object('height', h, 'entries', b.n_entries,
                             'ledger_hash', sqlchain.to_hex(b.ledger_hash),
-                            'pow_hash', sqlchain.to_hex(pow));
+                            'pow_hash', sqlchain.to_hex(pow), 'chain_work', b.chain_work);
 END
 $$;
 
 -- Pruning (D8): drop the SQL and signatures of entries more than p_keep_blocks blocks old.
 -- Headers and entry hashes stay, so the chain can still be verified; a pruned node cannot
--- serve those blocks to followers that sync from scratch.
+-- serve those blocks to nodes that sync from scratch. Blocks that are not final yet are always
+-- kept (a checkpoint restore replays them).
 CREATE FUNCTION sqlchain.prune(p_keep_blocks bigint) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   n bigint;
+  keep bigint := greatest(p_keep_blocks, sqlchain.cfg('confirmations') + 1);
 BEGIN
-  PERFORM sqlchain.entry_guard(NULL);
+  PERFORM sqlchain.entry_guard();
   UPDATE sqlchain.tx_log SET payload = NULL, signature = NULL
-   WHERE height < sqlchain.block_height() - p_keep_blocks
+   WHERE height < sqlchain.block_height() - keep
      AND kind IN ('exec', 'query', 'transfer') AND signature IS NOT NULL;
   GET DIAGNOSTICS n = ROW_COUNT;
   RETURN n;
@@ -377,16 +436,19 @@ CREATE FUNCTION sqlchain.status() RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
   SELECT jsonb_build_object(
     'chain_id', sqlchain.to_hex(s.chain_id),
-    'role', sqlchain.node_setting('role', 'producer'),
     'node_pub', sqlchain.node_setting('node_pub'),
     'free_reads', sqlchain.node_setting('free_reads', 'off') = 'on',
+    'height', t.height,
+    'mined_height', t.height,
+    'tip_hash', sqlchain.to_hex(t.pow_hash),
+    'chain_work', t.chain_work,
+    'final_height', sqlchain.node_setting('final_height')::bigint,
     'open_height', s.open_height,
-    'mined_height', (SELECT max(height) FROM sqlchain.blocks WHERE pow_hash IS NOT NULL),
     'last_seq', s.last_seq,
     'accounts', (SELECT count(*) FROM sqlchain.ledger),
     'pool', (SELECT count(*) FROM node.mempool),
     'config', s.config)
-  FROM sqlchain.chain_state s
+  FROM sqlchain.chain_state s LEFT JOIN sqlchain.blocks t ON t.height = s.open_height - 1
 $$;
 
 -- Genesis --------------------------------------------------------------------------------------
@@ -412,17 +474,17 @@ BEGIN
     RAISE EXCEPTION 'genesis was already applied';
   END IF;
   FOREACH k IN ARRAY ARRAY[
-    'block_reward', 'producer_share_bp', 'block_rate_ms', 'initial_difficulty', 'min_difficulty',
-    'max_difficulty', 'retarget_window', 'min_fee_exec', 'min_fee_query', 'min_fee_transfer',
-    'fee_per_byte', 'rent_per_kib_block', 'account_overhead_bytes', 'object_overhead_bytes',
-    'tx_timeout_ms', 'max_payload_bytes', 'max_result_rows', 'query_window']
+    'block_reward', 'server_fee_share_bp', 'confirmations', 'block_rate_ms', 'initial_difficulty',
+    'min_difficulty', 'max_difficulty', 'retarget_window', 'min_fee_exec', 'min_fee_query',
+    'min_fee_transfer', 'fee_per_byte', 'rent_per_kib_block', 'account_overhead_bytes',
+    'object_overhead_bytes', 'tx_timeout_ms', 'max_payload_bytes', 'max_result_rows', 'query_window']
   LOOP
     IF jsonb_typeof(c -> k) IS DISTINCT FROM 'number' OR (c ->> k)::numeric < 0 THEN
       RAISE EXCEPTION 'genesis config: % must be a non-negative number', k;
     END IF;
   END LOOP;
-  IF NOT sqlchain.valid_pub(sqlchain.hex(c ->> 'producer_pub')) THEN
-    RAISE EXCEPTION 'genesis config: producer_pub must be a compressed public key (hex)';
+  IF (c ->> 'server_fee_share_bp')::numeric > 10000 THEN
+    RAISE EXCEPTION 'genesis config: server_fee_share_bp is in basis points (at most 10000)';
   END IF;
   IF ts IS NULL THEN
     RAISE EXCEPTION 'genesis: timestamp (Unix ms) is required';
@@ -441,15 +503,28 @@ BEGIN
     PERFORM sqlchain.log_entry(ts, 'genesis', NULL, i, 0, 0, NULL, NULL, pub, amt, NULL, NULL,
                                sqlchain.unsigned_tx_hash('genesis', 0, i, pub, amt, NULL), 'ok', NULL);
   END LOOP;
-  b := sqlchain.seal_block(ts, 0);
-  pow := sqlchain.pow_hash(b.block_hash, b.ledger_hash, sqlchain.zero_pub(), 0);
-  UPDATE sqlchain.blocks SET miner_pub = sqlchain.zero_pub(), nonce = 0, pow_hash = pow WHERE height = 0;
+  b := sqlchain.seal_block(ts, 0, sqlchain.zero_pub(), sqlchain.zero_pub());
+  pow := sqlchain.pow_hash(b.block_hash, 0);
+  UPDATE sqlchain.blocks SET nonce = 0, pow_hash = pow WHERE height = 0;
   UPDATE sqlchain.chain_state SET chain_id = pow;
   RETURN sqlchain.to_hex(pow);
 END
 $$;
 
--- Node settings (role, node_pub, free_reads, …), applied by the setup tool.
+-- The genesis document of this chain, rebuilt from block 0: for nodes that join, and for the
+-- node's own checkpoint databases.
+CREATE FUNCTION sqlchain.genesis_doc() RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT jsonb_build_object(
+    'timestamp', (SELECT ts FROM sqlchain.blocks WHERE height = 0),
+    'config', (SELECT config FROM sqlchain.chain_state),
+    'allocations', coalesce((SELECT jsonb_agg(jsonb_build_object('pub', sqlchain.to_hex(to_pub),
+                                                                 'credits', amount) ORDER BY nonce)
+                               FROM sqlchain.tx_log WHERE height = 0 AND kind = 'genesis' AND nonce > 0),
+                            '[]'::jsonb))
+$$;
+
+-- Node settings (node_pub, free_reads, …), applied by the setup tool.
 CREATE FUNCTION sqlchain.configure_node(p_settings jsonb) RETURNS void
 LANGUAGE sql SET search_path = pg_catalog AS $$
   INSERT INTO node.settings (key, value)

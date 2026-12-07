@@ -1,7 +1,7 @@
 """Test fixtures: throwaway PostgreSQL nodes with the chain schema, keys, wallets, mining.
 
-Every node is its own cluster (account roles are cluster-wide), listening on a free localhost
-port. The schema is applied once per session to a pristine cluster that is then copied for
+Every node is its own cluster (account roles are cluster-wide, and nodes make copies of their
+database), listening on a free localhost port. The schema is applied once per session to a pristine cluster that is then copied for
 each node, which keeps node creation well under a second.
 
 PostgreSQL binaries come from $SQLCHAIN_PG_BIN or ../postgres_build/bin, and need the
@@ -32,20 +32,20 @@ from sqlchaind.tx import Tx, leading_zero_bits, pow_hash, seal_message  # noqa: 
 
 PG_BIN = Path(os.environ.get("SQLCHAIN_PG_BIN", ROOT / "postgres_build" / "bin"))
 
-PRODUCER = Key.from_mnemonic(index=0)
+SERVER = Key.from_mnemonic(index=0)      # node key of test nodes: signs their blocks, gets fees
 ALICE = Key.from_mnemonic(index=1)
 BOB = Key.from_mnemonic(index=2)
 CAROL = Key.from_mnemonic(index=3)
-FOLLOWER = Key.from_mnemonic(index=5)
+SERVER2 = Key.from_mnemonic(index=5)     # a second node's key
+SERVER3 = Key.from_mnemonic(index=4)
 MINER = Key.from_mnemonic(index=6)
 
 TEST_CONFIG = dict(
-    block_reward=10**12, producer_share_bp=100, block_rate_ms=10_000,
+    block_reward=10**12, server_fee_share_bp=5000, confirmations=3, block_rate_ms=10_000,
     initial_difficulty=8, min_difficulty=8, max_difficulty=8, retarget_window=10,
     min_fee_exec=1000, min_fee_query=100, min_fee_transfer=100, fee_per_byte=1,
     rent_per_kib_block=10, account_overhead_bytes=256, object_overhead_bytes=256,
     tx_timeout_ms=1000, max_payload_bytes=65536, max_result_rows=1000, query_window=100,
-    producer_pub=PRODUCER.pub.hex(),
 )
 GENESIS_TS = 1_765_000_000_000
 
@@ -76,7 +76,8 @@ class ChainError(Exception):
 
 
 class Node:
-    """A running node: `su` is a superuser connection, `api` connects as sqlchain_node."""
+    """A running node: `su` is a superuser connection, `api` connects as sqlchain_node.
+    `key` is its node key: it signs the blocks the node builds and receives their fee share."""
 
     def __init__(self, datadir: Path, port: int):
         self.datadir, self.port = datadir, port
@@ -84,11 +85,20 @@ class Node:
            "-o", f"-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=''")
         self.su = self.connect("root")
         self.api = self.connect("sqlchain_node")
-        self.sealed_ledger: dict[int, list] = {}
+        self.key = SERVER
 
-    def connect(self, user: str) -> psycopg.Connection:
-        return psycopg.connect(host="127.0.0.1", port=self.port, user=user, dbname="sqlchain",
-                               autocommit=True)
+    def connect(self, user: str, db: str = "sqlchain") -> psycopg.Connection:
+        return psycopg.connect(host="127.0.0.1", port=self.port, user=user, dbname=db, autocommit=True)
+
+    def dsn(self, user: str = "sqlchain_node", db: str = "sqlchain") -> str:
+        return f"postgresql://{user}@127.0.0.1:{self.port}/{db}"
+
+    def reconnect(self) -> None:
+        """New connections, after the node replaced its database (a checkpoint restore)."""
+        for c in (self.su, self.api):
+            c.close()
+        self.su = self.connect("root")
+        self.api = self.connect("sqlchain_node")
 
     def stop(self) -> None:
         for c in (self.su, self.api):
@@ -106,11 +116,11 @@ class Node:
         except psycopg.Error as e:
             raise ChainError(e.diag.sqlstate or "", e.diag.message_primary or str(e)) from None
 
-    def init(self, genesis_doc: dict, role: str = "producer", node_key: Key = PRODUCER, **settings) -> str:
+    def init(self, genesis_doc: dict, node_key: Key = SERVER, **settings) -> str:
         chain_id = self.call("init_genesis", genesis_doc, conn=self.su)
-        self.call("configure_node", {"role": role, "node_pub": node_key.pub.hex(), **settings},
-                  conn=self.su)
+        self.call("configure_node", {"node_pub": node_key.pub.hex(), **settings}, conn=self.su)
         self.chain_id = bytes.fromhex(chain_id)
+        self.key = node_key
         return chain_id
 
     def q(self, sql: str, *args):
@@ -120,7 +130,11 @@ class Node:
         return self.su.execute(sql, args).fetchone()[0]
 
     def height(self) -> int:
+        """The open block (the next one to be built)."""
         return self.q1("SELECT open_height FROM sqlchain.chain_state")
+
+    def tip(self) -> int:
+        return self.height() - 1
 
     def account(self, key: Key) -> dict | None:
         rows = self.su.execute(
@@ -131,48 +145,60 @@ class Node:
         cols = ("id", "credits", "nonce", "storage_bytes", "rent_per_block", "rent_paid_height", "expires_at")
         return dict(zip(cols, rows[0]))
 
+    def credits(self, key: Key) -> int:
+        a = self.account(key)
+        return a["credits"] if a else 0
+
     def ledger(self):
         return self.q("SELECT id, pub, credits, nonce, storage_bytes, rent_per_block, rent_paid_height, "
                       "state_hash FROM sqlchain.ledger ORDER BY id")
 
-    def template(self, signer: Key = PRODUCER) -> dict:
-        """Seal the open block (or take the sealed one) and sign it, as the producer API does."""
-        t = self.call("get_block_template")
-        if "producer_sig" not in t:
-            msg = seal_message(bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"]))
-            t = self.call("sign_block", t["height"], signer.sign(msg).hex())
-        return t
+    # blocks -----------------------------------------------------------------------------------
 
-    def mine(self, miner: Key = MINER) -> dict:
-        """Seal and sign the open block (or take the sealed one), find a nonce, submit it."""
-        t = self.template()
-        # The ledger a follower has after importing this block (the coinbase of this block is
-        # logged in the next one, at submit time).
-        self.sealed_ledger[t["height"]] = self.ledger()
-        bh, lh = bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"])
-        nonce = next(n for n in range(1 << 40)
-                     if leading_zero_bits(pow_hash(bh, lh, miner.pub, n)) >= t["difficulty"])
-        r = self.call("submit_block", t["height"], miner.pub.hex(), nonce)
-        assert r["accepted"]
-        return t
+    def build(self, miner: Key = MINER, server: Key | None = None) -> dict:
+        """A template from this node's pool (nothing is applied)."""
+        return self.call("build_block", (server or self.key).pub.hex(), miner.pub.hex())
+
+    def mine(self, miner: Key = MINER, server: Key | None = None, apply: bool = True) -> dict:
+        """Build a block, sign it, find a nonce and (unless apply=False) import it here. Returns
+        the block, with the template's "results" of its transactions."""
+        b = complete(self.build(miner, server), server or self.key)
+        if apply:
+            self.import_block(b)
+        return b
+
+    def import_block(self, block: dict) -> dict:
+        return self.call("import_block", {"header": block["header"], "entries": block["entries"]})
 
     def export(self, height: int):
         return self.call("block_export", height)
 
-    def sync_from(self, producer: "Node") -> int:
-        """Import every mined block the producer has and this node does not."""
+    def sync_from(self, other: "Node") -> int:
+        """Import every block `other` has beyond this node's tip (same chain up to there)."""
         n = 0
-        while (blk := producer.export(self.height())) is not None:
-            self.call("import_block", blk)
+        while (blk := other.export(self.height())) is not None:
+            self.import_block(blk)
             n += 1
         return n
 
 
-class Wallet:
-    """Signs and sends transactions for one key, tracking its nonce."""
+def complete(template: dict, server: Key) -> dict:
+    """Sign a template as its server and solve its proof of work."""
+    h = dict(template["header"])
+    bh = bytes.fromhex(h["block_hash"])
+    h["server_sig"] = server.sign(seal_message(bh)).hex()
+    h["nonce"] = next(n for n in range(1 << 40) if leading_zero_bits(pow_hash(bh, n)) >= h["difficulty"])
+    h["pow_hash"] = pow_hash(bh, h["nonce"]).hex()
+    return {**template, "header": h}
 
-    def __init__(self, node: Node, key: Key):
-        self.node, self.key = node, key
+
+class Wallet:
+    """Signs and sends transactions for one key, tracking its nonce. With `mine` (the default),
+    an exec or transfer is followed by a block that includes it, and returns like the old
+    immediate execution did: {"status", "error", "result", "seq", "height", "tx_hash"}."""
+
+    def __init__(self, node: Node, key: Key, mine: bool = True):
+        self.node, self.key, self.auto_mine = node, key, mine
         acc = node.account(key)
         self.acc_id = acc["id"] if acc else None
         self.nonce = acc["nonce"] if acc else 0
@@ -187,15 +213,33 @@ class Wallet:
                 nonce = self._qnonce
             else:
                 nonce = self.nonce + 1
-        if kind == "query" and "ref_height" not in kw:
-            kw["ref_height"] = self.node.height()
+        if kind == "query":
+            kw.setdefault("ref_height", self.node.height())
+            kw.setdefault("fee_to", self.node.key.pub)
         return Tx(kind, self.acc_id, nonce, fee, payload, **kw).sign(self.key, self.node.chain_id)
 
-    def send(self, tx: Tx, node: Node | None = None) -> dict:
-        r = (node or self.node).call("submit_tx", tx.to_json())
-        if tx.kind != "query":
-            self.nonce = max(self.nonce, tx.nonce)
+    def submit(self, tx: Tx, node: Node | None = None) -> dict:
+        """Send without mining: queries are served at once, the rest is pooled (and dry-run)."""
+        n = node or self.node
+        if tx.kind == "query":
+            return n.call("serve_query", tx.to_json())
+        r = n.call("submit_tx", tx.to_json())
+        self.nonce = max(self.nonce, tx.nonce)
         return r
+
+    def send(self, tx: Tx, node: Node | None = None) -> dict:
+        n = node or self.node
+        r = self.submit(tx, n)
+        if tx.kind == "query" or not self.auto_mine:
+            return r
+        b = n.mine()
+        h = r["tx_hash"]
+        if h not in b["results"]:                    # not included (yet): see the dry run
+            acc = n.account(self.key)
+            self.nonce = acc["nonce"] if acc else 0
+            return r
+        seq, height = n.q("SELECT seq, height FROM sqlchain.tx_log WHERE tx_hash = %s", bytes.fromhex(h))[0]
+        return {**b["results"][h], "tx_hash": h, "seq": seq, "height": height}
 
     def exec(self, sql: str, **kw) -> dict:
         return self.send(self.tx("exec", sql, **kw))
@@ -307,7 +351,7 @@ def make_api(make_node):
 
 @pytest.fixture
 def node(make_node) -> Node:
-    """A producer with the default test genesis (Alice and Bob funded)."""
+    """A node with the default test genesis (Alice and Bob funded)."""
     n = make_node()
     n.init(genesis())
     return n

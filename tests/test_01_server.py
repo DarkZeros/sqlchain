@@ -1,8 +1,11 @@
-"""T61: the server step by step: genesis, accounts, exec, query, transfer, fees, nonces."""
+"""T61: the server step by step: genesis, accounts, exec, query, transfer, fees, nonces, the
+pool, templates and dry runs."""
+
+import json
 
 import pytest
 
-from conftest import ALICE, BOB, CAROL, PRODUCER, TEST_CONFIG, ChainError, Wallet, genesis
+from conftest import ALICE, BOB, CAROL, MINER, SERVER, SERVER2, TEST_CONFIG, ChainError, Wallet, genesis
 from sqlchaind.tx import Tx
 
 
@@ -40,7 +43,8 @@ def test_genesis_validates_config(make_node):
 def test_status(node):
     s = node.call("status")
     assert s["chain_id"] == node.chain_id.hex()
-    assert s["role"] == "producer" and s["open_height"] == 1 and s["mined_height"] == 0
+    assert s["open_height"] == 1 and s["height"] == 0 and s["chain_work"] == 1
+    assert s["tip_hash"] == node.chain_id.hex() and s["node_pub"] == SERVER.pub.hex()
     assert s["config"]["block_reward"] == 10**12
 
 
@@ -62,16 +66,33 @@ def test_exec_result_types(alice):
     assert rows == [[1, 2, 1.5, "2.50", True, None, {"a": [1]}, "\\x0102", "x"]]
 
 
-def test_exec_charges_fee_to_producer_and_bumps_nonce(node, alice):
-    before, prod_before = node.account(ALICE), node.account(PRODUCER)
+def test_exec_charges_fee_and_bumps_nonce(node, alice):
+    before = node.account(ALICE)
     tx = alice.tx("exec", "SELECT 1", fee=5000)
     alice.send(tx)
     after = node.account(ALICE)
     assert after["nonce"] == before["nonce"] + 1
-    rent = (node.height() - 1 - before["rent_paid_height"]) * before["rent_per_block"]
+    rent = (node.height() - 2 - before["rent_paid_height"]) * before["rent_per_block"]
     assert after["credits"] == before["credits"] - 5000 - rent
-    # The producer's account is created by its first fee.
-    assert prod_before is None and node.account(PRODUCER)["credits"] == 5000
+
+
+def test_fees_are_burned_and_half_goes_to_the_server(node, alice, bob):
+    """The coinbase, the block's last entries: the reward to the miner, server_fee_share_bp of
+    the exec and transfer fees to the node that built the block. The rest of the fees is burned."""
+    supply = node.q1("SELECT sum(credits) FROM sqlchain.ledger")
+    alice.submit(alice.tx("exec", "SELECT 1", fee=5001))
+    bob.submit(bob.tx("transfer", to_pub=CAROL.pub, amount=7, fee=1000))
+    b = node.mine(server=SERVER2)
+    assert [(e["kind"], e.get("nonce"), e.get("amount")) for e in b["entries"]][-2:] == \
+        [("coinbase", 0, TEST_CONFIG["block_reward"]), ("coinbase", 1, 3000)]
+    assert b["header"]["server_pub"] == SERVER2.pub.hex() and b["header"]["miner_pub"] == MINER.pub.hex()
+    assert node.credits(SERVER2) == 3000 and node.credits(MINER) == TEST_CONFIG["block_reward"]
+    rent = sum(r for (r,) in node.q("SELECT rent_per_block FROM sqlchain.ledger WHERE id IN (1, 2)"))
+    assert node.q1("SELECT sum(credits) FROM sqlchain.ledger") == \
+        supply + TEST_CONFIG["block_reward"] - 6001 + 3000 - rent
+    # An empty block pays only the reward.
+    b = node.mine()
+    assert [e["kind"] for e in b["entries"]] == ["coinbase"]
 
 
 def test_failed_exec_is_logged_and_pays(node, alice):
@@ -113,12 +134,13 @@ def test_functions_in_own_schema(alice):
 # nonces, fees, rejection ----------------------------------------------------------------------
 
 def test_strict_nonce(node, alice):
+    r = alice.exec("SELECT 1", nonce=2)                   # ahead: pooled, not included yet
+    assert r["status"] == "pending" and r["dry_run"]["code"] == "SQ005"
+    assert node.account(ALICE)["nonce"] == 0 and node.q1("SELECT count(*) FROM node.mempool") == 1
+    assert alice.exec("SELECT 1", nonce=1)["status"] == "ok"
+    assert node.account(ALICE)["nonce"] == 2               # both went into that block
     with pytest.raises(ChainError) as e:
-        alice.exec("SELECT 1", nonce=alice.nonce + 2)
-    assert e.value.code == "SQ005"
-    alice.exec("SELECT 1")
-    with pytest.raises(ChainError) as e:
-        alice.exec("SELECT 2", nonce=alice.nonce)  # a different transaction, used nonce
+        alice.exec("SELECT 2", nonce=2)                   # a different transaction, used nonce
     assert e.value.code == "SQ004"
 
 
@@ -142,6 +164,7 @@ def test_bad_signature_is_rejected_without_trace(node, alice):
         alice.send(tx)
     assert e.value.code == "SQ002"
     assert node.q1("SELECT last_seq FROM sqlchain.chain_state") == seq
+    assert node.q1("SELECT count(*) FROM node.mempool") == 0
 
 
 def test_wrong_chain_id_is_rejected(node, alice):
@@ -176,6 +199,7 @@ def test_unknown_account(node):
 @pytest.mark.parametrize("bad", [
     {"kind": "nope"}, {"acc_id": "x"}, {"signature": "00"}, {"fee": -1}, {"payload": ""},
     {"kind": "transfer"}, {"to_pub": "02" + "11" * 32}, {"fee_to": "02" + "11" * 32},
+    {"kind": "query"},
 ])
 def test_malformed_transactions(node, alice, bad):
     d = {**alice.tx("exec", "SELECT 1").to_json(), **bad}
@@ -199,10 +223,37 @@ def test_query_returns_rows_and_cannot_write(node, alice):
     nonce = node.account(ALICE)["nonce"]
     r = alice.query("SELECT x FROM t")
     assert r["status"] == "ok" and r["result"]["rows"] == [[7]]
+    assert r["served_by"] == SERVER.pub.hex() and r["height"] == node.tip()
     assert node.account(ALICE)["nonce"] == nonce  # queries do not use the sequential nonce
     r = alice.query("INSERT INTO t VALUES (8)")
     assert r["status"] == "error" and "read-only" in r["error"]
     assert node.q1("SELECT count(*) FROM schema_1.t") == 1
+
+
+def test_query_fee_goes_to_the_serving_node(node, alice):
+    fee = TEST_CONFIG["min_fee_query"] + len("SELECT 1")
+    r = alice.query("SELECT 1")
+    with pytest.raises(ChainError) as e:              # served once
+        node.call("serve_query", alice.tx("query", "SELECT 1", nonce=alice._qnonce).to_json())
+    assert e.value.code == "SQ009"
+    assert node.q1("SELECT kind::text FROM node.mempool") == "query"      # the receipt
+    before = node.credits(ALICE)
+    b = node.mine(server=SERVER2)                     # any node's block records the receipt
+    e = next(x for x in b["entries"] if x["kind"] == "query")
+    assert e["tx_hash"] == r["tx_hash"] and e["fee_to"] == SERVER.pub.hex() and e["status"] == "ok"
+    assert node.credits(SERVER) == fee                # all of it: queries pay for a service
+    assert node.credits(SERVER2) == 0                 # no exec fees in that block
+    assert node.credits(ALICE) < before - fee + 1
+
+
+def test_queries_name_the_serving_node(node, alice):
+    with pytest.raises(ChainError) as e:              # for another node
+        alice.query("SELECT 1", fee_to=SERVER2.pub)
+    assert e.value.code == "SQ008"
+    # Its receipt still travels between nodes, and pays that node once in a block.
+    node.call("pool_add", alice.tx("query", "SELECT 1", fee_to=SERVER2.pub).to_json())
+    node.mine()
+    assert node.credits(SERVER2) == TEST_CONFIG["min_fee_query"] + len("SELECT 1")
 
 
 def test_query_window(node, alice):
@@ -212,13 +263,6 @@ def test_query_window(node, alice):
         alice.query("SELECT 1", ref_height=node.height() + 1)
     assert e.value.code == "SQ004"
     assert alice.query("SELECT 1", ref_height=0)["status"] == "ok"
-
-
-def test_query_fee_to_another_node_is_a_receipt(node, alice):
-    other = CAROL.pub
-    r = alice.query("SELECT 1", fee_to=other)
-    assert r["status"] == "ok" and "result" not in r   # not executed here
-    assert node.account(CAROL)["credits"] == TEST_CONFIG["min_fee_query"] + len("SELECT 1")
 
 
 # transfer -------------------------------------------------------------------------------------
@@ -249,14 +293,80 @@ def test_transfer_limits(node, alice):
     assert e.value.code == "SQ001"
 
 
-# pool -----------------------------------------------------------------------------------------
+# pool, templates, dry runs --------------------------------------------------------------------
 
 def test_pool_holds_future_nonces(node, alice):
-    t1, t2, t3 = (alice.tx("exec", f"SELECT {i}", nonce=alice.nonce + i) for i in (1, 2, 3))
+    t1, t2, t3 = (alice.tx("exec", f"SELECT {i}", nonce=i) for i in (1, 2, 3))
     for t in (t3, t2):
         assert node.call("pool_add", t.to_json())["accepted"]
     assert node.call("pool_add", t2.to_json())["accepted"] is False  # already known
-    assert node.call("process_pool") == {"executed": 0, "waiting": 2, "dropped": 0}
+    assert [e["kind"] for e in node.mine()["entries"]] == ["coinbase"]    # nothing can go yet
+    assert node.q1("SELECT count(*) FROM node.mempool") == 2
     node.call("pool_add", t1.to_json())
-    assert node.call("process_pool") == {"executed": 3, "waiting": 0, "dropped": 0}
-    assert node.account(ALICE)["nonce"] == 3
+    b = node.mine()
+    assert [e.get("nonce") for e in b["entries"] if e["kind"] == "exec"] == [1, 2, 3]
+    assert node.account(ALICE)["nonce"] == 3 and node.q1("SELECT count(*) FROM node.mempool") == 0
+
+
+def test_a_transfer_can_fund_a_new_account_in_the_same_block(node, alice):
+    alice.submit(alice.tx("transfer", to_pub=CAROL.pub, amount=10**6))
+    carol = Wallet(node, CAROL, mine=False)
+    carol.acc_id = 3                                  # the next account id
+    tx = carol.tx("exec", "CREATE TABLE t(x int)")
+    with pytest.raises(ChainError) as e:              # not yet: the account does not exist
+        carol.submit(tx)
+    assert e.value.code == "SQ003"
+    node.mine(apply=False)                            # (a template only: nothing changes)
+    assert node.account(CAROL) is None
+    node.su.execute("INSERT INTO node.mempool (tx_hash, tx, kind, acc_id, nonce) VALUES (%s, %s, 'exec', 3, 1)",
+                    [tx.tx_hash(node.chain_id), json.dumps(tx.to_json())])   # as if a peer sent it later
+    b = node.mine()
+    assert [e["kind"] for e in b["entries"]] == ["transfer", "exec", "coinbase", "coinbase"]
+    assert node.q1("SELECT count(*) FROM pg_tables WHERE schemaname = 'schema_3'") == 1
+
+
+def test_pool_drops_what_can_never_apply(node, alice):
+    tx = alice.tx("exec", "SELECT 1", nonce=1)
+    alice.submit(tx)
+    node.su.execute("UPDATE sqlchain.ledger SET nonce = 5 WHERE id = 1")   # (a block used nonce 1)
+    t = node.build()
+    assert t["dropped"] == 1 and node.q1("SELECT count(*) FROM node.mempool") == 0
+
+
+def test_templates_change_nothing(node, alice):
+    alice.exec("CREATE TABLE t(id serial, x int)")
+    alice.submit(alice.tx("exec", "INSERT INTO t(x) VALUES (1) RETURNING id"))
+    before = (node.ledger(), node.q("SELECT * FROM sqlchain.chain_state"),
+              node.q("SELECT * FROM sqlchain.blocks"), node.q1("SELECT last_value FROM schema_1.t_id_seq"))
+    t1, t2 = node.build(), node.build()
+    assert t1["results"] == t2["results"] and len(t1["results"]) == 1
+    assert next(iter(t1["results"].values()))["result"]["rows"] == [[1]]
+    assert t1["header"]["ledger_hash"] == t2["header"]["ledger_hash"]
+    after = (node.ledger(), node.q("SELECT * FROM sqlchain.chain_state"),
+             node.q("SELECT * FROM sqlchain.blocks"), node.q1("SELECT last_value FROM schema_1.t_id_seq"))
+    assert after == before                            # the sequence too
+    b = node.mine()
+    assert next(iter(b["results"].values()))["result"]["rows"] == [[1]]
+    assert node.q("SELECT id, x FROM schema_1.t") == [(1, 1)]
+
+
+def test_dry_run(node, alice):
+    alice.auto_mine = False
+    r = alice.exec("CREATE TABLE t(x int); INSERT INTO t VALUES (1), (2) RETURNING x")
+    assert r["status"] == "pending" and r["accepted"]
+    assert r["dry_run"]["status"] == "ok" and r["dry_run"]["result"]["rows"] == [[1], [2]]
+    # The next one runs after the pooled one of the same account.
+    r = alice.exec("SELECT count(*) FROM t")
+    assert r["dry_run"]["result"]["rows"] == [[2]]
+    assert alice.exec("SELECT 1/0")["dry_run"]["status"] == "error"
+    assert node.q1("SELECT count(*) FROM pg_tables WHERE schemaname = 'schema_1'") == 0
+    assert node.q1("SELECT count(*) FROM node.mempool") == 3
+    b = node.mine()
+    assert [r["status"] for r in b["results"].values()] == ["ok", "ok", "error"]
+
+
+def test_timed_out_transactions_are_not_included(node, alice):
+    r = alice.exec("SELECT count(*) FROM generate_series(1, 10000000000)")
+    assert r["status"] == "pending" and r["dry_run"]["code"] == "SQ013"
+    assert node.q1("SELECT count(*) FROM node.mempool") == 0       # dropped when the block was built
+    assert node.account(ALICE)["nonce"] == 0

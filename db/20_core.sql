@@ -4,7 +4,8 @@
 --   SQ001 malformed transaction     SQ002 bad signature          SQ003 unknown account
 --   SQ004 stale (nonce used, query window passed)                SQ005 nonce ahead (pool it)
 --   SQ006 fee too low               SQ007 not enough credits     SQ008 not allowed on this node
---   SQ009 duplicate transaction     SQ010 bad block submission   SQ011 consensus mismatch
+--   SQ009 duplicate transaction     SQ010 bad block submission   SQ011 invalid block
+--   SQ012 block does not extend this node's chain                 SQ013 timed out (not included)
 
 -- Settings -------------------------------------------------------------------------------------
 
@@ -117,34 +118,34 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
                 || sha256(sqlchain.utf8(coalesce(p_payload, ''))))
 $$;
 
+-- Header hash (D4): every header field but n_entries. ledger_hash is the state hash of the
+-- database after the block (balances, nonces, rent and the content hash of every account).
 CREATE FUNCTION sqlchain.block_hash(
-  p_height bigint, p_prev_hash bytea, p_tx_root bytea, p_ts bigint, p_difficulty int
+  p_height bigint, p_prev_hash bytea, p_tx_root bytea, p_ledger_hash bytea, p_ts bigint,
+  p_difficulty int, p_server_pub bytea, p_miner_pub bytea
 ) RETURNS bytea
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
-  SELECT sha256(sqlchain.utf8('SQLCHAIN/block/v1') || int8send(p_height) || p_prev_hash || p_tx_root
-                || int8send(p_ts) || int4send(p_difficulty))
+  SELECT sha256(sqlchain.utf8('SQLCHAIN/block/v2') || int8send(p_height) || p_prev_hash || p_tx_root
+                || p_ledger_hash || int8send(p_ts) || int4send(p_difficulty) || p_server_pub
+                || p_miner_pub)
 $$;
 
--- The key that signs blocks and receives the fees of exec and transfer transactions (genesis).
-CREATE FUNCTION sqlchain.producer_pub() RETURNS bytea
-LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-  SELECT sqlchain.hex(config ->> 'producer_pub') FROM sqlchain.chain_state
-$$;
-
--- What the producer signs once a block is sealed (D4): the header and the ledger after it.
--- Followers accept a block only with this signature by the genesis producer_pub, so nobody else
--- can produce blocks, whatever proof of work they bring.
-CREATE FUNCTION sqlchain.seal_message(p_block_hash bytea, p_ledger_hash bytea) RETURNS bytea
+-- What the server that built a block signs: it vouches for the entries and the state after them.
+CREATE FUNCTION sqlchain.seal_message(p_block_hash bytea) RETURNS bytea
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
-  SELECT sqlchain.utf8('SQLCHAIN/seal/v1') || p_block_hash || p_ledger_hash
+  SELECT sqlchain.utf8('SQLCHAIN/seal/v2') || p_block_hash
 $$;
 
--- The proof of work, as computed by miner.py.
-CREATE FUNCTION sqlchain.pow_hash(
-  p_block_hash bytea, p_ledger_hash bytea, p_miner_pub bytea, p_nonce bigint
-) RETURNS bytea
+-- The proof of work, as computed by miner.py. It is also the block's id (prev_hash, chain_id).
+CREATE FUNCTION sqlchain.pow_hash(p_block_hash bytea, p_nonce bigint) RETURNS bytea
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
-  SELECT sha256(p_block_hash || p_ledger_hash || p_miner_pub || int8send(p_nonce))
+  SELECT sha256(p_block_hash || int8send(p_nonce))
+$$;
+
+-- Expected number of hashes to mine a block: what fork choice adds up (heaviest chain wins).
+CREATE FUNCTION sqlchain.block_work(p_difficulty int) RETURNS numeric
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+  SELECT round(2::numeric ^ p_difficulty)
 $$;
 
 CREATE FUNCTION sqlchain.verify_signature(p_pub bytea, p_msg bytea, p_sig bytea) RETURNS boolean
@@ -181,7 +182,9 @@ $$;
 
 -- Logical size and content hash of an account's schema. Every node computes the same values
 -- from the same contents: rows are hashed in their text form, sorted bytewise, with fixed
--- output settings. Sequences and physical sizes are not included.
+-- output settings; with them the definitions that change what later transactions do
+-- (privileges, views, indexes, constraints, triggers, sequence positions, functions, types).
+-- Physical sizes are not included.
 CREATE FUNCTION sqlchain.account_state(p_id bigint, OUT bytes bigint, OUT hash bytea)
 LANGUAGE plpgsql STABLE
 SET search_path = pg_catalog
@@ -196,6 +199,7 @@ DECLARE
   h bytea := ''::bytea;
   r record;
   cols text;
+  def text;
   rb bigint;
   rh bytea;
 BEGIN
@@ -205,32 +209,64 @@ BEGIN
     hash := sha256(''::bytea);
     RETURN;
   END IF;
+  h := sqlchain.utf8(coalesce((SELECT nspacl::text FROM pg_namespace WHERE oid = ns), ''));
   FOR r IN
-    SELECT c.oid, c.relname, c.relkind, c.relispopulated FROM pg_class c
-    WHERE c.relnamespace = ns ORDER BY c.relname COLLATE "C"
+    SELECT c.oid, c.relname, c.relkind, c.relispopulated, coalesce(c.relacl::text, '') AS acl
+      FROM pg_class c
+     WHERE c.relnamespace = ns ORDER BY c.relname COLLATE "C"
   LOOP
     bytes := bytes + ovh;
+    def := CASE r.relkind
+             WHEN 'v' THEN pg_get_viewdef(r.oid)
+             WHEN 'm' THEN pg_get_viewdef(r.oid)
+             WHEN 'i' THEN pg_get_indexdef(r.oid)
+             ELSE '' END;
+    IF r.relkind = 'S' THEN
+      EXECUTE format('SELECT last_value || '':'' || is_called FROM %I.%I', sch, r.relname) INTO def;
+    END IF;
+    def := def
+      || coalesce((SELECT string_agg(conname || ' ' || pg_get_constraintdef(oid), E'\n' ORDER BY conname COLLATE "C")
+                     FROM pg_constraint WHERE conrelid = r.oid), '')
+      || coalesce((SELECT string_agg(tgname || ' ' || pg_get_triggerdef(oid) || ' ' || tgenabled::text, E'\n'
+                                     ORDER BY tgname COLLATE "C")
+                     FROM pg_trigger WHERE tgrelid = r.oid AND NOT tgisinternal), '');
     IF r.relkind IN ('r', 'm') AND r.relispopulated THEN
-      SELECT string_agg(quote_ident(attname) || ' ' || format_type(atttypid, atttypmod), ', '
-                        ORDER BY attnum)
+      SELECT string_agg(quote_ident(attname) || ' ' || format_type(atttypid, atttypmod)
+                        || CASE WHEN attnotnull THEN ' not null' ELSE '' END, ', ' ORDER BY attnum)
         INTO cols FROM pg_attribute WHERE attrelid = r.oid AND attnum > 0 AND NOT attisdropped;
       EXECUTE format(
         'SELECT coalesce(sum(pg_column_size(t.*)), 0)::bigint,
                 sha256(convert_to(coalesce(string_agg((t.*)::text, E''\n'' ORDER BY (t.*)::text COLLATE "C"), ''''), ''UTF8''))
            FROM %I.%I t', sch, r.relname) INTO rb, rh;
       bytes := bytes + rb;
-      h := sha256(h || sqlchain.utf8(r.relname || '(' || coalesce(cols, '') || ')') || rh);
+      h := sha256(h || sqlchain.utf8(r.relname || '(' || coalesce(cols, '') || ')' || r.acl || def) || rh);
     ELSE
-      h := sha256(h || sqlchain.utf8(r.relname || ':' || r.relkind::text));
+      h := sha256(h || sqlchain.utf8(r.relname || ':' || r.relkind::text || r.acl || def));
     END IF;
   END LOOP;
   FOR r IN
-    SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, p.prosrc
+    SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, p.prosrc,
+           pg_get_function_result(p.oid) AS result, p.prosecdef, p.provolatile,
+           coalesce(p.proacl::text, '') AS acl
     FROM pg_proc p WHERE p.pronamespace = ns
     ORDER BY p.proname COLLATE "C", pg_get_function_identity_arguments(p.oid) COLLATE "C"
   LOOP
     bytes := bytes + ovh + octet_length(r.prosrc);
-    h := sha256(h || sqlchain.utf8(r.proname || '(' || r.args || ')' || r.prosrc));
+    h := sha256(h || sqlchain.utf8(r.proname || '(' || r.args || ')' || coalesce(r.result, '')
+                                   || r.prosecdef::text || r.provolatile::text || r.acl || r.prosrc));
+  END LOOP;
+  -- Types that are not a table's row type (enums, domains, ranges, composite types).
+  FOR r IN
+    SELECT t.typname, t.typtype, format_type(t.typbasetype, t.typtypmod) AS base,
+           coalesce(t.typacl::text, '') AS acl,
+           (SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum WHERE enumtypid = t.oid) AS labels
+      FROM pg_type t
+     WHERE t.typnamespace = ns AND t.typtype IN ('c', 'd', 'e', 'r', 'm')
+       AND (t.typrelid = 0 OR (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c')
+     ORDER BY t.typname COLLATE "C"
+  LOOP
+    h := sha256(h || sqlchain.utf8('type ' || r.typname || ':' || r.typtype::text || coalesce(r.base, '')
+                                   || r.acl || coalesce(r.labels, '')));
   END LOOP;
   hash := sha256(h);
 END
@@ -247,7 +283,15 @@ BEGIN
     RAISE EXCEPTION 'invalid public key %', sqlchain.to_hex(p_pub) USING ERRCODE = 'SQ001';
   END IF;
   UPDATE sqlchain.chain_state SET next_account_id = next_account_id + 1 RETURNING * INTO st;
-  EXECUTE format('CREATE ROLE %I NOLOGIN', 'role_' || (st.next_account_id - 1));
+  -- Roles are shared by every database of the cluster (the live database and its checkpoint
+  -- copies), and never dropped: another copy may have created this one already.
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'role_' || (st.next_account_id - 1)) THEN
+    BEGIN
+      EXECUTE format('CREATE ROLE %I NOLOGIN', 'role_' || (st.next_account_id - 1));
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN
+      NULL;                                -- created meanwhile in another copy
+    END;
+  END IF;
   EXECUTE format('CREATE SCHEMA %I AUTHORIZATION %I',
                  'schema_' || (st.next_account_id - 1), 'role_' || (st.next_account_id - 1));
   s := sqlchain.account_state(st.next_account_id - 1);
@@ -289,18 +333,19 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
   SELECT greatest(0, l.credits - greatest(0, p_open_height - 1 - l.rent_paid_height) * l.rent_per_block)
 $$;
 
--- Delete an account and everything it owns. Objects of other accounts that depend on them
--- (views, foreign keys) are dropped too.
+-- Delete an account and everything it owns in this database. Objects of other accounts that
+-- depend on them (views, foreign keys) are dropped too. The role stays (see create_account);
+-- account ids are never reused.
 CREATE FUNCTION sqlchain.delete_account(p_id bigint) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
   EXECUTE format('DROP OWNED BY %I CASCADE', 'role_' || p_id);
-  EXECUTE format('DROP ROLE %I', 'role_' || p_id);
   DELETE FROM sqlchain.ledger WHERE id = p_id;
 END
 $$;
 
--- Ledger commitment: every account row, in id order.
+-- Ledger commitment, the state hash of the database: every account row (with the content hash
+-- of its schema, account_state), in id order.
 CREATE FUNCTION sqlchain.ledger_hash() RETURNS bytea
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
   SELECT sha256(coalesce(string_agg(
@@ -353,7 +398,7 @@ BEGIN
 END
 $$;
 
--- A log entry as JSON (bytea as hex), the format of /log and of follower import.
+-- A log entry as JSON (bytea as hex), the format of /log and of block import.
 CREATE FUNCTION sqlchain.entry_json(e sqlchain.tx_log) RETURNS jsonb
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
   SELECT jsonb_strip_nulls(jsonb_build_object(
@@ -371,14 +416,15 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     'height', b.height, 'prev_hash', sqlchain.to_hex(b.prev_hash),
     'tx_root', sqlchain.to_hex(b.tx_root), 'ledger_hash', sqlchain.to_hex(b.ledger_hash),
     'ts', b.ts, 'difficulty', b.difficulty, 'n_entries', b.n_entries,
-    'block_hash', sqlchain.to_hex(b.block_hash), 'producer_sig', sqlchain.to_hex(b.producer_sig),
-    'miner_pub', sqlchain.to_hex(b.miner_pub),
-    'nonce', b.nonce, 'pow_hash', sqlchain.to_hex(b.pow_hash)))
+    'server_pub', sqlchain.to_hex(b.server_pub), 'miner_pub', sqlchain.to_hex(b.miner_pub),
+    'block_hash', sqlchain.to_hex(b.block_hash), 'chain_work', b.chain_work,
+    'server_sig', sqlchain.to_hex(b.server_sig), 'nonce', b.nonce,
+    'pow_hash', sqlchain.to_hex(b.pow_hash)))
 $$;
 
 -- Common checks of every entry point: not from account SQL; READ COMMITTED (each statement must
--- see the transactions committed before the chain lock was taken); right node role.
-CREATE FUNCTION sqlchain.entry_guard(p_role text) RETURNS void
+-- see the transactions committed before the chain lock was taken).
+CREATE FUNCTION sqlchain.entry_guard() RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
   IF sqlchain_exec.in_sandbox() THEN
@@ -387,10 +433,6 @@ BEGIN
   IF current_setting('transaction_isolation') <> 'read committed' THEN
     RAISE EXCEPTION 'chain functions need READ COMMITTED isolation' USING ERRCODE = 'SQ008';
   END IF;
-  IF p_role IS NOT NULL AND sqlchain.node_setting('role', 'producer') <> p_role THEN
-    RAISE EXCEPTION 'only a % node can do this; this node is a %', p_role,
-      sqlchain.node_setting('role', 'producer') USING ERRCODE = 'SQ008';
-  END IF;
 END
 $$;
 
@@ -398,4 +440,47 @@ $$;
 CREATE FUNCTION sqlchain.chain_lock() RETURNS void
 LANGUAGE sql SET search_path = pg_catalog AS $$
   SELECT pg_advisory_xact_lock(5391290245161926000)
+$$;
+
+
+-- Sequences and trial runs ---------------------------------------------------------------------
+-- Templates and dry runs execute transactions in a subtransaction that is rolled back. nextval()
+-- is not transactional, so the positions of the accounts' sequences are saved before and put
+-- back after: otherwise this node's next blocks would number rows differently from the others.
+-- Callers hold the chain lock, so no block import runs in between.
+
+CREATE FUNCTION sqlchain.sequence_state() RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
+DECLARE
+  r record;
+  v bigint;
+  c boolean;
+  out jsonb := '{}';
+BEGIN
+  FOR r IN SELECT c.oid, n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind = 'S' AND n.nspname LIKE 'schema\_%'
+  LOOP
+    EXECUTE format('SELECT last_value, is_called FROM %I.%I', r.nspname, r.relname) INTO v, c;
+    out := out || jsonb_build_object(r.oid::text, jsonb_build_array(v, c));
+  END LOOP;
+  RETURN out;
+END
+$$;
+
+CREATE FUNCTION sqlchain.restore_sequences(p_state jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  k text;
+  val jsonb;
+  v bigint;
+  c boolean;
+BEGIN
+  FOR k, val IN SELECT key, value FROM jsonb_each(p_state) LOOP
+    CONTINUE WHEN NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = k::oid AND relkind = 'S');
+    EXECUTE format('SELECT last_value, is_called FROM %s', k::oid::regclass) INTO v, c;
+    IF v IS DISTINCT FROM (val ->> 0)::bigint OR c IS DISTINCT FROM (val ->> 1)::boolean THEN
+      PERFORM setval(k::oid::regclass, (val ->> 0)::bigint, (val ->> 1)::boolean);
+    END IF;
+  END LOOP;
+END
 $$;

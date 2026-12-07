@@ -2,7 +2,8 @@
   "timestamp": 1796601600000,
   "config": {
     "block_reward": 1000000000000,
-    "producer_share_bp": 100,
+    "server_fee_share_bp": 5000,
+    "confirmations": 3,
     "block_rate_ms": 10000,
     "initial_difficulty": 16,
     "min_difficulty": 8,
@@ -18,8 +19,7 @@
     "tx_timeout_ms": 2000,
     "max_payload_bytes": 65536,
     "max_result_rows": 1000,
-    "query_window": 100,
-    "producer_pub": "037beb1d74de217448a6e66425b9167831b0a9d939191bc1a77825071bd0eb073f"
+    "query_window": 100
   },
   "allocations": [
     {

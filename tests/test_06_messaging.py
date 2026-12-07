@@ -1,8 +1,8 @@
-"""T70: the messaging kit (apps/messaging/inbox.sql) on a node, and on a follower."""
+"""T70: the messaging kit (apps/messaging/inbox.sql) on a node, and replayed on another node."""
 
 import pytest
 
-from conftest import ALICE, BOB, CAROL, FOLLOWER, ROOT, Wallet, genesis
+from conftest import ALICE, BOB, CAROL, ROOT, SERVER2, Wallet, genesis
 
 KIT = (ROOT / "apps" / "messaging" / "inbox.sql").read_text()
 
@@ -44,7 +44,7 @@ def test_send_and_read(chain):
     n, alice, bob, _ = chain
     r = send(bob, alice, b"hello")
     assert ok(r) == [[1]]
-    assert ok(alice.exec("SELECT sender, height, body FROM inbox")) == [[bob.acc_id, n.height(), "\\x68656c6c6f"]]
+    assert ok(alice.exec("SELECT sender, height, body FROM inbox")) == [[bob.acc_id, r["height"], "\\x68656c6c6f"]]
     # The owner reads with a paid query and deletes what it has, which stops the rent.
     q = alice.query("SELECT id, sender, body FROM inbox WHERE id > 0 ORDER BY id")
     assert ok(q) == [[1, bob.acc_id, "\\x68656c6c6f"]]
@@ -108,6 +108,7 @@ def test_limits(chain):
     before = bob.node.account(BOB)["credits"]
     r = bob.query(f"SELECT schema_{a}.send('\\x01')")
     assert r["status"] == "error" and "read-only" in r["error"]
+    bob.node.mine()                                             # (its receipt pays the fee)
     assert bob.node.account(BOB)["credits"] < before
 
 
@@ -131,19 +132,20 @@ def test_owner_triggers_run_as_the_owner(chain):
     assert ok(bob.exec("SELECT count(*) FROM savings")) == [[1]]
 
 
-def test_messages_replay_on_a_follower(chain, make_node):
+def test_messages_replay_on_another_node(chain, make_node):
     n, alice, bob, carol = chain
     f = make_node()
-    f.init(genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 10**9)]),
-           role="follower", node_key=FOLLOWER)
+    f.init(genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 10**9)]), node_key=SERVER2)
     send(bob, alice, b"one")
     ok(alice.exec(f"UPDATE inbox_config SET open = false; INSERT INTO contacts VALUES ({carol.acc_id}, true)"))
     fails(bob, f"SELECT schema_{alice.acc_id}.send('\\x02')", "may not write")
     send(carol, alice, b"two")
-    n.mine()
     ok(alice.exec("DELETE FROM inbox WHERE id = 1"))
-    n.mine()
-    assert f.sync_from(n) == 2
+    assert f.sync_from(n) == 6                     # the kit and five transactions, a block each
     rows = f"SELECT id, sender, height, sent_at, body FROM schema_{alice.acc_id}.inbox ORDER BY id"
     assert f.q(rows) == n.q(rows) and len(f.q(rows)) == 1
-    assert f.ledger() == n.sealed_ledger[2]
+    assert f.ledger() == n.ledger()
+    # A message sent through the second node, in its block, arrives on the first.
+    ok(send(Wallet(f, CAROL), alice, b"three"))
+    assert n.sync_from(f) == 1
+    assert n.q(rows) == f.q(rows) and len(n.q(rows)) == 2

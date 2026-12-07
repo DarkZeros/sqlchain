@@ -5,7 +5,7 @@ import json
 import psycopg
 import pytest
 
-from conftest import ALICE, ChainError
+from conftest import ALICE, MINER, ChainError
 
 
 def fails(wallet, sql, match=None):
@@ -73,8 +73,10 @@ def test_settings_do_not_leak_between_transactions(node, alice):
 
 
 def test_timeout(node, alice):
-    err = fails(alice, "SELECT count(*) FROM generate_series(1, 10000000000)")
-    assert "timeout" in err
+    r = alice.exec("SELECT count(*) FROM generate_series(1, 10000000000)")
+    # Not included in a block: how far it gets depends on the node's speed.
+    assert r["status"] == "pending" and r["dry_run"]["code"] == "SQ013", r
+    assert "longer than" in r["dry_run"]["error"]
     # The node keeps working afterwards.
     assert alice.exec("SELECT 1")["status"] == "ok"
 
@@ -85,15 +87,16 @@ def test_cannot_touch_chain_internals(alice):
     for sql in ["UPDATE sqlchain.ledger SET credits = credits + 1",
                 "INSERT INTO sqlchain.blocks DEFAULT VALUES",
                 "SELECT * FROM sqlchain.tx_log",
-                "SELECT miner_pub FROM sqlchain.blocks",
-                "SELECT producer_sig FROM sqlchain.blocks",
-                "SELECT sqlchain.sign_block(1, '')",
+                "UPDATE sqlchain.blocks SET nonce = 1",
+                "SELECT sqlchain.build_block('', '')",
+                "SELECT sqlchain.restore_sequences('{}')",
+                "SELECT sqlchain.dry_run(NULL)",
                 "SELECT * FROM node.mempool",
                 "SELECT sqlchain.credit('\\x02'::bytea, 1)",
                 "SELECT sqlchain.create_account('\\x02'::bytea, 1)",
                 "SELECT sqlchain.submit_tx('{}')",
                 "SELECT sqlchain.import_block('{}')",
-                "SELECT sqlchain.get_block_template()",
+                "SELECT sqlchain.serve_query('{}')",
                 "SELECT sqlchain_exec.run(0, 1, '', 'SELECT 1', false, 0, 0, 0)",
                 "SELECT sqlchain_exec.in_sandbox()"]:
         fails(alice, sql, "permission denied")
@@ -102,7 +105,10 @@ def test_cannot_touch_chain_internals(alice):
 def test_public_chain_state_is_readable(alice):
     rows = alice.rows("SELECT id, credits > 0 FROM sqlchain.ledger WHERE id = sqlchain.tx_account()")
     assert rows == [[alice.acc_id, True]]
-    assert alice.rows("SELECT height FROM sqlchain.blocks") == [[0]]
+    # The headers of earlier blocks, whole: the same on every node at this point of the log.
+    # (the first exec above went into block 1)
+    assert alice.rows("SELECT height, encode(miner_pub, 'hex'), server_sig IS NOT NULL FROM sqlchain.blocks "
+                      "ORDER BY height") == [[0, "00" * 33, False], [1, MINER.pub.hex(), True]]
 
 
 def test_accounts_are_isolated(node, alice, bob):
@@ -191,7 +197,9 @@ def test_anonymous_is_read_only(node):
 
 def test_node_role_cannot_call_internals(node):
     for sql in ["SELECT sqlchain.credit('\\x02'::bytea, 1)",
-                "SELECT sqlchain.seal_block(0, 0)",
+                "SELECT sqlchain.seal_block(0, 0, '\\x00', '\\x00')",
+                "SELECT sqlchain.restore_sequences('{}')",
+                "SELECT sqlchain.apply_database_settings()",
                 "SELECT sqlchain.init_genesis('{}')",
                 "SELECT sqlchain_exec.run(0, 1, '', 'SELECT 1', false, 0, 0, 0)",
                 "UPDATE sqlchain.ledger SET credits = 0"]:
@@ -199,10 +207,10 @@ def test_node_role_cannot_call_internals(node):
             node.api.execute(sql)
 
 
-def test_role_checks(node):
+def test_import_needs_the_next_block(node):
     with pytest.raises(ChainError) as e:
         node.call("import_block", {"header": {}, "entries": []})
-    assert e.value.code == "SQ008"
+    assert e.value.code == "SQ012"
 
 
 def test_isolation_level_check(node, alice):

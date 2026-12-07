@@ -7,11 +7,14 @@
 -- signed over sqlchain.tx_message(...) (see 20_core.sql and sqlchaind/tx.py).
 --
 -- * exec:     runs `payload` as role_<acc_id>; changes state. Strict nonce (last + 1).
--- * query:    runs `payload` read-only and returns rows. `nonce` is any unique number; the
---             transaction is valid for `query_window` blocks after `ref_height`. The fee goes to
---             the node that served it (`fee_to`; zeros = the producer).
+-- * query:    read-only SQL, run at once by the node named in `fee_to` on its own state
+--             (serve_query), which returns the rows. A block then records the receipt, which
+--             moves the fee to that node. `nonce` is any unique number; the receipt is valid for
+--             `query_window` blocks after `ref_height`.
 -- * transfer: moves `amount` to `to_pub`, creating that account if needed. Strict nonce.
--- Fees of exec and transfer go to the producer. A failed exec still pays its fee.
+-- Exec and transfer transactions wait in the pool until a block includes them; their fees are
+-- burned, and the block's coinbase gives `server_fee_share_bp` of them to the node that built
+-- the block (40_blocks.sql). A failed exec still pays its fee.
 
 CREATE TYPE sqlchain.tx_in AS (
   kind       sqlchain.tx_kind,
@@ -79,9 +82,10 @@ BEGIN
   ELSIF t.payload = '' OR t.amount <> 0 OR t.to_pub <> sqlchain.zero_pub() THEN
     RAISE EXCEPTION 'exec and query need a payload, and no amount or to_pub' USING ERRCODE = 'SQ001';
   END IF;
-  IF t.fee_to <> sqlchain.zero_pub()
-     AND (t.kind <> 'query' OR NOT sqlchain.valid_pub(t.fee_to)) THEN
-    RAISE EXCEPTION 'fee_to must be zeros, or a node key for queries' USING ERRCODE = 'SQ001';
+  IF t.kind = 'query' AND NOT sqlchain.valid_pub(t.fee_to) THEN
+    RAISE EXCEPTION 'a query must name the node that serves it (fee_to)' USING ERRCODE = 'SQ001';
+  ELSIF t.kind <> 'query' AND t.fee_to <> sqlchain.zero_pub() THEN
+    RAISE EXCEPTION 'fee_to is only for queries' USING ERRCODE = 'SQ001';
   END IF;
   SELECT chain_id INTO cid FROM sqlchain.chain_state;
   IF cid IS NULL THEN
@@ -149,8 +153,10 @@ END
 $$;
 
 -- Apply a transaction to the open block and log it.
--- p_replay NULL: this node produces the entry (executes the SQL and decides the outcome).
--- p_replay = the producer's log entry: follow its outcome; any difference is SQ011.
+-- p_replay NULL: this node builds the entry (executes the SQL and decides the outcome). A
+--   transaction that runs out of time is not included (SQ013): its outcome would depend on the
+--   node's speed.
+-- p_replay = the entry from a block: reach the same outcome; any difference is SQ011.
 CREATE FUNCTION sqlchain.apply_tx(t sqlchain.tx_in, p_ts bigint, p_replay jsonb) RETURNS jsonb
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -161,8 +167,7 @@ DECLARE
   err text;
   result jsonb;
   timeout int;
-  me bytea := sqlchain.hex(sqlchain.node_setting('node_pub'));
-  producer bytea := sqlchain.producer_pub();
+  replay_ok boolean := false;
   e sqlchain.tx_log;
 BEGIN
   acc := sqlchain.check_tx(t, false);
@@ -171,9 +176,12 @@ BEGIN
      SET credits = credits - t.fee - CASE WHEN t.kind = 'transfer' THEN t.amount ELSE 0 END,
          nonce = CASE WHEN t.kind = 'query' THEN nonce ELSE t.nonce END
    WHERE id = acc.id;
-  IF t.fee > 0 THEN
-    fee_acc := sqlchain.credit(CASE WHEN t.fee_to = sqlchain.zero_pub() THEN producer ELSE t.fee_to END,
-                               t.fee);
+  IF t.kind = 'query' THEN
+    IF t.fee > 0 THEN
+      fee_acc := sqlchain.credit(t.fee_to, t.fee);      -- paid to the node that served it
+    END IF;
+  ELSE
+    UPDATE sqlchain.chain_state SET block_fees = block_fees + t.fee;   -- shared at the coinbase
   END IF;
 
   IF t.kind = 'transfer' THEN
@@ -184,49 +192,48 @@ BEGIN
                     ELSE sqlchain.node_setting('replay_timeout_ms',
                                                (10 * sqlchain.cfg('tx_timeout_ms'))::text)::int END;
     IF p_replay ->> 'status' = 'error' THEN
-      -- It failed on the producer: run it too (it may advance sequences), keep nothing.
+      -- It failed where the block was built: it must fail here too. Run it (it may advance
+      -- sequences, like it did there) and keep nothing.
       BEGIN
         PERFORM sqlchain_exec.run(('role_' || acc.id)::regrole, acc.id, 'schema_' || acc.id,
                                   t.payload, false, timeout, 0, p_ts);
+        replay_ok := true;
         RAISE SQLSTATE 'SQ099';
       EXCEPTION WHEN query_canceled OR others THEN
         NULL;
       END;
+      IF replay_ok THEN
+        RAISE EXCEPTION 'transaction % failed in the block but succeeds here', sqlchain.to_hex(t.tx_hash)
+          USING ERRCODE = 'SQ011';
+      END IF;
       status := 'error';
       err := p_replay ->> 'error';
     ELSE
       BEGIN
         result := sqlchain_exec.run(('role_' || acc.id)::regrole, acc.id, 'schema_' || acc.id,
                                     t.payload, false, timeout, sqlchain.cfg('max_result_rows'), p_ts);
-      EXCEPTION WHEN query_canceled OR others THEN
-        status := 'error';
-        err := SQLERRM;
+      EXCEPTION
+        WHEN query_canceled THEN
+          IF p_replay IS NULL THEN
+            RAISE EXCEPTION 'transaction ran longer than % ms; it is not included', timeout
+              USING ERRCODE = 'SQ013';
+          END IF;
+          status := 'error';
+          err := SQLERRM;
+        WHEN others THEN
+          status := 'error';
+          err := SQLERRM;
       END;
       IF p_replay IS NOT NULL AND status = 'error' THEN
-        RAISE EXCEPTION 'consensus mismatch: transaction % succeeded on the producer but failed here: %',
+        RAISE EXCEPTION 'transaction % succeeded in the block but fails here: %',
           sqlchain.to_hex(t.tx_hash), err USING ERRCODE = 'SQ011';
       END IF;
     END IF;
-
-  ELSIF p_replay IS NOT NULL THEN
-    -- A query in the producer's log: already served, only the fee moves.
-    status := (p_replay ->> 'status')::sqlchain.tx_status;
-    err := p_replay ->> 'error';
-
-  ELSIF t.fee_to = sqlchain.zero_pub() OR t.fee_to = me THEN
-    -- A query for this node: run it read-only.
-    BEGIN
-      result := sqlchain_exec.run(('role_' || acc.id)::regrole, acc.id, 'schema_' || acc.id,
-                                  t.payload, true, sqlchain.cfg('tx_timeout_ms')::int,
-                                  sqlchain.cfg('max_result_rows'), p_ts);
-    EXCEPTION WHEN query_canceled OR others THEN
-      status := 'error';
-      err := SQLERRM;
-    END;
   END IF;
-  -- (Otherwise: the receipt of a query another node served; nothing to run.)
+  -- (A query is a receipt: the node in fee_to ran it when it was sent; nothing runs here.)
 
-  e := sqlchain.log_entry(p_ts, t.kind, acc.id, t.nonce, t.fee, t.ref_height, t.fee_to, fee_acc,
+  e := sqlchain.log_entry(p_ts, t.kind, acc.id, t.nonce, t.fee, t.ref_height,
+                          CASE WHEN t.kind = 'query' THEN t.fee_to END, fee_acc,
                           CASE WHEN t.kind = 'transfer' THEN t.to_pub END,
                           CASE WHEN t.kind = 'transfer' THEN t.amount END,
                           t.payload, t.signature, t.tx_hash, status, err);
@@ -236,45 +243,19 @@ BEGIN
 END
 $$;
 
--- Producer: parse, check and apply a client transaction now. Caller holds the chain lock.
-CREATE FUNCTION sqlchain.produce_tx(p_tx jsonb) RETURNS jsonb
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-  t sqlchain.tx_in := sqlchain.parse_tx(p_tx);
-BEGIN
-  RETURN sqlchain.apply_tx(t, greatest(sqlchain.now_ms(),
-                                       (SELECT last_ts FROM sqlchain.chain_state)), NULL);
-END
-$$;
-
 -- Entry points ---------------------------------------------------------------------------------
 
--- Producer: execute a transaction and log it. Rejected transactions raise SQ001…SQ009 and
--- leave no trace; executed ones return {"status": "ok"|"error", "seq", "height", "tx_hash",
--- "result": {"columns", "rows", "rows_affected", "truncated"}, "error"}.
-CREATE FUNCTION sqlchain.submit_tx(p_tx jsonb) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-BEGIN
-  PERFORM sqlchain.entry_guard('producer');
-  PERFORM sqlchain.chain_lock();
-  RETURN sqlchain.produce_tx(p_tx);
-END
-$$;
-
--- Any node: accept a transaction into the pool, to be forwarded (followers) or executed when its
--- nonce comes up (producer). Returns {"accepted": bool, "tx_hash"}; false if already known.
+-- Any node: accept an exec or transfer transaction, or a query receipt, into the pool. Blocks are
+-- built from the pool; the network daemon passes it on to the peers. Returns
+-- {"accepted": bool, "tx_hash"}; false if already known.
 CREATE FUNCTION sqlchain.pool_add(p_tx jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   t sqlchain.tx_in;
   n int;
 BEGIN
-  PERFORM sqlchain.entry_guard(NULL);
+  PERFORM sqlchain.entry_guard();
   t := sqlchain.parse_tx(p_tx);
-  IF t.kind = 'query' AND t.fee_to = sqlchain.zero_pub() THEN
-    RAISE EXCEPTION 'a query in the pool must name the node that served it (fee_to)'
-      USING ERRCODE = 'SQ001';
-  END IF;
   PERFORM sqlchain.check_tx(t, true);
   INSERT INTO node.mempool (tx_hash, tx, kind, acc_id, nonce)
   VALUES (t.tx_hash, p_tx, t.kind, t.acc_id, t.nonce)
@@ -284,33 +265,64 @@ BEGIN
 END
 $$;
 
--- Producer: execute pooled transactions whose turn has come. Transactions with a future nonce
--- stay; invalid ones are dropped.
-CREATE FUNCTION sqlchain.process_pool(p_limit int DEFAULT 500) RETURNS jsonb
+-- Run a pooled transaction on this node's state, after the same account's earlier pooled ones,
+-- and roll everything back: what the transaction will probably do once in a block. Returns
+-- {"status": "ok" | "error" | "rejected", "error", "code", "result"}.
+CREATE FUNCTION sqlchain.dry_run(t sqlchain.tx_in) RETURNS jsonb
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  seqs jsonb;
+  r record;
+  res jsonb;
+  v_ts bigint;
+BEGIN
+  PERFORM sqlchain.chain_lock();
+  seqs := sqlchain.sequence_state();
+  v_ts := greatest(sqlchain.now_ms(), (SELECT last_ts FROM sqlchain.chain_state));
+  BEGIN
+    FOR r IN SELECT tx FROM node.mempool WHERE acc_id = t.acc_id AND kind <> 'query' AND nonce < t.nonce
+              ORDER BY nonce LOOP
+      BEGIN
+        PERFORM sqlchain.apply_tx(sqlchain.parse_tx(r.tx), v_ts, NULL);
+      EXCEPTION WHEN others THEN
+        NULL;
+      END;
+    END LOOP;
+    BEGIN
+      res := sqlchain.apply_tx(t, v_ts, NULL) - 'seq' - 'height' - 'tx_hash';
+    EXCEPTION WHEN others THEN
+      res := jsonb_build_object('status', 'rejected', 'code', SQLSTATE, 'error', SQLERRM);
+    END;
+    RAISE SQLSTATE 'SQ098';
+  EXCEPTION
+    WHEN SQLSTATE 'SQ098' THEN
+      NULL;
+    WHEN others THEN
+      PERFORM sqlchain.restore_sequences(seqs);
+      RAISE;
+  END;
+  PERFORM sqlchain.restore_sequences(seqs);
+  RETURN res;
+END
+$$;
+
+-- Any node: a client's exec or transfer transaction. It is checked and pooled (rejected ones
+-- raise SQ001…SQ009 and leave no trace) and dry-run. Returns {"status": "pending", "tx_hash",
+-- "accepted", "dry_run": {...}}; the transaction is final once a block includes it (GET /tx).
+CREATE FUNCTION sqlchain.submit_tx(p_tx jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
-  r record;
-  n_done int := 0;
-  n_wait int := 0;
-  n_drop int := 0;
+  t sqlchain.tx_in;
+  added jsonb;
 BEGIN
-  PERFORM sqlchain.entry_guard('producer');
-  PERFORM sqlchain.chain_lock();
-  FOR r IN SELECT tx_hash, tx FROM node.mempool ORDER BY acc_id, nonce, received_at LIMIT p_limit LOOP
-    BEGIN
-      PERFORM sqlchain.produce_tx(r.tx);
-      DELETE FROM node.mempool WHERE tx_hash = r.tx_hash;
-      n_done := n_done + 1;
-    EXCEPTION
-      WHEN SQLSTATE 'SQ005' THEN
-        UPDATE node.mempool SET last_error = SQLERRM WHERE tx_hash = r.tx_hash;
-        n_wait := n_wait + 1;
-      WHEN others THEN
-        DELETE FROM node.mempool WHERE tx_hash = r.tx_hash;
-        n_drop := n_drop + 1;
-    END;
-  END LOOP;
-  RETURN jsonb_build_object('executed', n_done, 'waiting', n_wait, 'dropped', n_drop);
+  PERFORM sqlchain.entry_guard();
+  t := sqlchain.parse_tx(p_tx);
+  IF t.kind = 'query' THEN
+    RAISE EXCEPTION 'queries are served by the node named in fee_to (serve_query)' USING ERRCODE = 'SQ001';
+  END IF;
+  added := sqlchain.pool_add(p_tx);
+  RETURN jsonb_build_object('status', 'pending', 'tx_hash', added -> 'tx_hash',
+                            'accepted', added -> 'accepted', 'dry_run', sqlchain.dry_run(t));
 END
 $$;
 
@@ -324,14 +336,16 @@ BEGIN
    WHERE EXISTS (SELECT 1 FROM sqlchain.tx_log l WHERE l.tx_hash = m.tx_hash)
       OR (m.kind <> 'query'
           AND m.nonce <= coalesce((SELECT nonce FROM sqlchain.ledger WHERE id = m.acc_id), m.nonce))
+      OR (m.kind = 'query'
+          AND (m.tx ->> 'ref_height')::bigint < sqlchain.block_height() - sqlchain.cfg('query_window'))
       OR m.received_at < now() - p_max_age;
   GET DIAGNOSTICS n = ROW_COUNT;
   RETURN n;
 END
 $$;
 
--- Follower: serve a paid query now, on this node's state, and keep its receipt in the pool so
--- the producer logs it (which moves the fee to this node). fee_to must be this node's key.
+-- Any node: serve a paid query now, on this node's state, and keep its receipt in the pool so a
+-- block records it (which moves the fee to this node). fee_to must be this node's key.
 CREATE FUNCTION sqlchain.serve_query(p_tx jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -343,7 +357,7 @@ DECLARE
   err text;
   result jsonb;
 BEGIN
-  PERFORM sqlchain.entry_guard('follower');
+  PERFORM sqlchain.entry_guard();
   t := sqlchain.parse_tx(p_tx);
   IF t.kind <> 'query' THEN
     RAISE EXCEPTION 'serve_query only serves queries' USING ERRCODE = 'SQ001';
@@ -373,7 +387,7 @@ BEGIN
   VALUES (t.tx_hash, p_tx, 'query', t.acc_id, t.nonce);
   RETURN jsonb_strip_nulls(jsonb_build_object(
     'status', status, 'error', err, 'tx_hash', sqlchain.to_hex(t.tx_hash), 'result', result,
-    'served_by', sqlchain.to_hex(me)));
+    'served_by', sqlchain.to_hex(me), 'height', sqlchain.block_height() - 1));
 END
 $$;
 
@@ -381,7 +395,7 @@ $$;
 CREATE FUNCTION sqlchain.free_read(p_sql text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
-  PERFORM sqlchain.entry_guard(NULL);
+  PERFORM sqlchain.entry_guard();
   IF sqlchain.node_setting('free_reads', 'off') <> 'on' THEN
     RAISE EXCEPTION 'free reads are disabled on this node' USING ERRCODE = 'SQ008';
   END IF;

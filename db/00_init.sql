@@ -1,8 +1,9 @@
 -- SQLChain node schema, part 0: extensions, schemas, roles, database settings.
 --
 -- Applied in file-name order by `sqlchain.py` (or the test fixtures) to an empty database, as a
--- superuser, in one transaction. One chain database per PostgreSQL cluster: account roles
--- (`role_<id>`) are cluster-wide objects.
+-- superuser, in one transaction. Account roles (`role_<id>`) are cluster-wide objects, shared by
+-- the node's live database and its checkpoint copies (see docs/NETWORK.md, "Checkpoints"); one
+-- chain per PostgreSQL cluster.
 --
 -- The cluster must be created with `initdb --no-locale -E UTF8` and every node must run the same
 -- PostgreSQL build: collation, encoding and time zone data change query results, and every node
@@ -24,6 +25,15 @@ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sqlchain_node') THEN
     CREATE ROLE sqlchain_node LOGIN;
   END IF;
+END
+$$;
+
+-- Database-level privileges and defaults. CREATE DATABASE … TEMPLATE does not copy them, so the
+-- node applies them again to every copy it makes of the database (checkpoint restores,
+-- sqlchaind/checkpoint.py).
+CREATE FUNCTION sqlchain.apply_database_settings() RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
   EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO anonymous, sqlchain_node', current_database());
   -- Defaults for direct connections; account SQL gets fixed settings from sqlchain_exec.run.
@@ -33,6 +43,7 @@ BEGIN
   EXECUTE format('ALTER DATABASE %I SET bytea_output = %L', current_database(), 'hex');
 END
 $$;
+SELECT sqlchain.apply_database_settings();
 
 ALTER ROLE anonymous SET default_transaction_read_only = on;
 ALTER ROLE anonymous SET statement_timeout = '5s';

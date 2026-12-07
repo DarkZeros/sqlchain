@@ -12,6 +12,7 @@ CREATE TABLE sqlchain.chain_state (
   last_seq        bigint  NOT NULL,       -- last log entry
   last_ts         bigint  NOT NULL,       -- timestamp of the last entry or block (ms)
   block_root      bytea   NOT NULL,       -- running hash of the open block's entries
+  block_fees      bigint  NOT NULL DEFAULT 0,  -- fees of the open block's exec and transfer entries
   next_account_id bigint  NOT NULL
 );
 
@@ -46,9 +47,9 @@ CREATE TABLE sqlchain.tx_log (
   acc_id       bigint,                    -- sender (exec, query, transfer)
   nonce        bigint,                    -- sender nonce; coinbase: output index
   fee          bigint NOT NULL DEFAULT 0,
-  ref_height   bigint,                    -- query: height seen by the client; coinbase: mined block
-  fee_to       bytea,                     -- as signed: node to pay (33 zero bytes = the producer)
-  fee_acc      bigint,                    -- account that received the fee
+  ref_height   bigint,                    -- query: height seen by the client; coinbase: its block
+  fee_to       bytea,                     -- query: the node that served it (as signed)
+  fee_acc      bigint,                    -- query: the account that received the fee
   to_pub       bytea,                     -- transfer/coinbase/genesis recipient
   amount       bigint,
   payload      text,                      -- SQL (exec, query), genesis config; NULL once pruned
@@ -62,35 +63,38 @@ CREATE TABLE sqlchain.tx_log (
 CREATE INDEX tx_log_height ON sqlchain.tx_log (height, seq);
 CREATE INDEX tx_log_acc ON sqlchain.tx_log (acc_id, seq);
 
--- Block headers. A row is written when the block is sealed; the miner fields when it is mined.
+-- Block headers of this node's chain (the heaviest it knows, docs/NETWORK.md). A row is written
+-- when the block is sealed, and completed with the signature and proof of work in the same
+-- transaction (import_block); templates are sealed in transactions that are rolled back.
 CREATE TABLE sqlchain.blocks (
   height      bigint PRIMARY KEY,
   prev_hash   bytea  NOT NULL,            -- pow_hash of the previous block (zeros for block 0)
   tx_root     bytea  NOT NULL,            -- running hash over the block's entry hashes
-  ledger_hash bytea  NOT NULL,            -- hash of the ledger after the block
-  ts          bigint NOT NULL,            -- seal time (ms)
+  ledger_hash bytea  NOT NULL,            -- state hash of the database after the block
+  ts          bigint NOT NULL,            -- block time (ms): now() of its transactions
   difficulty  int    NOT NULL,            -- required leading zero bits of pow_hash
   n_entries   int    NOT NULL,
-  block_hash  bytea  NOT NULL,
-  producer_sig bytea,                     -- producer's signature of seal_message (not on block 0)
-  miner_pub   bytea,
+  server_pub  bytea  NOT NULL,            -- node that built and signed the block (fee share)
+  miner_pub   bytea  NOT NULL,            -- receives the block reward
+  block_hash  bytea  NOT NULL,            -- hash of all the fields above (except n_entries)
+  chain_work  numeric NOT NULL,           -- sum of 2^difficulty from block 0 to this one
+  server_sig  bytea,                      -- server's signature of seal_message (not on block 0)
   nonce       bigint,
-  pow_hash    bytea UNIQUE
+  pow_hash    bytea UNIQUE                -- sha256(block_hash || nonce): the block's id
 );
--- At most one sealed block waits for proof of work.
-CREATE UNIQUE INDEX blocks_one_unmined ON sqlchain.blocks ((true)) WHERE pow_hash IS NULL;
 
 -- Node-local ------------------------------------------------------------------------------------
 
--- role: producer | follower; node_pub: hex key that receives this node's query fees;
--- free_reads: on | off; free_read_timeout_ms; replay_timeout_ms.
+-- node_pub: hex key that signs this node's blocks and receives its fees; free_reads: on | off;
+-- free_read_timeout_ms; replay_timeout_ms; public_url; seeds; keep_blocks; final_height (written
+-- by the network daemon).
 CREATE TABLE node.settings (
   key   text PRIMARY KEY,
   value text NOT NULL
 );
 
--- Transactions waiting to be forwarded (followers) or executed (producer, future nonces), and
--- query receipts waiting to reach the producer.
+-- Transactions waiting for a block: exec and transfer transactions, and receipts of the paid
+-- queries nodes served. Shared with the peers (gossip); every node builds its blocks from here.
 CREATE TABLE node.mempool (
   tx_hash      bytea PRIMARY KEY,
   tx           jsonb  NOT NULL,           -- the signed transaction, as sent by the client
@@ -98,7 +102,7 @@ CREATE TABLE node.mempool (
   acc_id       bigint NOT NULL,
   nonce        bigint NOT NULL,
   received_at  timestamptz NOT NULL DEFAULT now(),
-  forwarded_at timestamptz,
+  forwarded_at timestamptz,               -- last sent to the peers
   last_error   text
 );
 CREATE INDEX mempool_acc ON node.mempool (acc_id, nonce);
@@ -106,10 +110,37 @@ CREATE INDEX mempool_acc ON node.mempool (acc_id, nonce);
 CREATE TABLE node.peers (
   url        text PRIMARY KEY,
   node_pub   bytea,
-  role       text,
   chain_id   bytea,
   height     bigint,
+  chain_work numeric,
+  tip_hash   bytea,
   last_seen  timestamptz,
   failures   int NOT NULL DEFAULT 0,
   added_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- Blocks this node received, mined or imported, on any branch: what fork choice picks from and
+-- what a checkpoint restore replays (sqlchaind/consensus.py). Headers are checked before a
+-- block is stored (proof of work, signature, hashes); the entries when it is imported.
+CREATE TABLE node.block_store (
+  pow_hash    bytea PRIMARY KEY,
+  prev_hash   bytea  NOT NULL,
+  height      bigint NOT NULL,
+  difficulty  int    NOT NULL,
+  chain_work  numeric,                    -- NULL while the parent is unknown
+  block       jsonb  NOT NULL,            -- {"header": {...}, "entries": [...]}
+  invalid     text,                       -- why it (or an ancestor) was refused
+  source      text,                       -- peer URL, or 'mined'
+  received_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX block_store_prev ON node.block_store (prev_hash);
+CREATE INDEX block_store_work ON node.block_store (chain_work DESC) WHERE invalid IS NULL;
+
+-- Blocks this node built and signed for miners, waiting for a proof of work.
+CREATE TABLE node.templates (
+  block_hash bytea PRIMARY KEY,
+  prev_hash  bytea NOT NULL,
+  miner_pub  bytea NOT NULL,
+  block      jsonb NOT NULL,              -- header with server_sig, and the entries
+  created_at timestamptz NOT NULL DEFAULT now()
 );

@@ -3,6 +3,8 @@
 -- Who can do what:
 --   superuser (the operator)  everything; owns every chain function (SECURITY DEFINER).
 --   sqlchain_node             the node's daemons: entry points, node.* tables, the whole log.
+--                             Database copies (checkpoints) are made by the network daemon with
+--                             a superuser connection (sqlchaind/checkpoint.py).
 --   anonymous                 free reads: read-only; chain tables and whatever accounts grant PUBLIC.
 --   role_<id>                 account SQL, run by sqlchain_exec.run: its own schema, what other
 --                             accounts grant it, and the public chain tables.
@@ -25,32 +27,28 @@ GRANT EXECUTE ON FUNCTION
   sqlchain.kind_code(sqlchain.tx_kind),
   sqlchain.tx_message(bytea, sqlchain.tx_kind, bigint, bigint, bigint, bigint, bytea, bytea, bigint, text),
   sqlchain.entry_hash(bigint, bigint, bytea, sqlchain.tx_status, bigint),
-  sqlchain.block_hash(bigint, bytea, bytea, bigint, int),
-  sqlchain.pow_hash(bytea, bytea, bytea, bigint), sqlchain.seal_message(bytea, bytea),
+  sqlchain.block_hash(bigint, bytea, bytea, bytea, bigint, int, bytea, bytea),
+  sqlchain.pow_hash(bytea, bigint), sqlchain.seal_message(bytea), sqlchain.block_work(int),
   sqlchain.entry_json(sqlchain.tx_log), sqlchain.block_json(sqlchain.blocks),
   sqlchain.cfg(text), sqlchain.spendable(sqlchain.ledger, bigint), sqlchain.min_fee(sqlchain.tx_kind, text)
 TO PUBLIC;
-GRANT EXECUTE ON FUNCTION sqlchain.status() TO sqlchain_node, anonymous;
+GRANT EXECUTE ON FUNCTION sqlchain.status(), sqlchain.genesis_doc() TO sqlchain_node, anonymous;
 
 -- The node's daemons.
 GRANT EXECUTE ON FUNCTION
-  sqlchain.submit_tx(jsonb), sqlchain.pool_add(jsonb), sqlchain.process_pool(int),
-  sqlchain.pool_prune(interval), sqlchain.serve_query(jsonb), sqlchain.free_read(text),
-  sqlchain.get_block_template(), sqlchain.sign_block(bigint, text),
-  sqlchain.submit_block(bigint, text, bigint),
-  sqlchain.block_export(bigint), sqlchain.import_block(jsonb), sqlchain.prune(bigint)
+  sqlchain.submit_tx(jsonb), sqlchain.pool_add(jsonb), sqlchain.pool_prune(interval),
+  sqlchain.serve_query(jsonb), sqlchain.free_read(text),
+  sqlchain.build_block(text, text, int), sqlchain.block_export(bigint),
+  sqlchain.import_block(jsonb), sqlchain.prune(bigint)
 TO sqlchain_node;
 
 -- Tables ---------------------------------------------------------------------------------------
 
 -- Public chain state. Readable from account SQL too, so it must be the same on every node at
--- every point of the log; this is why the signature and miner columns of `blocks` are not
--- included (a follower learns them when it imports the block, the producer a little later).
-GRANT SELECT ON sqlchain.chain_state, sqlchain.ledger TO PUBLIC;
-GRANT SELECT (height, prev_hash, tx_root, ledger_hash, ts, difficulty, n_entries, block_hash)
-  ON sqlchain.blocks TO PUBLIC;
+-- every point of the log: every node writes a block's header row whole, after its entries.
+GRANT SELECT ON sqlchain.chain_state, sqlchain.ledger, sqlchain.blocks TO PUBLIC;
 -- The log can be pruned differently on each node: not for account SQL.
-GRANT SELECT ON sqlchain.blocks, sqlchain.tx_log TO sqlchain_node, anonymous;
+GRANT SELECT ON sqlchain.tx_log TO sqlchain_node, anonymous;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA node TO sqlchain_node;
 
 -- Determinism ----------------------------------------------------------------------------------
