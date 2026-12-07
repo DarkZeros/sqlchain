@@ -413,13 +413,15 @@ $$;
 
 -- Pruning (D8): drop the SQL and signatures of entries more than p_keep_blocks blocks old.
 -- Headers and entry hashes stay, so the chain can still be verified; a pruned node cannot
--- serve those blocks to nodes that sync from scratch. Blocks that are not final yet are always
--- kept (a checkpoint restore replays them).
+-- serve those blocks to nodes that sync from scratch. Blocks after the final checkpoint
+-- (final_height) and the last confirmations + 1 blocks are always kept: a checkpoint restore
+-- replays them.
 CREATE FUNCTION sqlchain.prune(p_keep_blocks bigint) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   n bigint;
-  keep bigint := greatest(p_keep_blocks, sqlchain.cfg('confirmations') + 1);
+  keep bigint := greatest(p_keep_blocks, sqlchain.cfg('confirmations') + 1,
+                          sqlchain.block_height() - sqlchain.node_setting('final_height')::bigint);
 BEGIN
   PERFORM sqlchain.entry_guard();
   UPDATE sqlchain.tx_log SET payload = NULL, signature = NULL

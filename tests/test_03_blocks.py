@@ -4,8 +4,8 @@ import time
 
 import pytest
 
-from conftest import (ALICE, CAROL, MINER, SERVER, SERVER2, TEST_CONFIG, ChainError, Wallet, complete,
-                      genesis)
+from conftest import (ALICE, CAROL, MINER, SERVER, SERVER2, TEST_CONFIG, ChainError, Wallet, genesis,
+                      reseal)
 from sqlchaind.keys import verify
 from sqlchaind.tx import (block_hash, block_work, entry_hash, header_hash, leading_zero_bits, pow_hash,
                           seal_message, tx_root)
@@ -67,22 +67,6 @@ def test_blocks_from_another_node(make_node, node, alice, bob):
     assert node.credits(SERVER2) == other.credits(SERVER2) > 0
     assert node.q("SELECT max(id) FROM schema_1.t") == [(3,)]
     assert node.call("status")["tip_hash"] == other.call("status")["tip_hash"]
-
-
-def reseal(block: dict, server=None, **changes) -> dict:
-    """The block with header changes, made consistent again: entry hashes and tx_root recomputed,
-    re-hashed, signed (by `server`, default the block's own key) and mined."""
-    entries = [dict(e) for e in block["entries"]]
-    for e in entries:
-        e["entry_hash"] = entry_hash(e["seq"], e["ts"], bytes.fromhex(e["tx_hash"]), e["status"] == "ok",
-                                     e.get("fee_acc")).hex()
-    h = {k: v for k, v in block["header"].items() if k not in ("server_sig", "nonce", "pow_hash")}
-    h["tx_root"] = tx_root([bytes.fromhex(e["entry_hash"]) for e in entries]).hex()
-    h["n_entries"] = len(entries)
-    h.update(changes)
-    h["block_hash"] = header_hash(h).hex()
-    key = server or next(k for k in (SERVER, SERVER2, ALICE) if k.pub.hex() == h["server_pub"])
-    return complete({"header": h, "entries": entries}, key)
 
 
 def test_import_rejects_bad_blocks(node, alice, bob):

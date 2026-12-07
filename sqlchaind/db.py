@@ -20,10 +20,12 @@ HTTP_STATUS = {
     "SQ005": 202,  # nonce ahead: pooled until its turn
     "SQ006": 402,  # fee too low
     "SQ007": 402,  # not enough credits
-    "SQ008": 403,  # not allowed on this node (role, setting, pruned block)
+    "SQ008": 403,  # not allowed on this node (setting, pruned block)
     "SQ009": 409,  # duplicate
-    "SQ010": 422,  # bad block submission
-    "SQ011": 409,  # consensus mismatch on import
+    "SQ010": 422,  # bad mining request
+    "SQ011": 422,  # invalid block
+    "SQ012": 409,  # block does not extend the tip (stored for fork choice instead)
+    "SQ013": 422,  # ran out of time where the block was built: not included
     "not_found": 404,
 }
 
@@ -41,8 +43,8 @@ class ChainError(Exception):
             return HTTP_STATUS[self.code]
         if self.code in ("57014",):          # query_canceled (timeout)
             return 408
-        if self.code.startswith("08") or self.code == "unavailable":
-            return 503
+        if self.code.startswith(("08", "57P")) or self.code in ("unavailable", "55000", "3D000"):
+            return 503                       # down, restarting, or swapping in a checkpoint copy
         if self.code.startswith("42"):       # syntax error or access rule violation
             return 400
         return 500
@@ -53,12 +55,14 @@ class ChainError(Exception):
 
 class Chain:
     """Calls the chain's SQL entry points. Every call is its own transaction (autocommit,
-    READ COMMITTED), as the entry points require."""
+    READ COMMITTED), as the entry points require. Connections are checked before use: a
+    reorganisation replaces the database and closes them (checkpoint.py)."""
 
     def __init__(self, dsn: str = DEFAULT_DSN, min_size: int = 1, max_size: int = 8):
         self.dsn = dsn
         self.pool = ConnectionPool(dsn, min_size=min_size, max_size=max_size, open=True,
-                                   kwargs={"autocommit": True}, timeout=10)
+                                   kwargs={"autocommit": True}, timeout=10,
+                                   check=ConnectionPool.check_connection)
 
     def close(self) -> None:
         self.pool.close()

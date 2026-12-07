@@ -28,7 +28,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from sqlchaind.keys import Key  # noqa: E402
-from sqlchaind.tx import Tx, leading_zero_bits, pow_hash, seal_message  # noqa: E402
+from sqlchaind.db import ChainError  # noqa: E402  (.code: the SQLSTATE, SQ001…; .message)
+from sqlchaind.tx import (Tx, entry_hash, header_hash, leading_zero_bits, pow_hash,  # noqa: E402
+                          seal_message, tx_root)
 
 PG_BIN = Path(os.environ.get("SQLCHAIN_PG_BIN", ROOT / "postgres_build" / "bin"))
 
@@ -67,14 +69,6 @@ def pg(cmd: str, *args) -> None:
     subprocess.run([str(PG_BIN / cmd), *map(str, args)], check=True, capture_output=True, text=True)
 
 
-class ChainError(Exception):
-    """A chain function raised an error: `.code` is the SQLSTATE (SQ001…), `.message` the text."""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(f"{code}: {message}")
-        self.code, self.message = code, message
-
-
 class Node:
     """A running node: `su` is a superuser connection, `api` connects as sqlchain_node.
     `key` is its node key: it signs the blocks the node builds and receives their fee share."""
@@ -86,6 +80,7 @@ class Node:
         self.su = self.connect("root")
         self.api = self.connect("sqlchain_node")
         self.key = SERVER
+        self._engine = None
 
     def connect(self, user: str, db: str = "sqlchain") -> psycopg.Connection:
         return psycopg.connect(host="127.0.0.1", port=self.port, user=user, dbname=db, autocommit=True)
@@ -101,9 +96,35 @@ class Node:
         self.api = self.connect("sqlchain_node")
 
     def stop(self) -> None:
+        if self._engine is not None:
+            self._engine.chain.close()
         for c in (self.su, self.api):
             c.close()
         pg("pg_ctl", "-D", self.datadir, "-m", "immediate", "stop")
+
+    # consensus --------------------------------------------------------------------------------
+
+    def engine(self, admin: bool = True, **kw):
+        """This node's consensus engine (fork choice; checkpoints if `admin`)."""
+        if self._engine is None:
+            from sqlchaind.checkpoint import Databases
+            from sqlchaind.consensus import Consensus
+            from sqlchaind.db import Chain
+            dbs = Databases(self.dsn("root", "postgres")) if admin else None
+            self._engine = Consensus(Chain(self.dsn(), max_size=2), dbs, **kw)
+        return self._engine
+
+    def receive(self, *blocks: dict, source: str = "test") -> list[dict]:
+        """Blocks from elsewhere, stored for fork choice (header checks only)."""
+        return [self.engine().add({"header": b["header"], "entries": b["entries"]}, source) for b in blocks]
+
+    def step(self) -> dict:
+        """One round of the consensus engine. After a reorganisation the database was replaced:
+        the test connections are opened again."""
+        out = self.engine().step()
+        if "reorg" in out:
+            self.reconnect()
+        return out
 
     # chain calls ------------------------------------------------------------------------------
 
@@ -180,6 +201,22 @@ class Node:
             self.import_block(blk)
             n += 1
         return n
+
+
+def reseal(block: dict, server: Key | None = None, **changes) -> dict:
+    """The block with header changes, made consistent again: entry hashes and tx_root recomputed,
+    re-hashed, signed (by `server`, default the block's own key) and mined."""
+    entries = [dict(e) for e in block["entries"]]
+    for e in entries:
+        e["entry_hash"] = entry_hash(e["seq"], e["ts"], bytes.fromhex(e["tx_hash"]), e["status"] == "ok",
+                                     e.get("fee_acc")).hex()
+    h = {k: v for k, v in block["header"].items() if k not in ("server_sig", "nonce", "pow_hash")}
+    h["tx_root"] = tx_root([bytes.fromhex(e["entry_hash"]) for e in entries]).hex()
+    h["n_entries"] = len(entries)
+    h.update(changes)
+    h["block_hash"] = header_hash(h).hex()
+    key = server or next(k for k in (SERVER, SERVER2, SERVER3, ALICE) if k.pub.hex() == h["server_pub"])
+    return complete({"header": h, "entries": entries}, key)
 
 
 def complete(template: dict, server: Key) -> dict:
