@@ -1,0 +1,32 @@
+[package]
+name = "sqlchain_exec"
+version = "0.1.0"
+edition = "2021"
+description = "SQLChain: run untrusted SQL as an account role inside a security-restricted operation"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "pgrx_embed_sqlchain_exec"
+path = "./src/bin/pgrx_embed.rs"
+
+[features]
+default = ["pg18"]
+pg18 = ["pgrx/pg18"]
+pg_test = []
+
+[dependencies]
+pgrx = "=0.16.1"
+serde_json = "1"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "fat"
+codegen-units = 1

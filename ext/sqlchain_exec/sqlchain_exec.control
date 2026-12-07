@@ -1,0 +1,6 @@
+comment = 'SQLChain sandboxed execution of account SQL'
+default_version = '@CARGO_VERSION@'
+module_pathname = '$libdir/sqlchain_exec'
+relocatable = false
+superuser = true
+schema = 'sqlchain_exec'
