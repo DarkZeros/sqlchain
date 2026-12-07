@@ -7,8 +7,8 @@ separate **miner** seals blocks with proof of work (target 10 s per block). **Fo
 replay every block and check that they reach the same state.
 
 > **Status: experimental (v1).** A local network works end to end: one producer, followers that
-> verify it, a miner, an HTTP API, a wallet CLI and an
-> encrypted messaging kit, with 191 tests. It has not been reviewed for
+> verify it, a miner, an HTTP API, a wallet CLI, an
+> encrypted messaging kit and an Android messenger, with 193 tests. It has not been reviewed for
 > security or run on a public network yet, and the chain is not meant to hold real value. Open
 > work is in [TASKS.md](TASKS.md).
 
@@ -181,6 +181,10 @@ is not touched. The suites build on each other:
 | `test_05_daemons.py` | the same over HTTP: API, network daemon, miner, wallet, peer discovery |
 | `test_06_messaging.py` | the messaging kit: inbox, contacts, limits, private tables, replay on a follower |
 | `test_07_message_crypto.py` | the encrypted message format, its test vectors, a message end to end |
+| `test_08_client_vectors.py` | key derivation and signed-transaction vectors for other implementations |
+
+The Android app's core library is tested on the JVM against the same vectors, and optionally
+against a running network (`cd android && ./gradlew :core:test`, [docs/ANDROID.md](docs/ANDROID.md#2-build-and-run)).
 
 ## Repository layout
 
@@ -196,6 +200,7 @@ ext/sqlchain_exec/     pgrx extension: sandboxed, deterministic execution of acc
 sqlchaind/             Python: keys, tx encoding, API daemon, network daemon, miner, client, CLI,
                        message encryption (messaging.py)
 apps/messaging/        inbox.sql: the messaging kit an account installs in its schema
+android/               the Android app (Kotlin, Compose) and its JVM-tested core library
 tests/                 pytest suites (above); vectors/: test vectors for other implementations
 genesis/               chain definitions (local.json: the development chain)
 sqlchain.py            node manager: build, local, init, start, stop, status, psql, wipe, genesis, test
@@ -225,7 +230,7 @@ The most important ones (the full list is in [TASKS.md](TASKS.md#known-limitatio
 - [docs/NETWORK.md](docs/NETWORK.md): producer and followers, sync, pool forwarding, discovery,
   pruning, and the plan after v1
 - [docs/MESSAGING.md](docs/MESSAGING.md): the inbox kit and the encrypted message format
-- [docs/ANDROID.md](docs/ANDROID.md): the messaging app
+- [docs/ANDROID.md](docs/ANDROID.md): the Android messenger: structure, build, keys, sync, costs
 - [TASKS.md](TASKS.md): decisions, tasks, known limitations
 
 ## License

@@ -109,7 +109,9 @@ sqlchain.py          local tool: build, create nodes, run daemons
 
 - [x] T70 Messaging SQL kit (inbox, contacts) tested on the server.
 - [x] T71 Encryption spec (ECIES secp256k1 + AES-GCM), Python reference and test vectors.
-- [ ] T72 App: keys, node setting, activation, send and receive, contacts.
+- [x] T72 App: keys, node setting, activation, send and receive, contacts (`android/`, docs/ANDROID.md).
+- [ ] T73 App: background delivery (WorkManager, then push via T44), Keystore user authentication,
+  QR scanning, several devices per account (docs/ANDROID.md §7).
 
 ## M7: Public testnet
 
