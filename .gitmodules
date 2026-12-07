@@ -3,4 +3,5 @@
 	url = https://github.com/postgres/postgres.git
 [submodule "pg_ecdsa_verify"]
 	path = pg_ecdsa_verify
-	url = https://github.com/joelonsql/pg_ecdsa_verify
+	url = https://github.com/DarkZeros/pg_ecdsa_verify
+	branch = 33b_compressed_support
