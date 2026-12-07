@@ -4,7 +4,8 @@
     ./sqlchain.py build                         PostgreSQL (postgres/ → postgres_build/) + extensions
     ./sqlchain.py local [--followers 1]         a whole local network: producer, followers, miner
     ./sqlchain.py init  -n N [--role …] [--genesis FILE | --join URL]
-    ./sqlchain.py start -n N | --all            PostgreSQL and the node daemon (API + network)
+    ./sqlchain.py start -n N | --all            PostgreSQL and the node daemon (API + network);
+                                                --all also starts the miner of `local`
     ./sqlchain.py stop  -n N | --all
     ./sqlchain.py status
     ./sqlchain.py psql  -n N [-- psql args]
@@ -14,7 +15,9 @@
 
 Node N keeps its PostgreSQL data in postgres_data (N = 0) or postgres_data_N, listens on
 127.0.0.1:5400+N, serves its API on 127.0.0.1:8400+N, and keeps its key, logs and pid files in
-run/nodeN/. The port bases can be changed with SQLCHAIN_PG_PORT_BASE and SQLCHAIN_API_PORT_BASE. Every node of a chain must run the same PostgreSQL build (ARCHITECTURE.md).
+run/nodeN/. The port bases can be changed with SQLCHAIN_PG_PORT_BASE and SQLCHAIN_API_PORT_BASE,
+and the API's address with SQLCHAIN_API_HOST (e.g. 0.0.0.0 to serve other machines).
+Every node of a chain must run the same PostgreSQL build (docs/ARCHITECTURE.md §8).
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ EXTENSIONS = [ROOT / "pg_ecdsa_verify", ROOT / "ext" / "sqlchain_exec"]
 DB_NAME = "sqlchain"
 PG_PORT = int(os.environ.get("SQLCHAIN_PG_PORT_BASE", 5400))
 API_PORT = int(os.environ.get("SQLCHAIN_API_PORT_BASE", 8400))
+API_HOST = os.environ.get("SQLCHAIN_API_HOST", "127.0.0.1")
 MINER_KEY_INDEX = 6
 
 sys.path.insert(0, str(ROOT))
@@ -73,7 +77,8 @@ class NodeDir:
         self.run = RUN / f"node{n}"
         self.pg_port = PG_PORT + n
         self.api_port = API_PORT + n
-        self.api_url = f"http://127.0.0.1:{self.api_port}"
+        local = "127.0.0.1" if API_HOST in ("0.0.0.0", "::", "") else API_HOST
+        self.api_url = f"http://{local}:{self.api_port}"
         self.key_file = self.run / "node.key"
         self.pid_file = self.run / "sqlchaind.pid"
 
@@ -102,13 +107,20 @@ class NodeDir:
         return nodes
 
 
-def is_chain_node(nd: NodeDir) -> bool:
+def node_role(nd: NodeDir) -> str | None:
+    """producer or follower; None if the database is not a SQLChain node (or is down)."""
     import psycopg
     try:
         with psycopg.connect(nd.dsn(), connect_timeout=5) as c:
-            return c.execute("SELECT to_regclass('sqlchain.chain_state') IS NOT NULL").fetchone()[0]
+            if not c.execute("SELECT to_regclass('sqlchain.chain_state') IS NOT NULL").fetchone()[0]:
+                return None
+            return c.execute("SELECT sqlchain.node_setting('role', 'producer')").fetchone()[0]
     except psycopg.Error:
-        return False
+        return None
+
+
+def is_chain_node(nd: NodeDir) -> bool:
+    return node_role(nd) is not None
 
 
 def pg_start(nd: NodeDir) -> None:
@@ -128,7 +140,7 @@ def daemon_start(nd: NodeDir) -> None:
         log(f"node {nd.n}: daemon already running (pid {nd.daemon_pid()})")
         return
     cmd = [sys.executable, "-m", "sqlchaind", "node", "--db", nd.dsn("sqlchain_node"),
-           "--listen", f"127.0.0.1:{nd.api_port}"]
+           "--listen", f"{API_HOST}:{nd.api_port}"]
     if nd.key_file.exists():
         cmd += ["--key-file", nd.key_file]
     out = open(nd.run / "sqlchaind.log", "a")
@@ -193,7 +205,11 @@ def cmd_build(args) -> None:
 def load_genesis(args) -> dict:
     if args.join:
         import httpx
-        return httpx.get(args.join.rstrip("/") + "/genesis", timeout=10).raise_for_status().json()
+        url = args.join.rstrip("/") + "/genesis"
+        try:
+            return httpx.get(url, timeout=10).raise_for_status().json()
+        except (httpx.HTTPError, ValueError) as e:
+            sys.exit(f"cannot fetch the genesis from {url}: {e}")
     with open(args.genesis or GENESIS_DIR / "local.json") as f:
         return json.load(f)
 
@@ -241,7 +257,7 @@ def cmd_init(args, n: int | None = None, role: str | None = None, extra: dict | 
         for sql in sorted((ROOT / "db").glob("*.sql")):
             c.execute(sql.read_text())
         chain_id = c.execute("SELECT sqlchain.init_genesis(%s)", [json.dumps(genesis)]).fetchone()[0]
-        settings = {"role": role, "node_pub": key.pub.hex(), "public_url": nd.api_url,
+        settings = {"role": role, "node_pub": key.pub.hex(), "public_url": args.public_url or nd.api_url,
                     "free_reads": "on" if args.free_reads else "off", **(extra or {})}
         if args.join:
             settings["upstream_url"] = args.join.rstrip("/")
@@ -289,6 +305,22 @@ def cmd_start(args) -> None:
         pg_start(nd)
         if not args.no_daemon:
             daemon_start(nd)
+    producer = NodeDir(0)
+    if args.all and args.miner and not args.no_daemon and producer.data.exists() \
+            and node_role(producer) == "producer":
+        miner_start(producer, args.workers)
+
+
+def miner_start(producer: NodeDir, workers: int) -> None:
+    """The miner of a local network: key MINER_KEY_INDEX of the development mnemonic."""
+    if _alive(RUN / "miner.pid"):
+        return
+    out = open(RUN / "miner.log", "a")
+    p = subprocess.Popen([sys.executable, "-m", "sqlchaind", "miner", "--api", producer.api_url,
+                          "--key-index", str(MINER_KEY_INDEX), "--workers", str(workers)],
+                         cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    (RUN / "miner.pid").write_text(str(p.pid))
+    log(f"miner started (log: {RUN / 'miner.log'})")
 
 
 def cmd_stop(args) -> None:
@@ -319,14 +351,15 @@ def cmd_status(args) -> None:
         else:
             line += ", daemon down"
         print(line)
-    pid = (RUN / "miner.pid")
-    if pid.exists():
+    pid = RUN / "miner.pid"
+    if _alive(pid):
         print(f"miner: pid {pid.read_text().strip()}, log {RUN / 'miner.log'}")
 
 
 def cmd_local(args) -> None:
     """A producer (node 0) and followers (1…), all started, and a miner for the producer."""
     producer = NodeDir(0)
+    args.public_url = None                    # each node announces its own local URL
     if producer.data.exists() and not args.force:
         pg_start(producer)
         if not is_chain_node(producer):
@@ -344,13 +377,8 @@ def cmd_local(args) -> None:
     for nd in [producer] + [NodeDir(i) for i in range(1, args.followers + 1)]:
         pg_start(nd)
         daemon_start(nd)
-    if args.miner and not _alive(RUN / "miner.pid"):
-        out = open(RUN / "miner.log", "a")
-        p = subprocess.Popen([sys.executable, "-m", "sqlchaind", "miner", "--api", producer.api_url,
-                              "--key-index", str(MINER_KEY_INDEX), "--workers", str(args.workers)],
-                             cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-        (RUN / "miner.pid").write_text(str(p.pid))
-        log(f"miner started (log: {RUN / 'miner.log'})")
+    if args.miner:
+        miner_start(producer, args.workers)
     print()
     cmd_status(args)
     print(f"\nTry: python -m sqlchaind wallet --api {NodeDir(min(1, args.followers)).api_url} "
@@ -367,7 +395,8 @@ def _alive(pid_file: Path) -> bool:
 
 def cmd_psql(args) -> None:
     nd = NodeDir(args.node)
-    os.execv(str(BIN / "psql"), [str(BIN / "psql"), nd.dsn(), *args.psql_args])
+    extra = args.psql_args[1:] if args.psql_args[:1] == ["--"] else args.psql_args
+    os.execv(str(BIN / "psql"), [str(BIN / "psql"), nd.dsn(), *extra])
 
 
 def cmd_genesis(args) -> None:
@@ -422,6 +451,8 @@ def main() -> None:
         p.add_argument("--join", metavar="URL", help="follow this node's chain (fetches its genesis)")
         p.add_argument("--upstream", metavar="URL", help="follower: where to sync from and send transactions")
         p.add_argument("--seeds", help="comma-separated peer URLs")
+        p.add_argument("--public-url", metavar="URL",
+                       help="URL other nodes reach this node at (default: its local API URL)")
         p.add_argument("--key-file", help="node key (hex private key)")
         p.add_argument("--key-index", type=int, help="node key from the development mnemonic")
         p.add_argument("--free-reads", action=argparse.BooleanOptionalAction, default=True)
@@ -442,6 +473,9 @@ def main() -> None:
         p.add_argument("--all", action="store_true")
         if name == "start":
             p.add_argument("--no-daemon", action="store_true", help="PostgreSQL only")
+            p.add_argument("--miner", action=argparse.BooleanOptionalAction, default=True,
+                           help="with --all: the local miner too (default)")
+            p.add_argument("--workers", type=int, default=1, help="miner processes")
     sub.add_parser("status", help="all nodes")
     p = sub.add_parser("psql", help="psql as root on a node")
     p.add_argument("-n", "--node", type=int, default=0)
