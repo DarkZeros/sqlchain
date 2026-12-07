@@ -6,6 +6,9 @@ eth-keys>=0.5
 eth-account>=0.13
 mnemonic>=0.21
 
+# Message encryption (sqlchaind/messaging.py): secp256k1 ECDH, HKDF, AES-GCM
+cryptography>=42
+
 # Daemons: API (FastAPI + uvicorn), network daemon, miner and wallet (httpx)
 fastapi>=0.110
 uvicorn>=0.29
