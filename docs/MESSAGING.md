@@ -7,7 +7,7 @@ is the protocol the Android app ([ANDROID.md](ANDROID.md)) implements. The refer
 - [`sqlchaind/messaging.py`](../sqlchaind/messaging.py): the message format (T71);
 - [`tests/vectors/messaging_v1.json`](../tests/vectors/messaging_v1.json): the test vectors.
 
-Tests: `tests/test_06_messaging.py` (the kit, on a producer and a follower) and
+Tests: `tests/test_06_messaging.py` (the kit, replayed on a second node) and
 `tests/test_07_message_crypto.py` (the format, the vectors, and a message sent end to end).
 
 ## 1. The inbox kit

@@ -2,42 +2,54 @@
 
 A blockchain that lives inside PostgreSQL. The database is the node: every account is a Postgres
 role with its own schema, and users change the shared state by sending **signed SQL transactions**.
-A node runs each transaction as the sender's role, in a sandbox, and charges credits for it. A
-separate **miner** seals blocks with proof of work (target 10 s per block). **Follower** nodes
-replay every block and check that they reach the same state.
+Nodes are equal. Any node builds blocks from the transactions it has heard of: it runs each one as
+the sender's role, in a sandbox, and charges credits for it. It then signs the block, whose header
+commits to the hash of the resulting database state. **Miners** find the proof of work (target
+10 s per block). Every node replays every block, checks that it reaches the same state, and follows
+the chain with the most work.
 
-> **Status: experimental (v1).** A local network works end to end: one producer, followers that
-> verify it, a miner, an HTTP API, a wallet CLI, an
-> encrypted messaging kit and an Android messenger, with 193 tests. It has not been reviewed for
-> security or run on a public network yet, and the chain is not meant to hold real value. Open
-> work is in [TASKS.md](TASKS.md).
+> **Status: experimental.** A local network works end to end: equal nodes that build and check
+> blocks, open proof of work with fork choice and reorganisations, miners, an HTTP API, a wallet
+> CLI, an encrypted messaging kit and an Android messenger. There are 190 tests, plus 8 on the JVM.
+> It has not been reviewed for security or run on a public network yet, and the chain is not meant
+> to hold real value. Open work is in [TASKS.md](TASKS.md).
 
 ## How it works
 
 | Concept | In PostgreSQL |
 |---|---|
 | Account | A row in `sqlchain.ledger` (`id`, `pub`, `credits`, `nonce`, rent fields), plus role `role_<id>` and schema `schema_<id>`. An account is created the first time someone sends credits to its 33-byte secp256k1 public key. |
-| `exec` transaction | SQL that changes state. Runs as `role_<id>` with `search_path = schema_<id>`, in the [`sqlchain_exec`](ext/sqlchain_exec) sandbox. Strict nonce (last + 1). The fee goes to the producer, and a failed statement still pays. |
-| `query` transaction | Read-only SQL. Paid to the node that runs it (`fee_to`), which can be a follower. The receipt is logged, but the rows only go back to the caller. |
+| `exec` transaction | SQL that changes state. Runs as `role_<id>` with `search_path = schema_<id>`, in the [`sqlchain_exec`](ext/sqlchain_exec) sandbox, when a block includes it. Strict nonce (last + 1). The fee is burned, except a share (half on the local chain) for the node that built the block. A failed statement still pays. |
+| `query` transaction | Read-only SQL, answered at once by the node it is sent to. Paid to that node (`fee_to`). The receipt goes into a block, but the rows only go back to the caller. |
 | `transfer` transaction | Moves credits to a public key, creating that account if needed. |
 | Free read | Optional per node: read-only SQL as the role `anonymous`, without a signature or fee. |
 | Sharing data | Plain Postgres grants, run as `exec`: `GRANT SELECT ON notes TO role_2`. `SECURITY DEFINER` functions act as contracts, and `sqlchain.tx_account()` tells them who signed the transaction. |
 | Log | `sqlchain.tx_log`: every entry in execution order. Each block's `tx_root` is a running hash over its entries. |
-| Block | `sqlchain.blocks`: `prev_hash`, `tx_root`, `ledger_hash`, timestamp, difficulty. The producer key from genesis signs it, and a miner finds the proof of work. |
+| Block | `sqlchain.blocks`: `prev_hash`, `tx_root`, `ledger_hash` (the state hash), timestamp, difficulty, the keys of the node that built it and of the miner. The node signs it, and the miner finds the proof of work. |
 | Storage rent | Every block, accounts pay per KiB of their schema's *logical* size. Accounts that can no longer pay are deleted with everything they own. |
 
 The block cycle:
 
-1. Clients send transactions. The producer runs each one at once, in the open block, and returns the result.
-2. A miner asks for a template. The producer **seals** the open block (rent, `ledger_hash`, header),
-   **signs** it with its key, and new transactions go to the next block.
-3. The miner looks for a `nonce` with
-   `sha256(block_hash ‖ ledger_hash ‖ miner_pub ‖ nonce)` below the target (`difficulty` leading zero bits).
-4. The producer checks the solution and pays the block reward to the miner. A share set in genesis
-   goes to the producer (1 % on the local chain).
-5. Followers fetch the mined block, replay its entries, seal it themselves, and require identical
-   hashes, the producer's signature and valid proof of work. A follower that disagrees stops and
-   reports it.
+1. A client sends a transaction to any node. The node checks it and pools it, and answers with a
+   **dry run**: what the transaction will probably do, rolled back. Nodes gossip their pools.
+2. A miner asks a node for a template. The node **builds** the next block from its pool: it runs
+   the transactions and adds the coinbase. It **seals** the block (rent, `ledger_hash`, header),
+   rolls everything back, and **signs** the header with its key.
+3. The miner looks for a `nonce` with `sha256(block_hash ‖ nonce)` below the target
+   (`difficulty` leading zero bits), and submits it to that node.
+4. The node imports the mined block like any other and pushes it to its peers. Every node replays
+   the block, seals it itself, and requires identical outcomes, hashes, signature and proof of work.
+   The coinbase pays:
+   - the block reward to the miner;
+   - a share of the block's `exec` and `transfer` fees to the node that built it
+     (`server_fee_share_bp`: half on the local chain).
+
+   The rest of the fees is burned.
+5. Every node follows the valid chain with the most work. To switch to a branch that forks below
+   its tip, it copies its checkpoint database, which stays 3 blocks behind the tip. It replays the
+   branch on the copy and swaps the copy in. Transactions of the undone blocks go back to the pool.
+6. The client polls `GET /tx/{hash}` until a block includes its transaction. The wallet and the app
+   do this for you.
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (one node) and [docs/NETWORK.md](docs/NETWORK.md)
 (several nodes).
@@ -48,12 +60,13 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (one node) and [docs/NETWO
  wallet / app ──HTTP──▶ API daemon ──SQL──▶ PostgreSQL (+ pg_ecdsa_verify, sqlchain_exec)
  miner ───────HTTP──▶   (sqlchaind api)       chain rules, ledger, log, blocks: all in SQL
                               ▲
- other nodes ◀──HTTP──▶ network daemon (sqlchaind net): sync blocks, forward the pool, find peers
+ other nodes ◀──HTTP──▶ network daemon (sqlchaind net): fork choice, checkpoint, pull and push
+                        blocks, gossip the pool, find peers
 ```
 
 `python -m sqlchaind node` runs the API and the network daemon in one process, and
-`./sqlchain.py start` uses it. The miner is separate (`python -m sqlchaind miner`) and needs nothing but
-the producer's URL.
+`./sqlchain.py start` uses it. The miner is separate (`python -m sqlchaind miner`) and needs nothing
+but a node's URL.
 
 ## Quick start (local network)
 
@@ -80,66 +93,79 @@ An older clone needs `git submodule sync && git submodule update --init` first, 
 ### Run
 
 ```bash
-./sqlchain.py local --followers 2      # producer (node 0), followers 1–2, a miner; all started
-./sqlchain.py status
+./sqlchain.py local                       # 3 equal nodes and 1 miner, all started
+./sqlchain.py local --nodes 4 --miners 2  # other sizes
+./sqlchain.py status                      # height, tip, checkpoint, pool and peers of each node
 ```
 
 | Node | PostgreSQL | API | Data | Key, logs, pid files |
 |---|---|---|---|---|
-| 0 (producer) | 127.0.0.1:5400 | http://127.0.0.1:8400 | `postgres_data/` | `run/node0/` |
-| N (follower) | 127.0.0.1:5400+N | http://127.0.0.1:8400+N | `postgres_data_N/` | `run/nodeN/` |
+| N | 127.0.0.1:5400+N | http://127.0.0.1:8400+N | `postgres_data/` (N = 0), `postgres_data_N/` | `run/nodeN/` |
 
-The local chain is [`genesis/local.json`](genesis/local.json). Its keys come from the public development
-mnemonic: key 0 is the producer, keys 1–4 hold 10^12 credits each, and the local miner mines to key 6.
+Node 0 is the other nodes' seed; otherwise they are the same. Each node has a random key
+(`run/nodeN/node.key`) that signs the blocks it builds and receives its fees. The local chain is
+[`genesis/local.json`](genesis/local.json). Its funded keys come from the public development
+mnemonic: keys 1–4 hold 10^12 credits each. Miner k mines on node k mod N, to key 6 + k
+(`run/minerK.log`).
 
-`./sqlchain.py stop --all` stops everything, and `start --all` brings it back with the miner.
+`./sqlchain.py stop --all` stops everything, and `start --all` brings it back with the miners.
 `./sqlchain.py wipe -n N` deletes a node and asks first. `./sqlchain.py psql -n N` opens psql as the superuser.
 
-If `postgres_data/` holds a database from before v1, `local` refuses to touch it. Keep it by
-moving it aside, or replace it with `./sqlchain.py local --force` (which asks first).
+If `postgres_data/` holds a database from an older version (before v1, or v1's producer design),
+`local` refuses to touch it. Keep it by moving it aside, or replace it with
+`./sqlchain.py local --force` (which asks first).
 
 ### Use
 
 ```bash
-W="python -m sqlchaind wallet --api http://127.0.0.1:8401 --key-index 1"   # through follower 1
+W="python -m sqlchaind wallet --api http://127.0.0.1:8401 --key-index 1"   # through node 1
 
 $W account                                         # balance, nonce, spendable credits
 $W exec "CREATE TABLE notes(id serial PRIMARY KEY, body text, at timestamptz DEFAULT now())"
-$W exec "INSERT INTO notes(body) VALUES ('hello') RETURNING id, at"
-$W query "SELECT * FROM notes"                     # paid to follower 1, which serves it
+$W exec "INSERT INTO notes(body) VALUES ('hello') RETURNING id, at"   # waits for its block
+$W --no-wait exec "INSERT INTO notes(body) VALUES ('later')"         # pending, with the dry run
+$W query "SELECT * FROM notes"                     # paid to node 1, which serves it
 $W transfer $(python -m sqlchaind wallet --key-index 9 address) 5000
 $W log --mine                                      # this account's log entries
 python -m sqlchaind wallet --api http://127.0.0.1:8401 read "SELECT id, credits FROM ledger"  # free read
 ```
 
-`wallet keygen` prints a new random key. Use it with `--key-file FILE`, which holds the hex private key.
+`exec` and `transfer` wait until a block includes the transaction, and print its outcome with the
+dry run's rows. `wallet tx HASH` shows where a transaction is. `wallet keygen` prints a new random
+key. Use it with `--key-file FILE`, which holds the hex private key.
 In Python, `sqlchaind.client.Client` does the same as the wallet (see [tests/test_05_daemons.py](tests/test_05_daemons.py)).
 
 ### Several machines
 
 ```bash
-# On the producer's machine
-./sqlchain.py genesis --name mynet                 # new chain: genesis/mynet.json, run/mynet-producer.key
-./sqlchain.py init --genesis genesis/mynet.json --key-file run/mynet-producer.key \
-                   --public-url http://producer-host:8400
+# The first node of a new chain
+./sqlchain.py genesis --name mynet --alloc <pub>:1000000000000    # genesis/mynet.json
+./sqlchain.py init --genesis genesis/mynet.json --public-url http://host-a:8400
 SQLCHAIN_API_HOST=0.0.0.0 ./sqlchain.py start
 
-# On each follower's machine
-./sqlchain.py init --role follower --join http://producer-host:8400 --public-url http://this-host:8400
+# Every other node
+./sqlchain.py init --join http://host-a:8400 --public-url http://host-b:8400
 SQLCHAIN_API_HOST=0.0.0.0 ./sqlchain.py start
-python -m sqlchaind miner --api http://producer-host:8400 --key-file my-miner.key   # anyone can mine
+
+# Anyone can mine, on any node
+python -m sqlchaind miner --api http://host-b:8400 --key-file my-miner.key
 ```
 
-The producer key is the chain's authority: only blocks it signs are valid. Keep it secret and backed up.
-Every machine needs the same PostgreSQL build (`./sqlchain.py build` from the same commit): `--join`
-stops if this node's genesis does not give the same `chain_id`.
+No key has authority over the chain: a node's key only signs the blocks it builds and collects
+its fees. Every machine needs the same PostgreSQL build (`./sqlchain.py build` from the same
+commit): `--join` stops if this node's genesis does not give the same `chain_id`.
 
 `init` options:
-- `--upstream URL`: where a follower syncs from and sends transactions. The default is the producer it finds among its peers.
+- `--join URL`: fetch the genesis from that node and use it as the seed.
 - `--seeds URL,…`: peers to start discovery from.
-- `--keep-blocks N`: prune transaction bodies older than N blocks.
 - `--public-url URL`: the URL other nodes reach this node at.
+- `--key-file F` or `--key-index N`: the node key (random by default, kept in `run/nodeN/node.key`).
+- `--keep-blocks N`: prune transaction bodies older than N blocks.
 - `--no-free-reads`: turn free reads off.
+
+The node daemon gets a superuser connection to its own cluster (`--admin-db`, which `sqlchain.py`
+passes). It needs it for its checkpoint database and to switch branches; without it, a node can
+only extend its chain ([docs/NETWORK.md §5](docs/NETWORK.md#5-checkpoints-and-reorganisations)).
 
 The API listens on 127.0.0.1 unless `SQLCHAIN_API_HOST` says otherwise. It has no TLS or rate limits
 yet (see the limitations below), so prefer a reverse proxy with TLS in front of it.
@@ -148,19 +174,19 @@ yet (see the limitations below), so prefer a reverse proxy with TLS in front of 
 
 | Endpoint | What |
 |---|---|
-| `GET /status` | chain id, role, heights, accounts, pool, peers, config, sync error |
+| `GET /status` | chain id, node key, height, tip, chain work, final checkpoint, accounts, pool, peers, config, sync error |
 | `GET /genesis` | the genesis document (for joining) |
-| `GET /headers?from&limit`, `GET /blocks/{h}` | headers, or a mined block with its entries (410 if pruned) |
+| `GET /headers?from&limit`, `GET /blocks/{h}`, `GET /blocks/hash/{pow_hash}` | headers, or a block with its entries (410 if pruned) |
 | `GET /log?from_seq&limit&acc_id&kind&height` | log entries |
-| `GET /account/{id or pub}` | ledger row, `spendable`, `next_nonce` |
-| `POST /tx` | a signed transaction. The producer executes it. A follower serves queries addressed to it and forwards the rest (or pools them while the producer is down). |
-| `GET /tx/{hash}` | where a transaction is: log or pool |
+| `GET /account/{id or pub}` | ledger row, `spendable`, `next_nonce` (counting the pool) |
+| `POST /tx` | a signed transaction. A query (with `fee_to` = this node) is answered at once. An exec or transfer is pooled and dry-run: 202 `pending`. |
+| `GET /tx/{hash}` | where a transaction is: in a block (confirmations, `final`), in the pool, or unknown (never seen, or dropped) |
 | `POST /read` | free read-only SQL, if the node allows it |
 | `GET /mempool` | the node's pool |
-| `GET /mining/template`, `POST /mining/submit` | for miners (producer only) |
-| `POST /p2p/tx`, `GET/POST /peers` | between nodes |
+| `GET /mining/template?miner_pub`, `POST /mining/submit` | for miners: a block built and signed by this node; its proof of work |
+| `POST /p2p/block`, `POST /p2p/tx`, `GET/POST /peers` | between nodes |
 
-Errors come back as `{"error": {"code", "message"}}`, with codes `SQ001`–`SQ011`
+Errors come back as `{"error": {"code", "message"}}`, with codes `SQ001`–`SQ013`
 ([docs/ARCHITECTURE.md §4.5](docs/ARCHITECTURE.md#45-errors)).
 
 ## Tests
@@ -176,10 +202,10 @@ is not touched. The suites build on each other:
 |---|---|
 | `test_01_server.py` | genesis, `exec`/`query`/`transfer`, signatures, fees, nonces, limits, the pool |
 | `test_02_security.py` | sandbox escapes, isolation between accounts, privileges, determinism guards, free reads |
-| `test_03_blocks.py` | sealing, signing, mining, rewards, difficulty, rent and expiry, pruning |
-| `test_04_network.py` | two nodes: pool exchange, follower import, matching hashes, query receipts, forgery |
-| `test_05_daemons.py` | the same over HTTP: API, network daemon, miner, wallet, peer discovery |
-| `test_06_messaging.py` | the messaging kit: inbox, contacts, limits, private tables, replay on a follower |
+| `test_03_blocks.py` | building, sealing, signing, rewards and the fee split, import checks, difficulty, rent and expiry, pruning |
+| `test_04_consensus.py` | block store, orphans, fork choice, reorganisation through the checkpoint, invalid branches, interrupted swaps |
+| `test_05_daemons.py` | over HTTP: pending transactions, API, miner, wallet; three nodes: discovery, gossip, a partition healed by reorganisation, messaging, bad peers |
+| `test_06_messaging.py` | the messaging kit: inbox, contacts, limits, private tables, replay on another node |
 | `test_07_message_crypto.py` | the encrypted message format, its test vectors, a message end to end |
 | `test_08_client_vectors.py` | key derivation and signed-transaction vectors for other implementations |
 
@@ -191,20 +217,22 @@ against a running network (`cd android && ./gradlew :core:test`, [docs/ANDROID.m
 ```text
 db/                    chain schema, applied in name order to an empty database
   00_init.sql          extensions, schemas sqlchain + node, roles anonymous + sqlchain_node
-  10_tables.sql        chain_state, ledger, tx_log, blocks; node.settings, node.mempool, node.peers
+  10_tables.sql        chain_state, ledger, tx_log, blocks; node.settings, mempool, peers, block_store, templates
   20_core.sql          encodings and hashes, accounts, rent, ledger hash, log entries
   30_tx.sql            transactions: checks, execution, pool, paid queries, free reads
-  40_blocks.sql        sealing, difficulty, template/sign/submit, coinbase, import, pruning, genesis
+  40_blocks.sql        difficulty, coinbase, sealing, building, import, pruning, genesis
   90_permissions.sql   grants, revoked volatile functions and catalogs, DDL guards
 ext/sqlchain_exec/     pgrx extension: sandboxed, deterministic execution of account SQL
-sqlchaind/             Python: keys, tx encoding, API daemon, network daemon, miner, client, CLI,
+sqlchaind/             Python: keys, tx encoding, API daemon, network daemon, fork choice
+                       (consensus.py), checkpoint databases (checkpoint.py), miner, client, CLI,
                        message encryption (messaging.py)
 apps/messaging/        inbox.sql: the messaging kit an account installs in its schema
 android/               the Android app (Kotlin, Compose) and its JVM-tested core library
 tests/                 pytest suites (above); vectors/: test vectors for other implementations
 genesis/               chain definitions (local.json: the development chain)
 sqlchain.py            node manager: build, local, init, start, stop, status, psql, wipe, genesis, test
-crypto.py, miner.py    the original key helper and standalone miner (sqlchaind replaces both)
+crypto.py, miner.py    the original key helper and standalone miner (sqlchaind replaces both;
+                       miner.py still hashes the older header)
 postgres/              submodule: PostgreSQL REL_18_0
 pg_ecdsa_verify/       submodule: secp256k1 ECDSA verification extension (fork with 33-byte keys)
 docs/                  ARCHITECTURE.md, NETWORK.md, MESSAGING.md, ANDROID.md
@@ -214,21 +242,24 @@ docs/                  ARCHITECTURE.md, NETWORK.md, MESSAGING.md, ANDROID.md
 
 The most important ones (the full list is in [TASKS.md](TASKS.md#known-limitations)):
 
-- **One producer.** It orders and executes all writes. Followers verify it but cannot replace it,
-  and nothing stops it from censoring transactions.
+- **Writes wait for a block**, and a block can still be undone by a reorganisation until it is 3
+  blocks deep. Until then the answer is a dry run, and a transaction can still be dropped.
+- **Forks are costly.** With 10 s blocks, nodes often build competing blocks. Each reorganisation
+  copies the database and replays blocks. Block timestamps are not yet checked against the clock.
 - **No hardening for the internet yet.** There is no TLS, no rate limiting, and peer URLs are announced
   without authentication. Local PostgreSQL connections use `trust` authentication.
-- Sealing recomputes every account's size and content hash: O(state) per block.
+- Sealing recomputes every account's size and content hash: O(state) per block. Each node replays
+  every block twice (live database and checkpoint).
 - Account SQL must give the same result on every node. Some results depend on row order, such as
-  `LIMIT` without `ORDER BY`. Followers detect the mismatch and stop; they do not prevent it.
+  `LIMIT` without `ORDER BY`. Nodes detect the mismatch and refuse the block; they do not prevent it.
 - Every node needs the same PostgreSQL build, `initdb --no-locale -E UTF8`, and the database name `sqlchain`.
 
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): accounts, transactions, the sandbox, log, blocks,
   mining, rent, determinism, privileges
-- [docs/NETWORK.md](docs/NETWORK.md): producer and followers, sync, pool forwarding, discovery,
-  pruning, and the plan after v1
+- [docs/NETWORK.md](docs/NETWORK.md): equal nodes, open proof of work, transactions, block
+  exchange, fork choice, checkpoints and reorganisations, discovery, pruning, limitations
 - [docs/MESSAGING.md](docs/MESSAGING.md): the inbox kit and the encrypted message format
 - [docs/ANDROID.md](docs/ANDROID.md): the Android messenger: structure, build, keys, sync, costs
 - [TASKS.md](TASKS.md): decisions, tasks, known limitations

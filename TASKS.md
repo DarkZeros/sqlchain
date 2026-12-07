@@ -11,11 +11,11 @@ or partial, `[ ]` open.
 | D1 | Block time: 10 s target (`block_rate`), adjusted by difficulty; tests use a low fixed difficulty. | decided |
 | D2 | Separate processes: **server** (PostgreSQL + chain SQL), **API daemon** (HTTP/JSON for clients), **miner**, **network daemon** (peer discovery, pool and block exchange). | decided |
 | D3 | Reading has a cost. A server *may* allow free reads with plain SQL (anonymous, read-only). Otherwise a read is a signed `query` transaction whose fee goes to the server that ran it; the receipt is recorded in the chain. | decided |
-| D4 | Sequencing: v1 has one **producer** that executes transactions; other servers are **followers** that verify and replay, and pass on transactions from their pool. Leader election comes later (NETWORK.md §7.1). | decided for v1 |
-| D5 | Economics: integer credits, block reward 10^12, rent per logical KiB per block, minimum fee per kind. | decided for v1 |
+| D4 | Consensus: **open proof of work between equal nodes**. Any node builds blocks from its pool and signs them (the header commits to the state hash); any key mines; every node replays every block and follows the chain with the most work. Blocks are undone by going back to a checkpoint copy of the database, `confirmations` blocks behind the tip, and replaying. Transactions take effect when a block includes them; a node answers with a dry run. (Replaces v1's single producer and followers.) | decided |
+| D5 | Economics: integer credits, block reward 10^12 to the miner, rent per logical KiB per block, minimum fee per kind. `exec` and `transfer` fees are burned except `server_fee_share_bp` (50 % locally) for the node that built the block; query fees go to the serving node. | decided for v1 |
 | D6 | Key derivation path (currently Ethereum's `m/44'/60'/0'/0/i`). | open |
 | D7 | Sandbox: pgrx extension `sqlchain_exec` running user SQL as a security-restricted operation. | decided |
-| D8 | Old blocks: headers are kept; transaction bodies may be pruned per server (`prune_before`). | decided |
+| D8 | Old blocks: headers are kept; transaction bodies may be pruned per server (`keep_blocks`), except the blocks after the checkpoint. | decided |
 | D9 | Rollout: local multi-node first, then a public testnet. | decided |
 | D10 | Inside the sandbox, another account's functions (and the triggers, defaults, views and policies that call them) run only as their owner: `SECURITY DEFINER`, or called by the owner. Shared data is written through the owner's `SECURITY DEFINER` functions. | decided |
 | D11 | Messages: an inbox per account written through `send()`; bodies encrypted with ECIES secp256k1 + AES-256-GCM (docs/MESSAGING.md). | decided for v1 |
@@ -27,8 +27,8 @@ db/                  server: chain schema, functions, genesis (PostgreSQL)
 ext/sqlchain_exec/   server: pgrx extension, sandboxed execution of user SQL
 sqlchaind/           Python: crypto + tx encoding, API daemon, network daemon, miner, client, CLI
 apps/messaging/      the messaging kit (SQL an account installs in its schema)
-tests/               pytest: throwaway clusters, step-by-step server, security, blocks, two-node network,
-                     messaging; vectors/ for other implementations
+tests/               pytest: throwaway clusters, step-by-step server, security, blocks, consensus,
+                     daemons and a three-node network, messaging; vectors/ for other implementations
 android/             Android app (Kotlin, Compose)
 sqlchain.py          local tool: build, create nodes, run daemons
 ```
@@ -67,8 +67,10 @@ sqlchain.py          local tool: build, create nodes, run daemons
 ## M2: Blocks and mining
 
 - [x] T30 Block header: `prev_hash`, `height`, `tx_root`, `ledger_hash`, `timestamp`, `difficulty`, PoW.
-- [x] T31 `get_block_template()`: seal the open block (rent, roots, header).
-- [x] T32 `submit_block()`: verify PoW in SQL, coinbase entries (reward to the miner, share to the node).
+- [x] T31 `build_block()`: a template from the pool (transactions, coinbase, rent, roots, state hash),
+  rolled back and signed by the node.
+- [x] T32 Mined blocks are imported like any other; coinbase (reward to the miner, fee share to the
+  node that built the block).
 - [x] T33 Deterministic `ledger_hash`.
 - [x] T34 Lazy storage rent on logical size; expiry index; expired accounts deleted at seal.
 - [x] T35 Difficulty adjustment toward `block_rate`.
@@ -84,17 +86,26 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [ ] T44 `/subscribe` WebSocket: new heads, and log entries for an account (live updates in the app).
 - [ ] T45 Hardening for the internet: TLS (reverse proxy), rate limits and body size limits per
   client, authenticated or verified `POST /peers`, a password or socket auth for local PostgreSQL.
+- [ ] T46 Peers that push bad blocks are marked bad too (a pushed block names only an IP today); a
+  bounded set of refused blocks; low-s signatures required in the Python header check.
 
 ## M4: Network daemon
 
-- [x] T50 Follower import: replay log entries, seal blocks locally, verify roots, PoW and outcomes; halt on mismatch.
-- [x] T51 Pool (mempool) on followers; transactions pass between peers and reach the producer.
+- [x] T50 Import: replay entries, seal locally, verify hashes, PoW, the server's signature and every
+  outcome; refuse the block on any difference.
+- [x] T51 Pool on every node, gossiped to all peers; blocks built from it.
 - [x] T52 Peer discovery: seed list, `/peers` exchange, self-announce.
-- [x] T53 Query receipts from followers reach the producer and pay the follower.
-- [ ] T54 Leader election design (after v1).
-- [ ] T55 Rollback and reorg strategy (after v1).
+- [x] T53 Query receipts pay the serving node in every node's ledger.
+- [x] T54 Open PoW between equal nodes (D4): signed templates on any node, block store, fork choice
+  by chain work.
+- [x] T55 Undoing blocks: final checkpoint database, clone, replay and swap; undone transactions
+  back in the pool; interrupted swaps repaired.
 - [ ] T56 Fast sync from a snapshot (after pruning is in use).
-- [ ] T57 Gossip between followers (pool and blocks), not only upstream to the producer.
+- [x] T57 Push of new tips, pull from peers with more work, `sync_error` and bad peers.
+- [ ] T58 Block timestamps against the clock (refuse blocks too far ahead), so that difficulty
+  cannot be lowered by dating blocks in the future.
+- [ ] T59 Cheaper reorganisations: copy-on-write snapshots or an undo log, and `node.block_store`
+  outside the copied database.
 
 ## M5: Tests
 
@@ -102,8 +113,11 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T61 Server step by step: setup, genesis, accounts, exec, query, transfer, fees, nonces.
 - [x] T62 Security: every known sandbox escape, privilege checks, determinism guards.
 - [x] T63 Blocks: template, mining, submit, rewards, linkage, difficulty, rent expiry, pruning.
-- [x] T64 Two nodes: pool exchange, follower sync of finalized blocks, matching ledger hashes, query receipts.
-- [x] T65 Daemons over HTTP (test_05), the messaging kit and message format (test_06, test_07).
+- [x] T64 Consensus (test_04): header checks, orphans, fork choice, reorganisation, checkpoints,
+  invalid branches, nodes without admin access, interrupted swaps.
+- [x] T65 Daemons over HTTP (test_05): pending transactions, mining, templates, and a three-node
+  network (spread, partition healed by reorganisation, messaging, bad peers); the messaging kit
+  and message format (test_06, test_07).
 
 ## M6: Android app
 
@@ -111,11 +125,13 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T71 Encryption spec (ECIES secp256k1 + AES-GCM), Python reference and test vectors.
 - [x] T72 App: keys, node setting, activation, send and receive, contacts (`android/`, docs/ANDROID.md).
 - [ ] T73 App: background delivery (WorkManager, then push via T44), Keystore user authentication,
-  QR scanning, several devices per account (docs/ANDROID.md §7).
+  QR scanning, several devices per account (docs/ANDROID.md §7). A message whose block the app
+  was waiting for when it was closed stays "sending…": resume waiting after a restart.
 
 ## M7: Public testnet
 
-- [ ] T80 Testnet genesis and config; operator guide (TLS, firewall, systemd units).
+- [ ] T80 Testnet genesis and config (block time, `confirmations` and difficulty for the internet);
+  operator guide (TLS, firewall, systemd units).
 - [ ] T81 Faucet.
 
 ## Known limitations
@@ -123,26 +139,28 @@ sqlchain.py          local tool: build, create nodes, run daemons
 What v1 does not do, or does not protect against. Details are in the linked sections.
 
 **Consensus and trust**
-- **One producer.** It orders and executes every write and can censor transactions. Followers
-  verify everything it signs but cannot replace it (NETWORK.md §7.1, T54).
-- **Producer authority over outcomes.** Followers accept the producer's `error` outcomes and its
-  transaction order (ARCHITECTURE.md §10).
-- **No rollback.** Nothing needs one with a single producer. Any leader election needs one (NETWORK.md §7.2, T55).
-- **Paid queries on followers** run on state up to a block behind. Their receipts are logged
-  as `ok`, because the producer cannot check another node's result.
+- **The builder chooses order and inclusion.** Every outcome is checked by replay, but the node that
+  builds a block can leave transactions out (ARCHITECTURE.md §10).
+- **Writes are not immediate.** They take effect in a block, which can be undone until it is
+  `confirmations` deep. The dry run is a forecast; a transaction can still be dropped (NETWORK.md §3).
+- **Paid queries are not checked**: the receipt proves payment, not the answer.
+- **Forks at a 10 s block time** are frequent with low difficulty, and each reorganisation copies
+  the database (NETWORK.md §9, T59). Block timestamps are not checked against the clock (T58).
+- **Slow transactions** cost every node up to 10× `tx_timeout_ms` per replay, at a flat fee.
 
 **Determinism**
-- **Row-order dependence** (e.g. `LIMIT` without `ORDER BY`) is detected by followers, which stop.
-  It is not prevented (ARCHITECTURE.md §9).
+- **Row-order dependence** (e.g. `LIMIT` without `ORDER BY`) is detected: nodes that disagree with
+  the builder refuse the block. It is not prevented (ARCHITECTURE.md §9).
 - Every node needs the same PostgreSQL build, `initdb --no-locale -E UTF8`, and database `sqlchain`.
 
 **Performance**
-- Sealing is O(state) per block (T24). Replaying from genesis is the only way to join (T56).
+- Sealing is O(state) per block (T24), and every block is replayed twice per node (live database
+  and checkpoint). Replaying from genesis is the only way to join (T56).
 
 **Network and operations**
 - No TLS, authentication or rate limits. `POST /peers` makes a node contact any announced URL.
-  Local PostgreSQL uses `trust` authentication (T45, NETWORK.md §7.4).
-- Followers forward only upstream; there is no gossip between followers (T57).
+  Local PostgreSQL uses `trust` authentication (T45, NETWORK.md §9).
+- A peer that pushes bad blocks is not marked bad; only pulls are (T46).
 - No `/subscribe`: clients poll (T44).
 
 **Accounts and apps**

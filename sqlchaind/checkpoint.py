@@ -1,4 +1,4 @@
-"""Copies of the node's database, to undo blocks (NETWORK.md, "Checkpoints").
+"""Copies of the node's database, to undo blocks (NETWORK.md §5).
 
 A node keeps two databases of its chain in its PostgreSQL cluster:
 - the live database (`sqlchain`): the state after the tip of the chain it follows. The daemons

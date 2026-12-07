@@ -14,8 +14,8 @@ How one SQLChain node works, as implemented in v1. Several nodes are covered in
    no consensus state. They only move JSON between the database and the network.
 2. **Accounts are database roles.** Postgres's own permission system (`GRANT`, row-level security,
    `SECURITY DEFINER` functions) is the permission model between users.
-3. **Everything that changes state is a signed, ordered, replayable log entry.** A follower replays
-   the log and must reach the same state, byte for byte. If it does not, it stops.
+3. **Everything that changes state is a signed, ordered, replayable log entry.** Every node replays
+   every block and must reach the same state, byte for byte. A block that does not is refused.
 4. **Users pay for what they use:** a fee per transaction and rent per KiB stored per block.
 
 ---
@@ -26,23 +26,26 @@ How one SQLChain node works, as implemented in v1. Several nodes are covered in
  wallet / app ──HTTP──▶ API daemon ──────────▶ PostgreSQL
  miner ───────HTTP──▶   (sqlchaind/api.py)      ├ sqlchain.*   consensus: chain_state, ledger,
                                                 │              tx_log, blocks + functions
- peers ◀──────HTTP──▶ network daemon ─────────▶ ├ node.*       local: settings, mempool, peers
-                      (sqlchaind/net.py)        ├ schema_<id>  account data
+ peers ◀──────HTTP──▶ network daemon ─────────▶ ├ node.*       local: settings, mempool, peers,
+                      (sqlchaind/net.py)        │              block_store, templates
+                                                ├ schema_<id>  account data
                                                 └ extensions: pg_ecdsa_verify, sqlchain_exec
 ```
 
+The cluster holds a second copy of the chain database, `sqlchain_final`: the checkpoint that the
+network daemon uses to undo blocks (NETWORK.md §5).
+
 | Database role | Who | Can |
 |---|---|---|
-| superuser (`root`) | the operator, `sqlchain.py` | everything; owns every chain function |
-| `sqlchain_node` | the daemons | call the entry points (`submit_tx`, `get_block_template`, `import_block`, …); read and write `node.*`; read the whole log |
+| superuser (`root`) | the operator, `sqlchain.py`, and the network daemon's `--admin-db` connection (checkpoints, NETWORK.md §5) | everything; owns every chain function |
+| `sqlchain_node` | the daemons | call the entry points (`submit_tx`, `serve_query`, `build_block`, `import_block`, …); read and write `node.*`; read the whole log |
 | `anonymous` | free reads | read-only, 5 s statement timeout; chain tables, and what accounts grant to `PUBLIC` |
 | `role_<id>` | account SQL, only inside `sqlchain_exec.run` | its own schema; what other accounts grant it; public chain state |
 
 Entry points are `SECURITY DEFINER` functions owned by the superuser. Each starts with
-`sqlchain.entry_guard(role)`, which refuses three cases:
+`sqlchain.entry_guard()`, which refuses two cases:
 - a call from inside account SQL;
-- a transaction isolation level other than `READ COMMITTED`;
-- the wrong node role, for example `submit_tx` on a follower.
+- a transaction isolation level other than `READ COMMITTED`.
 
 All of them take `sqlchain.chain_lock()` (a transaction-level advisory lock) before they append to the
 log or seal a block. Log order is therefore execution order.
@@ -85,12 +88,12 @@ A transaction is JSON, sent to `POST /tx`:
 
 | Kind | Effect | Nonce | Fee goes to |
 |---|---|---|---|
-| `exec` | runs `payload` as `role_<acc_id>`; changes state; a failure is logged as `error` and still pays | strict: last + 1 | the producer |
-| `query` | runs `payload` read-only and returns rows; only the receipt is logged | any unused number; valid while the open height is within `query_window` blocks after `ref_height` | `fee_to`: the node that served it (zeros = the producer) |
-| `transfer` | moves `amount` to `to_pub`, creating that account if needed | strict | the producer |
+| `exec` | runs `payload` as `role_<acc_id>` when a block includes it; changes state; a failure is logged as `error` and still pays | strict: last + 1 | burned, except the block builder's share (§7.5) |
+| `query` | runs `payload` read-only on the serving node at once and returns rows; only the receipt goes into a block | any unused number; valid while the open height is within `query_window` blocks after `ref_height` | `fee_to`: the node that served it |
+| `transfer` | moves `amount` to `to_pub`, creating that account if needed | strict | as `exec` |
 
 Two more kinds appear only in the log. `genesis` entries hold the config and the allocations of
-block 0. `coinbase` entries hold the block rewards (§7.5).
+block 0. `coinbase` entries pay the block reward and the builder's share of the fees (§7.5).
 
 ### 4.2 Signed message
 
@@ -126,15 +129,22 @@ A rejected transaction leaves no trace. An executed one pays its fee even if its
 
 ### 4.4 Results
 
-`submit_tx` returns:
+A transaction takes effect when a block includes it (NETWORK.md §3). `POST /tx` with an `exec` or
+`transfer` (`sqlchain.submit_tx`) pools it and answers with a **dry run** on the node's current
+state:
 
 ```json
-{"status": "ok", "seq": 14, "height": 6, "tx_hash": "…",
- "result": {"columns": ["id", "at"], "rows": [[1, "2026-12-07 12:21:02.961+00"]],
-            "rows_affected": 1, "truncated": false}}
+{"status": "pending", "tx_hash": "…", "accepted": true,
+ "dry_run": {"status": "ok",
+             "result": {"columns": ["id", "at"], "rows": [[1, "2026-12-07 12:21:02.961+00"]],
+                        "rows_affected": 1, "truncated": false}}}
 ```
 
-The result describes the last statement of the payload. Numbers, booleans and JSON keep their JSON
+`GET /tx/{tx_hash}` then gives the logged entry, with its `status` (`ok` or `error`), `seq` and
+`height`, once a block includes it. A paid `query` (`sqlchain.serve_query`) answers at once with
+`status`, `result`, `served_by` and `height`.
+
+A result describes the last statement of the payload. Numbers, booleans and JSON keep their JSON
 types; other values are in their text form. At most `max_result_rows` rows are returned. On failure,
 `"status": "error"` and `"error"` holds the message. Only the status goes into the log, not the rows.
 
@@ -149,13 +159,15 @@ Rejections are raised with SQLSTATE class `SQ`. The API maps each code to an HTT
 | SQ002 | bad signature | 400 |
 | SQ003 | unknown account | 404 |
 | SQ004 | stale: nonce already used, query window passed | 409 |
-| SQ005 | nonce ahead: pooled until its turn (`POST /tx` answers 202 `pooled`) | 202 |
+| SQ005 | nonce ahead: pooled until its turn (the dry run reports it) | 202 |
 | SQ006 | fee too low | 402 |
 | SQ007 | not enough credits | 402 |
-| SQ008 | not allowed on this node (role, free reads off, pruned) | 403 (410 for pruned blocks) |
+| SQ008 | not allowed on this node (no node key, query for another node, free reads off, pruned) | 403 (410 for pruned blocks) |
 | SQ009 | duplicate transaction | 409 |
-| SQ010 | bad block submission | 422 |
-| SQ011 | consensus mismatch (follower import) | 409 |
+| SQ010 | bad mining request (unknown template, bad keys) | 422 |
+| SQ011 | invalid block: a header, outcome or state mismatch | 422 |
+| SQ012 | the block does not extend this node's tip (stored for fork choice) | 409 |
+| SQ013 | the transaction ran out of time when the block was built: not included | 422 |
 
 Also: `57014` (timeout) gives 408, a database that is unreachable gives 503, and other `42xxx` errors give 400.
 
@@ -164,9 +176,10 @@ Also: `57014` (timeout) gives 408, a database that is unreachable gives 503, and
 Reading costs the node work, so by default it is paid (decision D3):
 
 - **Paid query** (`kind: query`): signed, and paid to the node that serves it. The client sets
-  `fee_to` to that node's `node_pub`, from `/status`. A follower serves it on its own state
-  (`sqlchain.serve_query`) and keeps the receipt in its pool. The receipt reaches the producer, which logs it
-  without running it again, and the fee then moves to the follower in every node's ledger.
+  `fee_to` to that node's `node_pub`, from `/status`. The node serves it on its own state
+  (`sqlchain.serve_query`) and keeps the receipt in its pool, from where it spreads like any
+  transaction. A block logs the receipt without running the query again, and the fee then moves
+  to the serving node in every node's ledger.
 - **Free read** (`POST /read`, `sqlchain.free_read`): unsigned read-only SQL as `anonymous`, if the
   node operator allows it (`free_reads` setting, `--free-reads` in `sqlchain.py`). A node may also
   let `anonymous` connect to PostgreSQL directly.
@@ -188,9 +201,10 @@ pgrx function that does the following:
   `bytea_output`, `lc_*=C`, `jit=off`, no parallel workers, and others.
 - **Runs the SQL through SPI** in an atomic context, so `COMMIT` and `ROLLBACK` are impossible. It returns
   the last statement's result as JSON (§4.4).
-- **Cancels the SQL** after `timeout_ms` (`tx_timeout_ms` from genesis). On the producer, a timeout is
-  an `error` outcome. Followers replay with a 10× longer limit, so a slower machine does not
-  diverge.
+- **Cancels the SQL** after `timeout_ms` (`tx_timeout_ms` from genesis). When a block is built, a
+  transaction that times out is left out (SQ013), because its outcome would depend on the
+  machine. Imports replay with a 10× longer limit (`replay_timeout_ms`), so a slower machine does
+  not diverge.
 - **Fixes the clock.** `now()`, `CURRENT_TIMESTAMP` and `'now'::timestamptz` return `now_ms`, the
   timestamp recorded in the log entry.
 - **Resets sequence caches** before and after, so `currval()` and `lastval()` see only the same transaction.
@@ -258,18 +272,25 @@ open block's running `tx_root`.
 ### 7.1 Lifecycle
 
 ```text
- clients ──tx──▶ open block n: each transaction executes at once and is logged
- miner ──GET /mining/template──▶ seal block n (rent, account hashes, ledger_hash, header)
-                                 the API signs it with the producer key; new entries go to n+1
- miner: search for a nonce
- miner ──POST /mining/submit──▶ check the signature and proof of work, store miner_pub and nonce,
-                                 log the coinbase entries (in block n+1)
+ clients ──tx──▶ pool (node.mempool) on every node, by gossip
+ miner ──GET /mining/template──▶ a node builds block n on its tip from its pool (build_block):
+                                 apply the transactions, the coinbase, seal; roll it all back;
+                                 sign the header with the node key; keep it in node.templates
+ miner: search for a nonce; a new block_hash in the polled template means start over
+ miner ──POST /mining/submit──▶ the node stores the mined block and imports it (import_block),
+                                 like any block from a peer; the network daemon pushes it
 ```
 
-Only one sealed block waits for proof of work at a time (unique index `blocks_one_unmined`).
-Clients never wait for mining.
+Any node builds blocks and any key mines (decision D4, NETWORK.md §2). Several templates can wait
+for proof of work at once, on any branch: they are only rows in `node.templates`, and the chain
+changes only when a mined block is imported. Transactions take effect then. Clients that need
+the outcome wait for the block (NETWORK.md §3).
 
-### 7.2 Sealing (`sqlchain.seal_block`, shared by producer, followers and genesis)
+`build_block` takes pooled transactions by account and nonce, up to 500 entries, in passes until
+none more apply. It drops the ones that can never apply (stale, bad, timed out) and keeps those
+that may apply later.
+
+### 7.2 Sealing (`sqlchain.seal_block`, shared by templates, imports and genesis)
 
 1. Delete accounts whose `expires_at` is before this block (§8).
 2. Recompute every account's logical size and content hash (`sqlchain.account_state`). Where they
@@ -277,54 +298,60 @@ Clients never wait for mining.
 3. Write the header:
 
 ```text
-block_hash  = sha256('SQLCHAIN/block/v1' ‖ int8(height) ‖ prev_hash ‖ tx_root ‖ int8(ts) ‖ int4(difficulty))
+block_hash  = sha256('SQLCHAIN/block/v2' ‖ int8(height) ‖ prev_hash ‖ tx_root ‖ ledger_hash
+                     ‖ int8(ts) ‖ int4(difficulty) ‖ server_pub ‖ miner_pub)
 ledger_hash = sha256 over the ledger rows in id order, each
               sha256(int8 id ‖ pub ‖ int8 credits ‖ int8 nonce ‖ int8 storage_bytes
                      ‖ int8 rent_per_block ‖ int8 rent_paid_height ‖ state_hash)
 prev_hash   = pow_hash of the previous block (zeros for block 0)
+chain_work  = chain_work of the previous block + 2^difficulty
 ```
 
 `state_hash` covers each account's tables (rows in text form, sorted bytewise) and functions. The
-`ledger_hash` therefore commits to all account data, not just balances.
+`ledger_hash` is therefore the **state hash** of the database after the block: it commits to all
+account data, not just balances. The block's timestamp must be after the previous block's and not
+before its last entry.
 
-### 7.3 Producer signature
+### 7.3 Server signature
 
-Proof of work alone does not say *who* may produce blocks. Followers also accept the producer's
-`error` outcomes without question. So the producer signs every sealed block:
+The node that builds a block (`server_pub`) signs it:
 
 ```text
-seal_message = 'SQLCHAIN/seal/v1' ‖ block_hash ‖ ledger_hash      signed by config.producer_pub
+seal_message = 'SQLCHAIN/seal/v2' ‖ block_hash          signed by server_pub
 ```
 
-The API daemon holds the producer key and signs when it hands out the template
-(`sqlchain.sign_block`). `submit_block` refuses unsigned blocks, and `import_block` checks the
-signature. Another node with the same genesis can mine, but it cannot produce blocks that followers
-accept.
+The API daemon holds the node key (`--key-file`, which must match the `node_pub` setting) and signs
+when it builds a template. `import_block` and the block store's header check verify the signature.
+The signature says which node vouched for the block's entries and the state after them, and the
+coinbase pays that node its share of the fees (§7.5).
 
 ### 7.4 Proof of work and difficulty
 
 ```text
-pow_hash = sha256(block_hash ‖ ledger_hash ‖ miner_pub ‖ int8(nonce))
+pow_hash = sha256(block_hash ‖ int8(nonce))
 valid    = leading_zero_bits(pow_hash) ≥ difficulty
 ```
 
-`sqlchaind/miner.py` searches with several processes. `miner.py` at the root does the same search
-standalone.
+`pow_hash` is also the block's id. `sqlchaind/miner.py` searches inline or with several processes.
+`miner.py` at the root is the original standalone miner, and does not know this header.
 
 `sqlchain.next_difficulty` looks at the average block time over the last `retarget_window` blocks:
 - faster than ⅔ of `block_rate_ms`: one bit more;
 - slower than 3⁄2 of it: one bit less;
 - the result stays within `[min_difficulty, max_difficulty]`.
 
-Followers recompute the difficulty and refuse a block that does not match.
+Importing nodes recompute the difficulty and refuse a block that does not match. Fork choice
+follows the branch with the most `chain_work` (NETWORK.md §4.3).
 
 ### 7.5 Coinbase
 
-`submit_block` logs up to two `coinbase` entries, in the next block:
-- output 0 pays `block_reward − share` to the miner;
-- output 1 pays `share = block_reward × producer_share_bp / 10000` to the producer.
+The last entries of every block, after its transactions (`sqlchain.coinbase_outputs`):
+- output 0 pays `block_reward` to `miner_pub`;
+- output 1 pays `share = block_fees × server_fee_share_bp / 10000` to `server_pub`, where
+  `block_fees` is the sum of the block's `exec` and `transfer` fees.
 
-Fees of `exec` and `transfer` go to the producer as they happen.
+The rest of those fees is burned. Outputs of zero are left out. Query fees go to the serving node
+(`fee_to`) and are not part of `block_fees`. Importing nodes require exactly these outputs.
 
 ### 7.6 Genesis and `chain_id`
 
@@ -332,19 +359,23 @@ A genesis document holds a timestamp, the consensus `config` (all keys required)
 
 ```json
 {"timestamp": 1796601600000,
- "config": {"block_reward": 1000000000000, "producer_share_bp": 100, "block_rate_ms": 10000,
-            "initial_difficulty": 16, "min_difficulty": 8, "max_difficulty": 40, "retarget_window": 10,
-            "min_fee_exec": 1000, "min_fee_query": 100, "min_fee_transfer": 100, "fee_per_byte": 1,
-            "rent_per_kib_block": 10, "account_overhead_bytes": 256, "object_overhead_bytes": 256,
-            "tx_timeout_ms": 2000, "max_payload_bytes": 65536, "max_result_rows": 1000,
-            "query_window": 100, "producer_pub": "03…"},
+ "config": {"block_reward": 1000000000000, "server_fee_share_bp": 5000, "confirmations": 3,
+            "block_rate_ms": 10000, "initial_difficulty": 16, "min_difficulty": 8, "max_difficulty": 40,
+            "retarget_window": 10, "min_fee_exec": 1000, "min_fee_query": 100, "min_fee_transfer": 100,
+            "fee_per_byte": 1, "rent_per_kib_block": 10, "account_overhead_bytes": 256,
+            "object_overhead_bytes": 256, "tx_timeout_ms": 2000, "max_payload_bytes": 65536,
+            "max_result_rows": 1000, "query_window": 100},
  "allocations": [{"pub": "03…", "credits": 1000000000000}]}
 ```
 
-`sqlchain.init_genesis` logs it as block 0 and seals it with difficulty 0. It marks block 0 as mined
-by the zero key with nonce 0. `chain_id = pow_hash(block 0)`. Every node that applies the same
-document, with the same PostgreSQL build, gets the same `chain_id`. `GET /genesis` rebuilds the
-document from block 0 so that new nodes can join.
+`confirmations` is how far the final checkpoint stays behind the tip (NETWORK.md §5). There is no
+key with authority over the chain.
+
+`sqlchain.init_genesis` logs the document as block 0 and seals it with difficulty 0. The server
+and miner keys are zero, and the nonce is 0. `chain_id = pow_hash(block 0)`. Every node that
+applies the same document, with the same PostgreSQL build, gets the same `chain_id`.
+`GET /genesis` rebuilds the document from block 0 (`sqlchain.genesis_doc`), so that new nodes can
+join and the checkpoint database can be created.
 
 ---
 
@@ -370,13 +401,17 @@ can only spend `spendable` (credits minus the rent owed). At each seal, accounts
 
 ## 9. Determinism
 
-Followers must compute exactly what the producer computed. Besides the sandbox rules (§5):
+Every node must compute exactly what the block's builder computed. Besides the sandbox rules (§5):
 
 - **Recorded inputs:** `now()` comes from the log entry's `ts`. Block timestamps and difficulty come
-  from the header and are checked. Execution timeouts are recorded outcomes.
-- **Recorded failures:** if an `exec` failed on the producer, the follower runs it too (sequences may
-  advance) and keeps nothing. If an `exec` succeeded on the producer but fails on the follower, that
-  is a consensus mismatch (`SQ011`).
+  from the header and are checked. A transaction that times out while the block is built is left
+  out, so no outcome depends on a machine's speed.
+- **Recorded failures:** if an `exec` failed where the block was built, the importing node runs it
+  too (sequences may advance) and keeps nothing. If it succeeded there but fails here, the block is
+  invalid (`SQ011`).
+- **Templates and dry runs leave no trace:** they run in a subtransaction that is rolled back, and
+  sequence positions are put back (`sequence_state`, `restore_sequences`), so the next real block
+  numbers rows as on every other node.
 - **Sequences** are replayed in order with `CACHE 1`, and session state is reset (§5).
 - **Same software and cluster settings on every node:**
   - the same PostgreSQL build and extension versions;
@@ -386,8 +421,9 @@ Followers must compute exactly what the producer computed. Besides the sandbox r
 
   `sqlchain.py init` does all of this. `--join` refuses a node whose genesis gives a different `chain_id`.
 - **Checked, not prevented:** SQL whose result depends on physical row order, such as `LIMIT` without
-  `ORDER BY`, or `TABLESAMPLE`, can give different results on different nodes. The follower then
-  finds a different `ledger_hash` and stops (§10).
+  `ORDER BY`, or `TABLESAMPLE`, can give different results on different nodes. A node that gets
+  another `ledger_hash` refuses the block and reports it (`sync_error`, NETWORK.md §4.4). The
+  chain goes on with the nodes that agree with the builder (§10).
 
 ---
 
@@ -403,9 +439,12 @@ Followers must compute exactly what the producer computed. Besides the sandbox r
   function must set its own `search_path`. Otherwise, the caller's schema can shadow the names it
   uses; the owner check then refuses the caller's functions, but tables and operators of the
   caller's schema can still be picked up.
-- **Producer authority.** Followers accept the producer's `error` outcomes and the order of
-  transactions. The signature (§7.3) authenticates them, but only replacing the producer (NETWORK.md §7.1)
-  removes the trust.
-- **Paid queries on followers** run on the follower's state, which lags the producer by up to a block.
-  Their receipt is logged as `ok` whatever happened, because the producer cannot check another
-  node's result.
+- **The builder chooses order and inclusion.** Importing nodes check every outcome by replaying,
+  but the node that builds a block decides which pooled transactions go in, and in what order. It
+  can leave some out; another node's block includes them later.
+- **Paid queries are not checked.** The serving node's answer is not replayed by anyone. The
+  receipt proves that the client paid, not what the node answered.
+- **Writes are not immediate.** A write takes effect when a block includes it, and a block can still
+  be undone by a reorganisation until it is `confirmations` deep (NETWORK.md §5). The dry run is
+  a forecast.
+- Network-level limitations (forks, timestamps, reorganisation cost) are in NETWORK.md §9.

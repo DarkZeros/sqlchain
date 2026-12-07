@@ -1,4 +1,4 @@
-"""Fork choice (NETWORK.md, "Consensus"): which chain a node follows, and how it gets there.
+"""Fork choice (NETWORK.md §4): which chain a node follows, and how it gets there.
 
 Blocks from anywhere (peers, this node's miners) go into node.block_store once their header is
 checked: hashes, proof of work, the server's signature, and height and chain_work against the

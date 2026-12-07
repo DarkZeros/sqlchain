@@ -1,164 +1,296 @@
 # Multi-node SQLChain
 
-How several nodes form one chain in v1 (one producer, any number of followers), and the plan after
-v1. The single-node design is in [ARCHITECTURE.md](ARCHITECTURE.md). The tasks are `T50`–`T56` in
-[../TASKS.md](../TASKS.md). The code is in `db/40_blocks.sql` (import), `sqlchaind/net.py` (network
-daemon) and `sqlchaind/api.py` (endpoints).
+How several nodes form one chain: open proof of work between equal nodes, fork choice by chain
+work, and checkpoint copies of the database to undo blocks. The single-node design is in
+[ARCHITECTURE.md](ARCHITECTURE.md), and the tasks are in [../TASKS.md](../TASKS.md). The code:
+- `db/40_blocks.sql`: building, sealing and importing blocks;
+- `sqlchaind/consensus.py`: block store and fork choice;
+- `sqlchaind/checkpoint.py`: checkpoint databases;
+- `sqlchaind/net.py`: the network daemon;
+- `sqlchaind/api.py`: the endpoints.
 
 ## 1. Why this is harder than a normal blockchain
 
 1. **Execution is arbitrary SQL.** Undoing a block means undoing arbitrary `INSERT`, `DROP TABLE` or
-   `GRANT` statements, and Postgres cannot roll back a committed transaction.
-2. **Results are synchronous.** A transaction runs the moment it is sent and returns its rows.
-   Nakamoto-style chains run transactions only once a mined block includes them.
-3. **Replay must be bit-exact.** See ARCHITECTURE.md §9.
+   `GRANT` statements, and Postgres cannot roll back a committed transaction. SQLChain undoes blocks
+   by going back to an older copy of the database and replaying (§5).
+2. **Replay must be bit-exact.** Every node replays every block and must reach the same state
+   hash (ARCHITECTURE.md §9).
+3. **Transactions run when a block includes them**, as in Nakamoto-style chains. A node answers a
+   write with a *dry run* (what it will probably do) and the client waits for the block (§3).
 
-v1 keeps (2) by having **one sequencer**, and avoids (1) entirely: blocks are final as soon as they
-are mined, so nothing is ever rolled back.
-
-## 2. Roles
+## 2. Equal nodes, open proof of work (D4)
 
 ```text
-            POST /tx                  GET /blocks/{h}
- client ─────────────▶ follower ◀───────────────────── producer ◀── miner
-                        │   POST /p2p/tx (pool)            ▲          (template, submit)
-                        └──────────────────────────────────┘
+ client ──POST /tx──▶ any node ──gossip /p2p/tx──▶ every node's pool
+ miner ──GET /mining/template──▶ a node builds a block from its pool and signs it
+ miner ──POST /mining/submit──▶ that node stores and imports the mined block ──push /p2p/block──▶ peers
 ```
 
-- **Producer** (`role = producer`). It executes transactions, seals and signs blocks, and hands
-  templates to miners. Its key is `producer_pub` in genesis.
-- **Follower** (`role = follower`). It imports every mined block and checks it. It serves reads and paid
-  queries, and passes writes on to the producer. Its key (`node_pub`) receives the fees of the queries it serves.
-- **Miner**: any key. It needs only the producer's API (`/mining/template`, `/mining/submit`).
+Every node runs PostgreSQL and `sqlchaind node` (API and network daemon), and has its own key
+(`node_pub`). No node has a special role:
 
-Every node runs PostgreSQL plus `sqlchaind node` (API and network daemon). The settings are in
-`node.settings`: `role`, `node_pub`, `upstream_url`, `public_url`, `seeds`, `free_reads` and
-`keep_blocks`. `sqlchain.py init` writes them, and a node shows them in `/status`.
+- **Any node builds blocks.** `GET /mining/template?miner_pub=…` makes the node build the next block
+  on its own tip from its pool (`sqlchain.build_block`). It applies the transactions that can apply,
+  adds the coinbase and seals the block, all in a transaction that it then rolls back. It keeps the
+  result in `node.templates`, signs `seal_message(block_hash)` with its key, and returns the header.
+- **Any key mines.** A miner polls a template and searches for a nonce. A new `block_hash` means the
+  tip or the pool changed, so the miner starts over. It submits `{block_hash, nonce}` to the node
+  that built the template.
+- **Every node checks everything.** A block is imported only if replaying it gives the same
+  entries, outcomes and state hash (§4.2).
 
-## 3. Block sync
+```text
+block_hash   = sha256('SQLCHAIN/block/v2' ‖ int8 height ‖ prev_hash ‖ tx_root ‖ ledger_hash
+                      ‖ int8 ts ‖ int4 difficulty ‖ server_pub ‖ miner_pub)
+server_sig   = ECDSA(server key, sha256('SQLCHAIN/seal/v2' ‖ block_hash))
+pow_hash     = sha256(block_hash ‖ int8 nonce)        valid if leading_zero_bits ≥ difficulty
+chain_work   = chain_work(parent) + 2^difficulty
+```
 
-Every round (1 s), a follower's network daemon asks its sources for `GET /blocks/{open_height}` and
-imports what it gets, until a source answers 404 (nothing newer).
+`ledger_hash` is the state hash after the block: balances, nonces, rent and the content hash of
+every account's tables and functions (ARCHITECTURE.md §7.2). The server signs it, so a block also
+says which node vouched for that state. `pow_hash` is the block's id: the next block's
+`prev_hash` points to it.
 
-**Sources**, in order:
-1. `upstream_url`;
-2. peers known to be on the same chain and failing fewer than 3 times. Producers come first, then
-   the highest peers.
+**Coinbase.** The last entries of each block pay:
+- output 0: `block_reward` to `miner_pub`;
+- output 1: `server_fee_share_bp / 10000` of the block's `exec` and `transfer` fees to `server_pub`,
+  the node that built the block (50 % on the local chain).
 
-`sqlchain.import_block` checks everything and changes nothing unless all of it holds:
+The rest of those fees is burned. A paid `query` is different: its whole fee goes to the node
+that served it (`fee_to`), when its receipt is included in a block.
 
-1. The block is the next height.
-2. Replaying each entry (`replay_entry` → `apply_tx` in replay mode) gives the same outcomes.
-   Signatures, nonces, fees and credits are checked as on the producer. An `exec` that failed
-   on the producer is run and thrown away. An `exec` that succeeded there must succeed here.
-3. The difficulty is the one `next_difficulty` gives for this height and timestamp.
-4. Sealing locally gives the same `n_entries`, `tx_root`, `ledger_hash` and `block_hash`.
-5. The producer's signature of `seal_message(block_hash, ledger_hash)` is valid.
-6. The proof of work is valid.
+## 3. Transactions
 
-**When a block is refused:**
-- The source is marked bad (`failures = 99`), so it is no longer used as a peer, and the next source
-  is tried.
-- If no source gives an importable block, the reason is kept in the `sync_error` setting and shown
-  by `/status` (and by `sqlchain.py status`).
-- The follower does not move past a block it cannot verify. If its own state was changed outside
-  the chain, it stops at the first block whose `ledger_hash` differs.
+`POST /tx` on any node:
 
-A forger that copies the genesis can mine valid proof of work. It cannot sign as the producer, so
-followers refuse its blocks (`test_forged_chain_is_rejected`, `test_bad_peer_is_skipped`).
-
-## 4. Transactions through followers
-
-`POST /tx` on a follower:
-
-| Transaction | What the follower does |
+| Transaction | What the node does |
 |---|---|
-| `query` with `fee_to` = this node | serves it on its own state (`sqlchain.serve_query`), returns the rows, keeps the receipt in its pool |
-| anything else | forwards it to its upstream's `/tx` and returns the producer's answer (rows included) |
-| anything else, upstream unreachable | checks it (`pool_add`) and pools it: 202 `pooled` |
+| `query` | `fee_to` must be this node's `node_pub` (SQ008 otherwise). It runs the query on its own state at once (`sqlchain.serve_query`) and returns the rows. It keeps the signed receipt in its pool, so the fee is paid when a block includes the receipt. |
+| `exec`, `transfer` | checks it and pools it (`sqlchain.submit_tx`). It runs a **dry run** on its state, after the same account's earlier pooled transactions, and rolls it back. It answers 202 `{"status": "pending", "tx_hash", "accepted", "dry_run": {"status", "result" or "error"}}`. |
 
-`GET /account/{ref}` on a follower answers with the upstream's view. A follower is up to a block
-behind, so its own `next_nonce` would be stale. It adds its own pooled transactions, and falls back
-to its own state only when the upstream is down.
+Rejected transactions leave no trace (SQ001–SQ009, ARCHITECTURE.md §4.5). A nonce ahead of the
+account's next one is pooled, and the dry run says `rejected` with SQ005 until its turn.
 
-The network daemon forwards the pool to the first source's `POST /p2p/tx`, 200 entries per round:
-- accepted, or already known (409): marked as forwarded. It is sent again after 60 s if it is still
-  not in an imported block.
-- refused with another 4xx (spent, stale): dropped.
-- 5xx: kept, with the error noted.
+The client then polls `GET /tx/{tx_hash}`:
+- `{"in": "pool"}`: waiting;
+- `{"in": "block", "height", "confirmations", "final", "entry"}`: included, with its outcome;
+- `not_found`: never seen, or **dropped**. The dry run is only a forecast: at build time the
+  transaction can fail differently, run out of time (SQ013, never included), or become stale.
 
-On the producer, `/p2p/tx` pools the transaction, and its daemon executes the pool every round
-(`process_pool`): a transaction runs once its nonce is next, and invalid ones are dropped.
-**Query receipts** go the same way. The producer logs them without running them (it cannot check
-another node's result), and the fee moves to the follower in every node's ledger.
+The wallet CLI waits for inclusion unless given `--no-wait`. In code, the clients wait when asked:
+`exec(..., wait=True)` or `wait(tx_hash)` in `sqlchaind.client.Client`, and `wait = true` or
+`waitFor(txHash)` in the Android `Wallet`. The waited answer carries the dry run's rows. An `exec`
+that fails in its block is still included and still pays (`status: error`).
 
-`pool_prune` (every 10 s, and after each import) removes pool entries that are in the log, have
-used nonces, or are older than 10 minutes.
+**Pool rules** (`node.mempool`):
+- `build_block` takes transactions by account and nonce, in several passes, so a transfer can
+  create the account that sends the next one. Transactions that may apply later stay pooled:
+  earlier nonce missing, account not created yet, not enough credits yet. The others are dropped:
+  stale, bad, or timed out.
+- `pool_prune` (every 10 s, and after each import) removes entries that are in the log, have used
+  nonces, or are older than 10 minutes.
+- A node counts the credits already promised by its pooled transactions before it serves a paid
+  query.
 
-**Spending through several followers.** A follower counts the credits already promised by its own
-pooled transactions before it serves a paid query (`test_follower_counts_pooled_spending`). It cannot
-see other followers' pools, so the producer is where overspending is finally refused.
+## 4. Blocks between nodes
 
-## 5. Peer discovery
+### 4.1 Block store
 
-Every 30 s, the network daemon:
+Every block a node hears of goes into `node.block_store` once its **header** checks out
+(`Consensus.check_header`, `Consensus.add`), whatever branch it is on:
+- the fields and their sizes;
+- `block_hash` recomputed from the header;
+- the proof of work;
+- the server's signature;
+- the difficulty within the genesis limits;
+- `n_entries` equal to the number of entries.
 
-1. adds `seeds` and `upstream_url` to `node.peers`;
-2. for up to 50 known peers: `GET /status`. A peer on another chain is marked bad; otherwise its role,
-   `node_pub` and height are stored;
+Once the parent is known: the height is the parent's + 1, and `chain_work` is the parent's plus
+2^difficulty. Until then the block is an **orphan** (`chain_work` NULL). It is linked when its parent
+arrives, and the network daemon pulls when it has orphans.
+
+A block whose import fails is marked `invalid`, with the reason, and so are all its stored
+descendants ("ancestor …"). Fork choice never tries them again.
+
+### 4.2 Import
+
+`sqlchain.import_block` applies a block on the live tip, or raises SQ012 if the block does not
+extend it. It changes nothing unless all of these hold (SQ011 otherwise):
+
+1. The header hashes, proof of work and signature (cheap checks first).
+2. The difficulty is what `next_difficulty` gives for this height and timestamp.
+3. Replaying each entry gives the identical entry: outcome, fee receiver, sequence number and
+   timestamp. Signatures, nonces, fees and credits are checked as when the block was built. An `exec`
+   that failed there is run and thrown away. One that succeeded there must succeed here, with a
+   10× longer timeout (`replay_timeout_ms`).
+4. The coinbase is exactly the outputs this block owes, after all transactions.
+5. Sealing locally gives the same `n_entries`, `tx_root`, `ledger_hash` and `block_hash`.
+
+The builder imports its own mined block the same way: it does not trust its template.
+
+### 4.3 Fork choice
+
+The node follows the valid branch with the **most chain work**. With equal work, it keeps the
+chain it has. Every round, the network daemon runs `Consensus.step()`:
+
+1. It links orphans whose parent arrived.
+2. It finds the stored valid block with more work than the live tip.
+3. If that branch extends the tip, it imports the blocks in order, up to 100 per round.
+4. If the branch forks below the tip, it **reorganises** (§5).
+5. It moves the final checkpoint along (§5).
+
+The API imports at once a block that extends the live tip, such as a miner's block or a peer's
+next block, so a miner's block is on the chain before `/mining/submit` returns. Everything else
+waits for the daemon's round, which the API wakes up.
+
+### 4.4 Pull, push and gossip
+
+Each round of the network daemon (0.5 s by default):
+
+- **Pull** (every 5 s, and at once when orphans are waiting): `GET /status` of up to 8 peers, those
+  with the most work first. From a peer with more `chain_work` than this node knows of:
+  1. it finds the last block in common from the peer's `/headers`, in windows that grow 4× (64, 256, …);
+  2. it stores the peer's blocks after that (`GET /blocks/{h}`), up to 100 per round.
+- **Push**: a new tip goes to every peer's `POST /p2p/block`. A peer that does not know the parent
+  stores it as an orphan and pulls.
+- **Gossip**: up to 200 pooled transactions and query receipts that the peers have not had from
+  this node yet go as one list to every peer's `POST /p2p/tx`. They are sent again after 5 minutes
+  if they are still pooled.
+- **Housekeeping** (every 10 s):
+  - `pool_prune`;
+  - block store entries more than 1000 blocks below the checkpoint, and invalid ones older
+    than a day, are deleted;
+  - `prune(keep_blocks)` if set (§7).
+
+**Refused blocks.** When a block fails its import (state, outcome or signature mismatch), the peer
+that sent it is marked bad (`failures = 99`), so it is no longer used. The reason is kept in the
+`sync_error` setting, which `/status` and `sqlchain.py status` show, until the node imports a
+block again. A node whose own database was changed outside the chain sees every new block refused
+this way.
+
+## 5. Checkpoints and reorganisations
+
+Blocks run arbitrary SQL and cannot be undone in place. So a node keeps two databases in its
+cluster:
+
+| Database | Holds | Used by |
+|---|---|---|
+| `sqlchain` (live) | the state after the tip it follows | the API and the daemons |
+| `sqlchain_final` (checkpoint) | the state after block `final_height`, `confirmations` (3) blocks behind the tip | only the consensus engine |
+
+**The checkpoint follows the tip.** Each round, the live blocks that are more than `confirmations`
+deep are imported into the checkpoint as well (`advance_final`). The checkpoint therefore replays
+every block a second time. `GET /tx` says `final: true` once the checkpoint has the transaction.
+
+**Reorganisation** to a branch that forks at height F (`Consensus.reorg`):
+
+1. If F is below `final_height`, the checkpoint is first rebuilt from genesis up to F. This is
+   slow, but rare.
+2. `sqlchain_final` is copied to `sqlchain_next` (`CREATE DATABASE … TEMPLATE`).
+3. Into the copy go the live chain's blocks from `final_height + 1` to F, then the new branch.
+   A block of the branch that fails is marked invalid, and the import stops there.
+4. If the copy has no more work than the live chain, it is dropped and nothing changes.
+5. Otherwise the copy is **swapped in** (`Databases.swap`):
+   1. the live database stops taking connections, and its sessions are closed;
+   2. the node's own tables (`node.settings`, `mempool`, `peers`, `block_store`, `templates`) are
+      copied into the copy;
+   3. the databases are renamed, and the old one is dropped.
+
+   The daemons' connection pools reconnect by name.
+6. The `exec`, `transfer` and query receipts of the undone blocks go back to the pool if they are
+   still valid. They are then included again by the next block on the new branch.
+
+A crash between the renames is repaired at the next start (`Databases.recover`). The checkpoint
+is checked against the live chain at start, and rebuilt if it is not on it.
+
+Undo and replay need a **superuser connection** to the node's cluster: `sqlchaind node --admin-db
+DSN`, which `sqlchain.py` passes. Without it a node can only extend its chain. It logs an error
+when a heavier branch forks below its tip.
+
+`test_04_consensus.py` covers these cases: reorganisation, equal work, forks below the
+checkpoint, replay after the checkpoint, invalid descendants, no admin access, and an
+interrupted swap. In `test_05_daemons.py`, `test_partition_heals_by_reorganisation` does it over
+HTTP: two halves of a network mine apart, and when they reconnect, the lighter half undoes its
+block and re-pools its transaction.
+
+## 6. Peer discovery
+
+Every 30 s the network daemon:
+
+1. adds the `seeds` to `node.peers`;
+2. for up to 50 known peers: `GET /status`. A peer on another chain is marked bad. Otherwise its
+   `node_pub`, height, `chain_work` and tip are stored;
 3. learns up to 50 URLs from each peer's `GET /peers` (at most 500 peers in total);
 4. announces its own `public_url` with `POST /peers`. The receiver lists it only after its own
-   daemon has checked it, and it holds at most 100 unchecked announcements.
+   daemon has checked it, and holds at most 100 unchecked announcements.
 
-A follower without `upstream_url` uses the most recently seen producer among its peers
-(`test_peer_discovery`). Peers that keep failing are deleted after a day.
+Pull, push and gossip use the 8 peers with the most work that are on the same chain and have
+failed fewer than 3 times in a row. Peers that keep failing are deleted after a day.
 
-## 6. Pruning (D8)
+## 7. Pruning (D8)
 
 With `keep_blocks = N`, a node drops the payload and signature of `exec`, `query` and `transfer`
-entries more than N blocks old (`sqlchain.prune`). Headers, entry hashes and outcomes stay, so the
-chain can still be verified, and the state is unaffected. A pruned node answers 410 for those
-blocks. A new follower therefore needs at least one unpruned source to sync from genesis
-(`test_pruned_blocks_cannot_be_synced`). Fast sync from a snapshot (§7.3) will remove this need.
+entries more than N blocks old (`sqlchain.prune`). Headers, entry hashes and outcomes stay, so
+the chain can still be verified, and the state is unaffected.
 
-## 7. After v1
+The blocks after the checkpoint, and at least `confirmations + 1` blocks, are always kept, because
+a reorganisation replays them. A checkpoint rebuild that needs a pruned block fetches it from a
+peer (`GET /blocks/hash/{pow_hash}`). A pruned node answers 410 for those blocks, so a new node
+needs at least one unpruned source to sync from genesis.
 
-### 7.1 Who is the producer?
+## 8. Settings and operation
 
-| Option | How | Pros | Cons |
-|---|---|---|---|
-| **A. Fixed producer / federation** (v1) | Producer key(s) set in genesis; blocks signed by them. PoW only paces blocks and pays miners. | Simplest; no forks. | Centralized; the producer can censor. |
-| **B. PoW-elected leader** (like Bitcoin-NG) | Each mined block names the next sequencer, which executes transactions at once and signs micro-blocks until the next mined block. | Keeps synchronous execution; PoW decides who leads. | A competing mined block can invalidate the loser's micro-blocks, so rollback is needed (§7.2). Handover adds latency. |
-| **C. Execute on inclusion** (Nakamoto style) | Transactions wait in a mempool and run only when a mined block includes them. | Textbook security model. | Loses "send SQL, get rows back"; reorgs still need rollback. |
+`node.settings`, written by `sqlchain.py init` and shown in `/status`:
 
-A federation of several producer keys (A with k-of-n signatures, or a rotating schedule) is the next
-small step. B is the candidate for an open network. Decision D4 in TASKS.md.
+| Setting | Meaning |
+|---|---|
+| `node_pub` | this node's key: signs the blocks it builds, receives its fee share and the query fees. The daemon refuses to start with another key. |
+| `public_url` | the URL other nodes reach it at (announced) |
+| `seeds` | comma-separated peer URLs to start from (`--seeds`, or the `--join` URL) |
+| `free_reads` | `on` / `off` (D3) |
+| `keep_blocks` | pruning (§7) |
+| `final_height`, `sync_error` | written by the network daemon |
 
-With one producer, a 10 s block time is harmless, because blocks only pace rewards and checkpoints.
-With open competition (B or C), 10 s blocks across the internet would fork often; 30–60 s is safer.
+```bash
+./sqlchain.py local --nodes 3 --miners 2      # 3 nodes on genesis/local.json, 2 miners
+./sqlchain.py status                          # height, tip, checkpoint, pool, peers of each node
+```
 
-### 7.2 Rolling back in Postgres
+On another machine: `./sqlchain.py init --join http://host:8400 --public-url http://me:8400`, then
+`./sqlchain.py start`, then point a miner at the node: `python -m sqlchaind miner --api … --key-file …`.
 
-Needed only with B or C:
+## 9. Known limitations
 
-1. **Finality depth.** Apply a block only once it is k blocks deep. This is simple, but adds lag.
-2. **Undo log.** Row triggers record `(seq, table, op, old_row)`, and reverting applies the records in
-   reverse order. DDL is the hard part.
-3. **Snapshot and replay.** Restore a periodic snapshot (`pg_dump` of the account schemas, or a ZFS
-   or btrfs snapshot) and replay the log up to the fork point. This is slow but always correct.
+**Consensus**
+- **Block time and forks.** With 10 s blocks and low difficulty, two nodes often build competing
+  blocks. Fork choice resolves them, but each reorganisation copies a database and replays up to
+  `confirmations` blocks. A public network needs a longer block time (30–60 s) or more
+  `confirmations`.
+- **Difficulty adjustment** moves one bit at a time over `retarget_window` blocks, so the block
+  time overshoots when the hash rate changes.
+- **Timestamps are not checked against the clock**, only against the parent's. A builder can date
+  its blocks in the future, which lowers the difficulty by one bit per block. Nodes should refuse
+  blocks too far ahead of their clock, as Bitcoin does (2 hours there).
+- **A slow transaction is everyone's cost.** Every node replays every `exec` with a 10× longer
+  timeout. A transaction that takes almost `tx_timeout_ms` costs each node that much time per
+  replay, and the fee does not scale with it.
+- **The builder decides outcomes and order.** Other nodes check them by replaying, but a builder
+  can still leave transactions out (censor). Another node's next block includes them.
+- **Reorganisations are full copies.** `CREATE DATABASE … TEMPLATE` copies the whole database,
+  `block_store` included, so a reorganisation costs O(database size). A fork below the checkpoint
+  replays from genesis. Copy-on-write filesystems (ZFS, btrfs), or an undo log, would make this
+  cheaper.
+- The Python header check accepts high-s signatures, which `pg_ecdsa_verify` may refuse at
+  import. Such a block is then marked invalid; nothing worse happens.
 
-### 7.3 Fast sync
-
-Replaying from genesis grows with history. `ledger_hash` already commits to every account's
-content hash (ARCHITECTURE.md §7.2). A new node could therefore load a snapshot of block H from any
-peer, check it against the header of H, and replay from H. That needs a snapshot format whose
-restore gives the same `state_hash` values (T56).
-
-### 7.4 Other open items
-
-- Followers forward only upstream: there is no gossip between followers. A transaction pooled on
-  a follower that cannot reach any producer waits there.
-- No TLS, authentication or rate limits between nodes. `POST /peers` lets anyone make a node send
-  `GET /status` and `GET /peers` to a URL (limited to `http(s)`, 100 pending).
-- Headers-first sync and a binary encoding are not needed yet.
-- A `/subscribe` WebSocket for new heads and log entries (for the app, ANDROID.md §6).
+**Network**
+- A pushed block names its sender only as `push:<IP>`, which is not a peer URL, so a peer that
+  pushes bad blocks is not marked bad. Only pulls can mark a peer bad. The in-memory set of
+  refused blocks grows until the daemon restarts.
+- No TLS, authentication or rate limits between nodes (T45). `POST /peers` lets anyone make a node
+  send `GET /status` and `GET /peers` to a URL (limited to `http(s)`, 100 pending).
+- No fast sync: a new node replays from genesis (T56). `ledger_hash` already commits to every
+  account's content, so a snapshot of block H could be checked against H's header.
+- No `/subscribe` WebSocket for new heads and log entries; clients poll (T44).
