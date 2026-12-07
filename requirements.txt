@@ -1,5 +1,18 @@
-psycopg2-binary>=2.9.0
+# Database (sqlchain.py, daemons, tests)
+psycopg[binary,pool]>=3.2
+
+# Keys and signatures (sqlchaind/keys.py, crypto.py)
+eth-keys>=0.5
+eth-account>=0.13
 mnemonic>=0.21
-eth-account>=0.13.7
-eth_keys>=0.7.0
-bip_utils>=2.10.0
+
+# Daemons: API (FastAPI + uvicorn), network daemon, miner and wallet (httpx)
+fastapi>=0.110
+uvicorn>=0.29
+httpx>=0.27
+
+# miner.py progress bar
+tqdm>=4.66
+
+# Tests
+pytest>=8
