@@ -86,6 +86,8 @@ def test_cannot_touch_chain_internals(alice):
                 "INSERT INTO sqlchain.blocks DEFAULT VALUES",
                 "SELECT * FROM sqlchain.tx_log",
                 "SELECT miner_pub FROM sqlchain.blocks",
+                "SELECT producer_sig FROM sqlchain.blocks",
+                "SELECT sqlchain.sign_block(1, '')",
                 "SELECT * FROM node.mempool",
                 "SELECT sqlchain.credit('\\x02'::bytea, 1)",
                 "SELECT sqlchain.create_account('\\x02'::bytea, 1)",

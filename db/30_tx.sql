@@ -162,7 +162,7 @@ DECLARE
   result jsonb;
   timeout int;
   me bytea := sqlchain.hex(sqlchain.node_setting('node_pub'));
-  producer bytea := sqlchain.hex((SELECT config ->> 'producer_pub' FROM sqlchain.chain_state));
+  producer bytea := sqlchain.producer_pub();
   e sqlchain.tx_log;
 BEGIN
   acc := sqlchain.check_tx(t, false);

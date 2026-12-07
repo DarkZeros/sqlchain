@@ -26,7 +26,7 @@ GRANT EXECUTE ON FUNCTION
   sqlchain.tx_message(bytea, sqlchain.tx_kind, bigint, bigint, bigint, bigint, bytea, bytea, bigint, text),
   sqlchain.entry_hash(bigint, bigint, bytea, sqlchain.tx_status, bigint),
   sqlchain.block_hash(bigint, bytea, bytea, bigint, int),
-  sqlchain.pow_hash(bytea, bytea, bytea, bigint),
+  sqlchain.pow_hash(bytea, bytea, bytea, bigint), sqlchain.seal_message(bytea, bytea),
   sqlchain.entry_json(sqlchain.tx_log), sqlchain.block_json(sqlchain.blocks),
   sqlchain.cfg(text), sqlchain.spendable(sqlchain.ledger, bigint), sqlchain.min_fee(sqlchain.tx_kind, text)
 TO PUBLIC;
@@ -36,15 +36,16 @@ GRANT EXECUTE ON FUNCTION sqlchain.status() TO sqlchain_node, anonymous;
 GRANT EXECUTE ON FUNCTION
   sqlchain.submit_tx(jsonb), sqlchain.pool_add(jsonb), sqlchain.process_pool(int),
   sqlchain.pool_prune(interval), sqlchain.serve_query(jsonb), sqlchain.free_read(text),
-  sqlchain.get_block_template(), sqlchain.submit_block(bigint, text, bigint),
+  sqlchain.get_block_template(), sqlchain.sign_block(bigint, text),
+  sqlchain.submit_block(bigint, text, bigint),
   sqlchain.block_export(bigint), sqlchain.import_block(jsonb), sqlchain.prune(bigint)
 TO sqlchain_node;
 
 -- Tables ---------------------------------------------------------------------------------------
 
 -- Public chain state. Readable from account SQL too, so it must be the same on every node at
--- every point of the log; this is why the miner columns of `blocks` are not included (a
--- follower learns them when it imports the block, the producer a little later).
+-- every point of the log; this is why the signature and miner columns of `blocks` are not
+-- included (a follower learns them when it imports the block, the producer a little later).
 GRANT SELECT ON sqlchain.chain_state, sqlchain.ledger TO PUBLIC;
 GRANT SELECT (height, prev_hash, tx_root, ledger_hash, ts, difficulty, n_entries, block_hash)
   ON sqlchain.blocks TO PUBLIC;

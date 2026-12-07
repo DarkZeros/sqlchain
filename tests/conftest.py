@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from sqlchaind.keys import Key  # noqa: E402
-from sqlchaind.tx import Tx, leading_zero_bits, pow_hash  # noqa: E402
+from sqlchaind.tx import Tx, leading_zero_bits, pow_hash, seal_message  # noqa: E402
 
 PG_BIN = Path(os.environ.get("SQLCHAIN_PG_BIN", ROOT / "postgres_build" / "bin"))
 
@@ -134,9 +134,17 @@ class Node:
         return self.q("SELECT id, pub, credits, nonce, storage_bytes, rent_per_block, rent_paid_height, "
                       "state_hash FROM sqlchain.ledger ORDER BY id")
 
-    def mine(self, miner: Key = MINER) -> dict:
-        """Seal the open block (or take the sealed one), find a nonce, submit it."""
+    def template(self, signer: Key = PRODUCER) -> dict:
+        """Seal the open block (or take the sealed one) and sign it, as the producer API does."""
         t = self.call("get_block_template")
+        if "producer_sig" not in t:
+            msg = seal_message(bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"]))
+            t = self.call("sign_block", t["height"], signer.sign(msg).hex())
+        return t
+
+    def mine(self, miner: Key = MINER) -> dict:
+        """Seal and sign the open block (or take the sealed one), find a nonce, submit it."""
+        t = self.template()
         # The ledger a follower has after importing this block (the coinbase of this block is
         # logged in the next one, at submit time).
         self.sealed_ledger[t["height"]] = self.ledger()

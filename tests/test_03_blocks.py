@@ -5,7 +5,8 @@ import time
 import pytest
 
 from conftest import ALICE, CAROL, MINER, PRODUCER, TEST_CONFIG, ChainError, Wallet, genesis
-from sqlchaind.tx import block_hash, entry_hash, leading_zero_bits, pow_hash, tx_root
+from sqlchaind.keys import verify
+from sqlchaind.tx import block_hash, entry_hash, leading_zero_bits, pow_hash, seal_message, tx_root
 
 
 def test_template_seals_once(node, alice):
@@ -37,8 +38,30 @@ def test_empty_blocks(node):
     assert node.q1("SELECT n_entries FROM sqlchain.blocks WHERE height = 1") == 0
 
 
-def test_bad_submissions(node):
+def test_blocks_must_be_signed_by_the_producer(node):
     t = node.call("get_block_template")
+    assert "producer_sig" not in t
+    bh, lh = bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"])
+    good = next(n for n in range(10**7) if leading_zero_bits(pow_hash(bh, lh, MINER.pub, n)) >= 8)
+    with pytest.raises(ChainError, match="not signed") as e:
+        node.call("submit_block", t["height"], MINER.pub.hex(), good)
+    assert e.value.code == "SQ010"
+    for sig in [ALICE.sign(seal_message(bh, lh)).hex(),          # wrong key
+                PRODUCER.sign(seal_message(lh, bh)).hex(),       # wrong message
+                "zz", "00" * 64]:
+        with pytest.raises(ChainError, match="not a signature") as e:
+            node.call("sign_block", t["height"], sig)
+        assert e.value.code == "SQ010"
+    signed = node.call("sign_block", t["height"], PRODUCER.sign(seal_message(bh, lh)).hex())
+    assert verify(PRODUCER.pub, seal_message(bh, lh), bytes.fromhex(signed["producer_sig"]))
+    assert node.call("get_block_template") == signed
+    with pytest.raises(ChainError, match="not sealed"):
+        node.call("sign_block", 0, signed["producer_sig"])
+    assert node.call("submit_block", t["height"], MINER.pub.hex(), good)["accepted"]
+
+
+def test_bad_submissions(node):
+    t = node.template()
     bh, lh = bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"])
     bad = next(n for n in range(10**6) if leading_zero_bits(pow_hash(bh, lh, MINER.pub, n)) < 8)
     for args, msg in [((t["height"], MINER.pub.hex(), bad), "leading zero bits"),
@@ -67,9 +90,10 @@ def test_headers_verify_independently(node, alice, bob):
         node.mine()
         alice.exec("INSERT INTO t VALUES (1)")
     prev_pow = None
-    for h, prev, root, lh, ts, d, n, bh, miner, nonce, pw in node.q(
+    for h, prev, root, lh, ts, d, n, bh, sig, miner, nonce, pw in node.q(
             "SELECT height, prev_hash, tx_root, ledger_hash, ts, difficulty, n_entries, block_hash, "
-            "miner_pub, nonce, pow_hash FROM sqlchain.blocks WHERE pow_hash IS NOT NULL ORDER BY height"):
+            "producer_sig, miner_pub, nonce, pow_hash FROM sqlchain.blocks WHERE pow_hash IS NOT NULL "
+            "ORDER BY height"):
         entries = node.q("SELECT seq, ts, tx_hash, status = 'ok', fee_acc, entry_hash FROM sqlchain.tx_log "
                          "WHERE height = %s ORDER BY seq", h)
         hashes = [entry_hash(s, t, bytes(x), ok, fa) for s, t, x, ok, fa, _ in entries]
@@ -77,6 +101,7 @@ def test_headers_verify_independently(node, alice, bob):
         assert n == len(entries) and bytes(root) == tx_root(hashes)
         assert bytes(prev) == (prev_pow or bytes(32))
         assert bytes(bh) == block_hash(h, bytes(prev), bytes(root), ts, d)
+        assert h == 0 or verify(PRODUCER.pub, seal_message(bytes(bh), bytes(lh)), bytes(sig))
         assert bytes(pw) == pow_hash(bytes(bh), bytes(lh), bytes(miner), nonce)
         assert leading_zero_bits(bytes(pw)) >= d
         prev_pow = bytes(pw)

@@ -72,6 +72,7 @@ CREATE TABLE sqlchain.blocks (
   difficulty  int    NOT NULL,            -- required leading zero bits of pow_hash
   n_entries   int    NOT NULL,
   block_hash  bytea  NOT NULL,
+  producer_sig bytea,                     -- producer's signature of seal_message (not on block 0)
   miner_pub   bytea,
   nonce       bigint,
   pow_hash    bytea UNIQUE

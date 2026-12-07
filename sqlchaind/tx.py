@@ -101,6 +101,11 @@ def block_hash(height: int, prev_hash: bytes, tx_root_: bytes, ts: int, difficul
                   + struct.pack(">i", difficulty))
 
 
+def seal_message(block_hash: bytes, ledger_hash: bytes) -> bytes:
+    """What the producer signs for each sealed block, as sqlchain.seal_message() builds it."""
+    return b"SQLCHAIN/seal/v1" + block_hash + ledger_hash
+
+
 def pow_hash(block_hash: bytes, ledger_hash: bytes, miner_pub: bytes, nonce: int) -> bytes:
     """Proof of work, as sqlchain.pow_hash() computes it."""
     return sha256(block_hash + ledger_hash + miner_pub + i64(nonce))

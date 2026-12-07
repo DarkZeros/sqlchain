@@ -125,6 +125,20 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
                 || int8send(p_ts) || int4send(p_difficulty))
 $$;
 
+-- The key that signs blocks and receives the fees of exec and transfer transactions (genesis).
+CREATE FUNCTION sqlchain.producer_pub() RETURNS bytea
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+  SELECT sqlchain.hex(config ->> 'producer_pub') FROM sqlchain.chain_state
+$$;
+
+-- What the producer signs once a block is sealed (D4): the header and the ledger after it.
+-- Followers accept a block only with this signature by the genesis producer_pub, so nobody else
+-- can produce blocks, whatever proof of work they bring.
+CREATE FUNCTION sqlchain.seal_message(p_block_hash bytea, p_ledger_hash bytea) RETURNS bytea
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+  SELECT sqlchain.utf8('SQLCHAIN/seal/v1') || p_block_hash || p_ledger_hash
+$$;
+
 -- The proof of work, as computed by miner.py.
 CREATE FUNCTION sqlchain.pow_hash(
   p_block_hash bytea, p_ledger_hash bytea, p_miner_pub bytea, p_nonce bigint
@@ -357,7 +371,8 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     'height', b.height, 'prev_hash', sqlchain.to_hex(b.prev_hash),
     'tx_root', sqlchain.to_hex(b.tx_root), 'ledger_hash', sqlchain.to_hex(b.ledger_hash),
     'ts', b.ts, 'difficulty', b.difficulty, 'n_entries', b.n_entries,
-    'block_hash', sqlchain.to_hex(b.block_hash), 'miner_pub', sqlchain.to_hex(b.miner_pub),
+    'block_hash', sqlchain.to_hex(b.block_hash), 'producer_sig', sqlchain.to_hex(b.producer_sig),
+    'miner_pub', sqlchain.to_hex(b.miner_pub),
     'nonce', b.nonce, 'pow_hash', sqlchain.to_hex(b.pow_hash)))
 $$;
 

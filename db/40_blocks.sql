@@ -157,7 +157,39 @@ BEGIN
 END
 $$;
 
--- Submit a proof of work for the sealed block.
+-- Producer: store the producer's signature of the sealed block (the API daemon holds the key and
+-- signs before handing the template to miners). Returns the template, now signed.
+CREATE FUNCTION sqlchain.sign_block(p_height bigint, p_sig text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  b sqlchain.blocks;
+  sig bytea;
+BEGIN
+  PERFORM sqlchain.entry_guard('producer');
+  PERFORM sqlchain.chain_lock();
+  SELECT * INTO b FROM sqlchain.blocks WHERE height = p_height AND height > 0 FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'block % is not sealed', p_height USING ERRCODE = 'SQ010';
+  END IF;
+  IF b.producer_sig IS NOT NULL THEN
+    RETURN sqlchain.block_json(b);
+  END IF;
+  BEGIN
+    sig := sqlchain.hex(p_sig);
+  EXCEPTION WHEN data_exception THEN
+    sig := NULL;
+  END;
+  IF sig IS NULL OR NOT sqlchain.verify_signature(sqlchain.producer_pub(),
+                                                  sqlchain.seal_message(b.block_hash, b.ledger_hash), sig) THEN
+    RAISE EXCEPTION 'not a signature of block % by the producer key %', p_height,
+      sqlchain.to_hex(sqlchain.producer_pub()) USING ERRCODE = 'SQ010';
+  END IF;
+  UPDATE sqlchain.blocks SET producer_sig = sig WHERE height = p_height RETURNING * INTO b;
+  RETURN sqlchain.block_json(b);
+END
+$$;
+
+-- Submit a proof of work for the sealed (and signed) block.
 CREATE FUNCTION sqlchain.submit_block(p_height bigint, p_miner_pub text, p_nonce bigint) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -183,6 +215,9 @@ BEGIN
   END IF;
   IF b.pow_hash IS NOT NULL THEN
     RAISE EXCEPTION 'block % is already mined', p_height USING ERRCODE = 'SQ010';
+  END IF;
+  IF b.producer_sig IS NULL THEN
+    RAISE EXCEPTION 'block % is not signed by the producer yet', p_height USING ERRCODE = 'SQ010';
   END IF;
   pow := sqlchain.pow_hash(b.block_hash, b.ledger_hash, pub, p_nonce);
   IF sqlchain.leading_zero_bits(pow) < b.difficulty THEN
@@ -268,6 +303,7 @@ DECLARE
   d int := (hd ->> 'difficulty')::int;
   pub bytea := sqlchain.hex(hd ->> 'miner_pub');
   v_nonce bigint := (hd ->> 'nonce')::bigint;
+  sig bytea := sqlchain.hex(hd ->> 'producer_sig');
   pow bytea;
 BEGIN
   PERFORM sqlchain.entry_guard('follower');
@@ -298,6 +334,10 @@ BEGIN
     RAISE EXCEPTION 'block %: header differs (block_hash % here, % on the producer)', h,
       sqlchain.to_hex(b.block_hash), hd ->> 'block_hash' USING ERRCODE = 'SQ011';
   END IF;
+  IF sig IS NULL OR NOT sqlchain.verify_signature(sqlchain.producer_pub(),
+                                                  sqlchain.seal_message(b.block_hash, b.ledger_hash), sig) THEN
+    RAISE EXCEPTION 'block %: not signed by the producer', h USING ERRCODE = 'SQ011';
+  END IF;
   IF NOT sqlchain.valid_pub(pub) OR v_nonce IS NULL THEN
     RAISE EXCEPTION 'block % is not mined', h USING ERRCODE = 'SQ011';
   END IF;
@@ -305,7 +345,8 @@ BEGIN
   IF pow IS DISTINCT FROM sqlchain.hex(hd ->> 'pow_hash') OR sqlchain.leading_zero_bits(pow) < d THEN
     RAISE EXCEPTION 'block %: invalid proof of work', h USING ERRCODE = 'SQ011';
   END IF;
-  UPDATE sqlchain.blocks SET miner_pub = pub, nonce = v_nonce, pow_hash = pow WHERE height = h;
+  UPDATE sqlchain.blocks SET producer_sig = sig, miner_pub = pub, nonce = v_nonce, pow_hash = pow
+   WHERE height = h;
   PERFORM sqlchain.pool_prune();
   RETURN jsonb_build_object('height', h, 'entries', b.n_entries,
                             'ledger_hash', sqlchain.to_hex(b.ledger_hash),

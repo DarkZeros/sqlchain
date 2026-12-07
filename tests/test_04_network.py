@@ -5,8 +5,10 @@ import copy
 
 import pytest
 
-from conftest import ALICE, BOB, CAROL, FOLLOWER, MINER, TEST_CONFIG, ChainError, Wallet, genesis
+from conftest import (ALICE, BOB, CAROL, FOLLOWER, MINER, TEST_CONFIG, ChainError, Wallet,
+                      genesis)
 from sqlchaind.keys import Key
+from sqlchaind.tx import leading_zero_bits, pow_hash, seal_message
 
 
 def forward_pool(src, dst) -> int:
@@ -171,6 +173,9 @@ TAMPER = {
     "tx_root": lambda b: b["header"].update(tx_root="11" * 32),
     "pow_nonce": lambda b: b["header"].update(nonce=b["header"]["nonce"] + 1),
     "miner": lambda b: b["header"].update(miner_pub=BOB.pub.hex()),
+    "no_signature": lambda b: b["header"].pop("producer_sig"),
+    "other_signer": lambda b: b["header"].update(producer_sig=BOB.sign(seal_message(
+        bytes.fromhex(b["header"]["block_hash"]), bytes.fromhex(b["header"]["ledger_hash"]))).hex()),
     "height": lambda b: b["header"].update(height=7),
 }
 
@@ -195,6 +200,28 @@ def test_tampered_blocks_are_rejected(pair, how):
     assert f.q1("SELECT count(*) FROM pg_tables WHERE schemaname = 'schema_1'") == 0
     f.call("import_block", good)
     same_state(p, f)
+
+
+def test_forged_chain_is_rejected(pair, make_node):
+    """A node with the same genesis but without the producer key cannot make blocks that
+    followers accept, even with valid proof of work and valid user transactions."""
+    p, f = pair
+    forger = make_node()
+    forger.init(genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 1000)]))
+    Wallet(forger, BOB).transfer(Key.from_mnemonic(index=9), 10**8)
+    t = forger.call("get_block_template")
+    # The forger signs with its own key, writing straight to its database (sign_block refuses).
+    bh, lh = bytes.fromhex(t["block_hash"]), bytes.fromhex(t["ledger_hash"])
+    forger.su.execute("UPDATE sqlchain.blocks SET producer_sig = %s WHERE height = %s",
+                      [BOB.sign(seal_message(bh, lh)), t["height"]])
+    nonce = next(n for n in range(10**7) if leading_zero_bits(pow_hash(bh, lh, MINER.pub, n)) >= 8)
+    forger.call("submit_block", t["height"], MINER.pub.hex(), nonce)
+    with pytest.raises(ChainError, match="not signed by the producer") as e:
+        f.sync_from(forger)
+    assert e.value.code == "SQ011"
+    assert f.height() == 1
+    p.mine()
+    assert f.sync_from(p) == 1                         # the real producer's block is accepted
 
 
 def test_diverged_state_is_detected(pair):
