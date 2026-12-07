@@ -1,0 +1,167 @@
+-- SQLChain node schema, part 9: privileges, determinism, DDL guards.
+--
+-- Who can do what:
+--   superuser (the operator)  everything; owns every chain function (SECURITY DEFINER).
+--   sqlchain_node             the node's daemons: entry points, node.* tables, the whole log.
+--   anonymous                 free reads: read-only; chain tables and whatever accounts grant PUBLIC.
+--   role_<id>                 account SQL, run by sqlchain_exec.run: its own schema, what other
+--                             accounts grant it, and the public chain tables.
+
+-- Schemas and functions ------------------------------------------------------------------------
+
+REVOKE ALL ON SCHEMA sqlchain, node FROM PUBLIC;
+GRANT USAGE ON SCHEMA sqlchain TO PUBLIC;
+GRANT USAGE ON SCHEMA node TO sqlchain_node;
+REVOKE ALL ON SCHEMA sqlchain_exec FROM PUBLIC;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sqlchain, sqlchain_exec FROM PUBLIC;
+-- Account SQL may verify signatures itself (e.g. signed messages between users).
+GRANT USAGE ON SCHEMA ecdsa_verify TO PUBLIC;
+
+-- For account SQL and everyone: pure helpers and the transaction context.
+GRANT EXECUTE ON FUNCTION
+  sqlchain.block_height(), sqlchain.tx_account(),
+  sqlchain.hex(text), sqlchain.to_hex(bytea), sqlchain.zero_pub(), sqlchain.zero_hash(),
+  sqlchain.utf8(text), sqlchain.leading_zero_bits(bytea), sqlchain.valid_pub(bytea),
+  sqlchain.kind_code(sqlchain.tx_kind),
+  sqlchain.tx_message(bytea, sqlchain.tx_kind, bigint, bigint, bigint, bigint, bytea, bytea, bigint, text),
+  sqlchain.entry_hash(bigint, bigint, bytea, sqlchain.tx_status, bigint),
+  sqlchain.block_hash(bigint, bytea, bytea, bigint, int),
+  sqlchain.pow_hash(bytea, bytea, bytea, bigint),
+  sqlchain.entry_json(sqlchain.tx_log), sqlchain.block_json(sqlchain.blocks),
+  sqlchain.cfg(text), sqlchain.spendable(sqlchain.ledger, bigint), sqlchain.min_fee(sqlchain.tx_kind, text)
+TO PUBLIC;
+GRANT EXECUTE ON FUNCTION sqlchain.status() TO sqlchain_node, anonymous;
+
+-- The node's daemons.
+GRANT EXECUTE ON FUNCTION
+  sqlchain.submit_tx(jsonb), sqlchain.pool_add(jsonb), sqlchain.process_pool(int),
+  sqlchain.pool_prune(interval), sqlchain.serve_query(jsonb), sqlchain.free_read(text),
+  sqlchain.get_block_template(), sqlchain.submit_block(bigint, text, bigint),
+  sqlchain.block_export(bigint), sqlchain.import_block(jsonb), sqlchain.prune(bigint)
+TO sqlchain_node;
+
+-- Tables ---------------------------------------------------------------------------------------
+
+-- Public chain state. Readable from account SQL too, so it must be the same on every node at
+-- every point of the log; this is why the miner columns of `blocks` are not included (a
+-- follower learns them when it imports the block, the producer a little later).
+GRANT SELECT ON sqlchain.chain_state, sqlchain.ledger TO PUBLIC;
+GRANT SELECT (height, prev_hash, tx_root, ledger_hash, ts, difficulty, n_entries, block_hash)
+  ON sqlchain.blocks TO PUBLIC;
+-- The log can be pruned differently on each node: not for account SQL.
+GRANT SELECT ON sqlchain.blocks, sqlchain.tx_log TO sqlchain_node, anonymous;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA node TO sqlchain_node;
+
+-- Determinism ----------------------------------------------------------------------------------
+-- Account SQL must give the same result on every node. sqlchain_exec fixes the settings and
+-- the clock and rejects node-local values (OIDs, xids, system columns, session_user); here,
+-- functions and catalogs that differ between nodes are taken away from everyone but the
+-- superuser. now(), CURRENT_TIMESTAMP etc. stay: in transactions they return the logged time.
+
+DO $$
+DECLARE
+  f regprocedure;
+  r regclass;
+  cols text;
+BEGIN
+  FOR f IN
+    SELECT p.oid::regprocedure FROM pg_proc p
+     WHERE p.pronamespace = 'pg_catalog'::regnamespace AND (
+           p.proname = ANY (ARRAY[
+             'clock_timestamp', 'timeofday', 'random', 'random_normal', 'setseed',
+             'gen_random_uuid', 'uuidv4', 'uuidv7',
+             'pg_backend_pid', 'inet_client_addr', 'inet_client_port', 'inet_server_addr',
+             'inet_server_port', 'version', 'current_setting', 'set_config', 'pg_show_all_settings',
+             'pg_settings_get_flags', 'pg_postmaster_start_time', 'pg_conf_load_time',
+             'pg_notify', 'pg_listening_channels', 'pg_sleep', 'pg_sleep_for', 'pg_sleep_until',
+             'pg_my_temp_schema', 'pg_is_in_recovery', 'pg_jit_available',
+             'txid_current', 'txid_current_if_assigned', 'txid_current_snapshot',
+             'pg_current_xact_id', 'pg_current_xact_id_if_assigned', 'pg_current_snapshot',
+             'pg_xact_status', 'txid_status', 'pg_xact_commit_timestamp',
+             'pg_relation_size', 'pg_total_relation_size', 'pg_table_size', 'pg_indexes_size',
+             'pg_database_size', 'pg_tablespace_size', 'pg_relation_filenode',
+             'pg_relation_filepath', 'pg_filenode_relation', 'pg_size_pretty_relation',
+             'lowrite', 'loread'])
+           OR p.proname LIKE 'pg\_advisory%' OR p.proname LIKE 'pg\_try\_advisory%'
+           OR p.proname LIKE 'lo\_%' OR p.proname LIKE 'pg\_stat\_%'
+           OR p.proname LIKE 'pg\_%wal%' OR p.proname LIKE 'pg\_last\_%')
+  LOOP
+    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
+  END LOOP;
+
+  FOR r IN
+    SELECT c.oid::regclass FROM pg_class c
+     WHERE c.relnamespace = 'pg_catalog'::regnamespace AND c.relkind IN ('r', 'v') AND (
+           c.relname = ANY (ARRAY[
+             'pg_settings', 'pg_database', 'pg_namespace', 'pg_roles', 'pg_user', 'pg_group',
+             'pg_auth_members', 'pg_locks', 'pg_stats', 'pg_stats_ext', 'pg_stats_ext_exprs',
+             'pg_prepared_xacts', 'pg_available_extensions', 'pg_available_extension_versions',
+             'pg_timezone_names', 'pg_timezone_abbrevs', 'pg_replication_slots',
+             'pg_replication_origin_status', 'pg_wait_events', 'pg_aios',
+             'pg_largeobject_metadata', 'pg_publication', 'pg_publication_rel',
+             'pg_publication_namespace', 'pg_publication_tables', 'pg_extension'])
+           OR c.relname LIKE 'pg\_stat%')
+  LOOP
+    EXECUTE format('REVOKE SELECT ON %s FROM PUBLIC', r);
+  END LOOP;
+
+  -- pg_class without its physical statistics (pages, tuples, frozen xids).
+  SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) INTO cols
+    FROM pg_attribute
+   WHERE attrelid = 'pg_catalog.pg_class'::regclass AND attnum > 0 AND NOT attisdropped
+     AND attname NOT IN ('relpages', 'reltuples', 'relallvisible', 'relallfrozen',
+                         'relfrozenxid', 'relminmxid', 'relfilenode');
+  REVOKE SELECT ON pg_catalog.pg_class FROM PUBLIC;
+  EXECUTE format('GRANT SELECT (%s) ON pg_catalog.pg_class TO PUBLIC', cols);
+END
+$$;
+
+-- DDL guards -----------------------------------------------------------------------------------
+
+-- Before DDL from account SQL: forbid statements that would break the account model or hide
+-- work from the determinism checks (rule actions are not analysed by sqlchain_exec).
+CREATE FUNCTION sqlchain.ddl_guard_start() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  IF sqlchain_exec.in_sandbox()
+     AND tg_tag IN ('CREATE RULE', 'CREATE SCHEMA', 'ALTER SCHEMA', 'DROP SCHEMA',
+                    'CREATE EXTENSION', 'ALTER EXTENSION', 'CREATE PUBLICATION',
+                    'ALTER PUBLICATION', 'CREATE SUBSCRIPTION') THEN
+    RAISE EXCEPTION '% is not allowed in transactions', tg_tag;
+  END IF;
+END
+$$;
+
+-- After DDL from account SQL: unlogged tables lose their rows in a crash, and sequences with
+-- CACHE > 1 hand out numbers per session; both would make nodes diverge.
+CREATE FUNCTION sqlchain.ddl_guard_end() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  r record;
+BEGIN
+  IF NOT sqlchain_exec.in_sandbox() THEN
+    RETURN;
+  END IF;
+  FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() WHERE classid = 'pg_class'::regclass LOOP
+    IF EXISTS (SELECT 1 FROM pg_class WHERE oid = r.objid AND relpersistence = 'u') THEN
+      RAISE EXCEPTION 'unlogged tables and sequences are not allowed in transactions';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_sequence WHERE seqrelid = r.objid AND seqcache <> 1) THEN
+      RAISE EXCEPTION 'sequences must use CACHE 1 in transactions';
+    END IF;
+  END LOOP;
+  -- Identity and serial columns create their sequences as part of CREATE/ALTER TABLE.
+  IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() d
+               JOIN pg_depend dep ON dep.refobjid = d.objid AND dep.refclassid = 'pg_class'::regclass
+               JOIN pg_sequence s ON s.seqrelid = dep.objid
+              WHERE d.classid = 'pg_class'::regclass AND s.seqcache <> 1) THEN
+    RAISE EXCEPTION 'sequences must use CACHE 1 in transactions';
+  END IF;
+END
+$$;
+
+REVOKE EXECUTE ON FUNCTION sqlchain.ddl_guard_start(), sqlchain.ddl_guard_end() FROM PUBLIC;
+CREATE EVENT TRIGGER sqlchain_ddl_guard_start ON ddl_command_start
+  EXECUTE FUNCTION sqlchain.ddl_guard_start();
+CREATE EVENT TRIGGER sqlchain_ddl_guard_end ON ddl_command_end
+  EXECUTE FUNCTION sqlchain.ddl_guard_end();
