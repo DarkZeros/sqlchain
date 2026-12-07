@@ -20,3 +20,8 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local nodes: keys, logs, pid files
+run/
+postgres_data_*/
+.pytest_cache/

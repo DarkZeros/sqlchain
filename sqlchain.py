@@ -1,575 +1,475 @@
 #!/usr/bin/env python3
-"""
-SQLChain Manager
-A Python script to manage the PostgreSQL-based blockchain database.
+"""SQLChain node manager: build PostgreSQL and the extensions, create and run local nodes.
+
+    ./sqlchain.py build                         PostgreSQL (postgres/ → postgres_build/) + extensions
+    ./sqlchain.py local [--followers 1]         a whole local network: producer, followers, miner
+    ./sqlchain.py init  -n N [--role …] [--genesis FILE | --join URL]
+    ./sqlchain.py start -n N | --all            PostgreSQL and the node daemon (API + network)
+    ./sqlchain.py stop  -n N | --all
+    ./sqlchain.py status
+    ./sqlchain.py psql  -n N [-- psql args]
+    ./sqlchain.py wipe  -n N                    delete a node's data (asks first)
+    ./sqlchain.py genesis --name NAME           a new chain: genesis file and producer key
+    ./sqlchain.py test  [pytest args]
+
+Node N keeps its PostgreSQL data in postgres_data (N = 0) or postgres_data_N, listens on
+127.0.0.1:5400+N, serves its API on 127.0.0.1:8400+N, and keeps its key, logs and pid files in
+run/nodeN/. The port bases can be changed with SQLCHAIN_PG_PORT_BASE and SQLCHAIN_API_PORT_BASE. Every node of a chain must run the same PostgreSQL build (ARCHITECTURE.md).
 """
 
-import subprocess
+from __future__ import annotations
+
+import argparse
+import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import time
-import signal
-import argparse
-import psycopg2
 from pathlib import Path
-import hashlib
-import random
 
-# Configuration
-POSTGRES_DIR = Path("postgres")
-BUILD_DIR = Path("postgres_build")
-DATA_DIR = Path("postgres_data")
-PG_EXTENSION_DIR = Path("pg_ecdsa_verify")
-DB_PORT = 5400
+ROOT = Path(__file__).resolve().parent
+POSTGRES_SRC = ROOT / "postgres"
+BUILD = ROOT / "postgres_build"
+BIN = BUILD / "bin"
+RUN = ROOT / "run"
+GENESIS_DIR = ROOT / "genesis"
+EXTENSIONS = [ROOT / "pg_ecdsa_verify", ROOT / "ext" / "sqlchain_exec"]
 DB_NAME = "sqlchain"
-DB_USER = "root"
-# DB_PASS = "root"
-SQL_DIR = Path("db")
+PG_PORT = int(os.environ.get("SQLCHAIN_PG_PORT_BASE", 5400))
+API_PORT = int(os.environ.get("SQLCHAIN_API_PORT_BASE", 8400))
+MINER_KEY_INDEX = 6
 
-class SQLChainManager:
-    def __init__(self):
-        self.project_root = Path.cwd()
-        self.postgres_src = self.project_root / POSTGRES_DIR
-        self.build_dir = self.project_root / BUILD_DIR
-        self.data_dir = self.project_root / DATA_DIR
-        self.pg_extension_dir = self.project_root / PG_EXTENSION_DIR
-        self.pid_file = self.data_dir / "postmaster.pid"
-        
-    def log(self, message, level="INFO"):
-        """Print a formatted log message"""
-        print(f"[{level}] {message}")
-    
-    def run_command(self, cmd, cwd=None, check=True, capture=False):
-        """Run a shell command"""
-        self.log(f"Running: {' '.join(cmd) if isinstance(cmd, list) else cmd}")
-        try:
-            if capture:
-                result = subprocess.run(
-                    cmd, cwd=cwd, check=check, 
-                    capture_output=True, text=True, shell=isinstance(cmd, str)
-                )
-                return result.stdout
-            else:
-                subprocess.run(
-                    cmd, cwd=cwd, check=check, shell=isinstance(cmd, str)
-                )
-        except subprocess.CalledProcessError as e:
-            self.log(f"Command failed: {e}", "ERROR")
-            if capture:
-                self.log(f"Output: {e.stdout}", "ERROR")
-                self.log(f"Error: {e.stderr}", "ERROR")
-            raise
-    
-    def build_pg_extension(self):
-        """Build and install the PostgreSQL extension using cargo pgrx"""
-        self.log("Building PostgreSQL extension with cargo pgrx...")
-        
-        # Check if extension directory exists
-        if not self.pg_extension_dir.exists():
-            self.log(f"Extension directory {self.pg_extension_dir} not found", "WARN")
-            return False
-        
-        # Check if cargo is available
-        try:
-            self.run_command(["cargo", "--version"], capture=True)
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            self.log("cargo not found. Please install Rust and cargo.", "ERROR")
-            return False
-        
-        # Construct relative path to pg_config from extension directory
-        pg_config_path = (self.project_root / self.build_dir / "bin" / "pg_config").resolve()
-        
-        # Initialize pgrx with our custom PostgreSQL build
-        self.log("Initializing pgrx with custom PostgreSQL build...")
-        try:
-            self.run_command(
-                ["cargo", "pgrx", "init", "--pg18", str(pg_config_path)],
-                cwd=self.pg_extension_dir
-            )
-        except subprocess.CalledProcessError as e:
-            self.log("pgrx init failed. Make sure cargo-pgrx is installed: cargo install cargo-pgrx", "ERROR")
-            return False
-        
-        # Install the extension
-        self.log("Installing PostgreSQL extension...")
-        try:
-            self.run_command(
-                ["cargo", "pgrx", "install", "-c", str(pg_config_path)],
-                cwd=self.pg_extension_dir
-            )
-        except subprocess.CalledProcessError:
-            self.log("Extension installation failed", "ERROR")
-            return False
-        
-        self.log("PostgreSQL extension built and installed successfully!", "SUCCESS")
-        return True
-    
-    def build(self):
-        """Compile PostgreSQL from source"""
-        self.log("Building PostgreSQL from source...")
-        
-        if not self.postgres_src.exists():
-            self.log("PostgreSQL source directory not found!", "ERROR")
-            return False
-        
-        # Create build directory
-        self.build_dir.mkdir(exist_ok=True)
-        
-        # Configure
-        self.log("Configuring PostgreSQL build...")
-        configure_cmd = [
-            str(self.postgres_src / "configure"),
-            f"--prefix={self.build_dir}",
-            "--without-readline",
-            "--with-zlib",
-            "--with-openssl",
-            "--with-python", # for the python extension, not really needed but just for easy testing
-        ]
-        self.run_command(configure_cmd, cwd=self.build_dir)
-        
-        # Build
-        self.log("Compiling PostgreSQL (this may take several minutes)...")
-        self.run_command(["make", "-j4"], cwd=self.build_dir)
-        
-        # Install
-        self.log("Installing PostgreSQL...")
-        self.run_command(["make", "install"], cwd=self.build_dir)
-        
-        self.log("PostgreSQL built successfully!", "SUCCESS")
-        
-        # Build and install pgcrypto extension
-        self.log("Building pgcrypto extension...")
-        pgcrypto_dir = self.postgres_src / "contrib" / "pgcrypto"
-        try:
-            self.run_command(["make"], cwd=pgcrypto_dir)
-            self.run_command(["make", "install"], cwd=pgcrypto_dir)
-            self.log("pgcrypto extension installed successfully!", "SUCCESS")
-        except subprocess.CalledProcessError:
-            self.log("pgcrypto installation failed", "WARN")
-            return False
-        
-        # Build and install PostgreSQL extension
-        if not self.build_pg_extension():
-            self.log("Extension build failed, but PostgreSQL is ready", "WARN")
-            return False
-        
-        return True
-    
-    def init_db(self):
-        """Initialize PostgreSQL data directory"""
-        if self.data_dir.exists():
-            self.log("Data directory already exists")
-            return True
-        
-        self.log("Initializing PostgreSQL data directory...")
-        initdb = self.build_dir / "bin" / "initdb"
-        
-        self.run_command([
-            str(initdb),
-            "-D", str(self.data_dir),
-            "-U", DB_USER,
-            "--no-locale",
-            "--encoding=UTF8"
-        ])
-        
-        # Configure postgresql.conf
-        conf_file = self.data_dir / "postgresql.conf"
-        with open(conf_file, "a") as f:
-            f.write(f"\n# SQLChain Configuration\n")
-            f.write(f"port = {DB_PORT}\n")
-            f.write(f"listen_addresses = 'localhost'\n")
-            f.write(f"max_connections = 100\n")
-            f.write(f"shared_buffers = 128MB\n")
-        
-        # Configure pg_hba.conf for local trust authentication
-        hba_file = self.data_dir / "pg_hba.conf"
-        with open(hba_file, "w") as f:
-            f.write("# SQLChain pg_hba.conf\n")
-            f.write("local   all             all                                     trust\n")
-            f.write("host    all             all             127.0.0.1/32            trust\n")
-            f.write("host    all             all             ::1/128                 trust\n")
-        
-        self.log("PostgreSQL data directory initialized!", "SUCCESS")
-        return True
-    
-    def is_running(self):
-        """Check if PostgreSQL is running"""
-        return self.pid_file.exists()
-    
-    def run(self):
-        """Start PostgreSQL server"""
-        if not self.build_dir.exists():
-            self.log("PostgreSQL not built. Run with --build first.", "ERROR")
-            return False
-        
-        if not self.data_dir.exists():
-            self.init_db()
-        
-        if self.is_running():
-            self.log("PostgreSQL is already running")
-            return True
-        
-        self.log(f"Starting PostgreSQL on port {DB_PORT}...")
-        pg_ctl = self.build_dir / "bin" / "pg_ctl"
-        
-        self.run_command([
-            str(pg_ctl),
-            "-D", str(self.data_dir),
-            "-l", str(self.data_dir / "logfile"),
-            "start"
-        ])
-        
-        # Wait for server to start
-        time.sleep(2)
-        
-        if self.is_running():
-            self.log(f"PostgreSQL started successfully on port {DB_PORT}!", "SUCCESS")
-            self.log(f"Connection: postgresql://localhost:{DB_PORT}/{DB_NAME}")
-            return True
-        else:
-            self.log("Failed to start PostgreSQL", "ERROR")
-            return False
+sys.path.insert(0, str(ROOT))
 
-    def stop(self):
-        """Stop PostgreSQL server"""
-        if not self.is_running():
-            self.log("PostgreSQL is not running")
-            return True
-        
-        self.log("Stopping PostgreSQL...")
-        pg_ctl = self.build_dir / "bin" / "pg_ctl"
-        
-        self.run_command([
-            str(pg_ctl),
-            "-D", str(self.data_dir),
-            "stop",
-        ],check=False)
-        return True
-    
-    def get_connection(self):
-        """Get a database connection"""
-        return psycopg2.connect(
-            host="localhost",
-            port=DB_PORT,
-            database=DB_NAME,
-            user=DB_USER
-        )
-    
-    def setup(self):
-        """Setup the SQLChain database schema"""
-        self.clean_db()
 
-        if not self.is_running():
-            self.log("PostgreSQL is not running. Starting it...", "WARN")
-            if not self.run():
-                return False
-        
-        self.log("Setting up SQLChain database...")
-        
-        # Create database
-        try:
-            conn = psycopg2.connect(
-                host="localhost",
-                port=DB_PORT,
-                database="postgres",
-                user=DB_USER
-            )
-            conn.autocommit = True
-            cur = conn.cursor()
-            
-            # Check if database exists
-            cur.execute(f"SELECT 1 FROM pg_database WHERE datname = '{DB_NAME}'")
-            if cur.fetchone():
-                self.log(f"Database '{DB_NAME}' already exists")
-            else:
-                cur.execute(f"CREATE DATABASE {DB_NAME}")
-                self.log(f"Database '{DB_NAME}' created")
-            
-            cur.close()
-            conn.close()
-        except Exception as e:
-            self.log(f"Error creating database: {e}", "ERROR")
-            return False
-        
-        # Apply SQL files in order
-        sql_files = sorted(SQL_DIR.glob("*.sql"))
-        
-        if not sql_files:
-            self.log(f"No SQL files found in {SQL_DIR}", "ERROR")
-            return False
-        
-        try:
-            conn = self.get_connection()
-            cur = conn.cursor()
-            
-            for sql_file in sql_files:
-                self.log(f"Applying {sql_file.name}...")
-                with open(sql_file, 'r') as f:
-                    sql = f.read()
-                    cur.execute(sql)
-                    conn.commit()
-            
-            cur.close()
-            conn.close()
-            
-            self.log("SQLChain database setup complete!", "SUCCESS")
-            return True
-            
-        except Exception as e:
-            self.log(f"Error setting up database: {e}", "ERROR")
-            return False
-    
-    def clean_db(self):
-        """Clean up build artifacts and data"""
-        self.log("Cleaning up DB...")
-        
-        # Stop PostgreSQL if running
-        if self.is_running():
-            self.stop()
-        
-        # Remove directories
-        import shutil
-        for directory in [self.data_dir]:
-            if directory.exists():
-                self.log(f"Removing {directory}")
-                shutil.rmtree(directory)
-        
-        self.log("Cleanup DB complete!", "SUCCESS")
-        return True
-    
-    def clean_build(self):
-        """Clean up build artifacts and data"""
-        self.log("Cleaning up build...")
-        
-        # Stop PostgreSQL if running
-        if self.is_running():
-            self.stop()
-        
-        # Remove directories
-        import shutil
-        for directory in [self.data_dir]:
-            if directory.exists():
-                self.log(f"Removing {directory}")
-                shutil.rmtree(directory)
-        
-        self.log("Cleanup complete!", "SUCCESS")
-        return True
-    
-    def test(self):
-        """Run basic tests on the blockchain"""
-        if not self.is_running():
-            self.log("PostgreSQL is not running. Start it with --run", "ERROR")
-            return False
-        
-        self.log("Running SQLChain tests...")
-        
-        try:
-            conn = self.get_connection()
-            cur = conn.cursor()
-            
-            # Test 1: Check system status
-            self.log("\n=== Test 1: System Status ===")
-            cur.execute("SELECT * FROM system_config")
-            for row in cur.fetchall():
-                self.log(f"  {row[0]}: {row[1]}")
-            
-            # Test 2: Check genesis block
-            self.log("\n=== Test 2: Genesis Block ===")
-            cur.execute("SELECT * FROM blockchain WHERE bid = 0")
-            block = cur.fetchone()
-            self.log(f"  Block ID: {block[0]}")
-            self.log(f"  Hash: {block[1]}")
-            
-            # Test 3: Check genesis account
-            self.log("\n=== Test 3: Genesis Account ===")
-            cur.execute("SELECT id, pub, credits FROM ledger WHERE id = 1")
-            account = cur.fetchone()
-            self.log(f"  Account ID: {account[0]}")
-            self.log(f"  Public Key: {account[1]}")
-            self.log(f"  Credits: {account[2]}")
-            
-            # Test 4: Transfer credits from genesis to new account
-            self.log("\n=== Test 4: Create Test Account ===")
-            test_pub = hashlib.md5(b"test_account_12345").hexdigest()
-            self.log(f"  Test account pub: {test_pub}")
-            
-            # Connect as genesis account to transfer funds
-            conn2 = psycopg2.connect(
-                host="localhost",
-                port=DB_PORT,
-                database=DB_NAME,
-                user="account_1"
-            )
-            cur2 = conn2.cursor()
-            
-            cur2.execute("SELECT transfer_credits(%s, %s)", (test_pub, 100.0))
-            conn2.commit()
-            
-            cur.execute("SELECT id, pub, credits FROM ledger WHERE pub = %s", (test_pub,))
-            new_account = cur.fetchone()
-            self.log(f"  New Account ID: {new_account[0]}")
-            self.log(f"  Credits: {new_account[2]}")
-            
-            cur2.close()
-            conn2.close()
-            
-            # Test 5: Submit a transaction
-            self.log("\n=== Test 5: Submit Transaction ===")
-            test_sql = "SELECT 'Hello from SQLChain!'"
-            test_sig = hashlib.sha256(test_sql.encode()).hexdigest()
-            
-            cur.execute(
-                "SELECT submit_transaction(%s, %s, %s, %s)",
-                (test_pub, test_sql, test_sig, 1)
-            )
-            txid = cur.fetchone()[0]
-            self.log(f"  Transaction ID: {txid}")
-            
-            cur.execute("SELECT COUNT(*) FROM pending_transactions")
-            pending = cur.fetchone()[0]
-            self.log(f"  Pending transactions: {pending}")
-            
-            # Test 6: Get mining info
-            self.log("\n=== Test 6: Mining Info ===")
-            cur.execute("SELECT * FROM get_mining_info()")
-            info = cur.fetchone()
-            self.log(f"  Next block: {info[0]}")
-            self.log(f"  Base hash: {info[1][:16]}...")
-            self.log(f"  Difficulty: {info[2]} zeros")
-            self.log(f"  Reward: {info[3]} credits")
-            self.log(f"  Pending transactions: {info[5]}")
-            
-            # Test 7: Attempt to mine a block (simplified - just try a few nonces)
-            self.log("\n=== Test 7: Mining Attempt ===")
-            difficulty = info[2]
-            self.log(f"  Trying to mine block with difficulty {difficulty}...")
-            self.log(f"  (Note: This may take a while for difficulty > 2)")
-            
-            miner_pub = hashlib.md5(b"miner_test").hexdigest()
-            server_pub = hashlib.md5(b"server_test").hexdigest()
-            
-            found = False
-            for nonce in range(100000):
-                if nonce % 10000 == 0:
-                    self.log(f"  Tried {nonce} nonces...")
-                
-                try:
-                    cur.execute(
-                        "SELECT * FROM mine_block(%s, %s, %s)",
-                        (miner_pub, server_pub, nonce)
-                    )
-                    result = cur.fetchone()
-                    
-                    if result[2]:  # valid
-                        self.log(f"  ✓ Block mined!", "SUCCESS")
-                        self.log(f"    Block ID: {result[0]}")
-                        self.log(f"    Hash: {result[1]}")
-                        self.log(f"    Nonce: {nonce}")
-                        self.log(f"    Message: {result[3]}")
-                        conn.commit()
-                        found = True
-                        break
-                    else:
-                        conn.rollback()
-                except Exception as e:
-                    conn.rollback()
-                    if nonce % 10000 == 0:
-                        self.log(f"  Still searching...")
-            
-            if not found:
-                self.log(f"  Could not find valid nonce in 100,000 attempts", "WARN")
-                self.log(f"  (This is expected with difficulty {difficulty})")
-            
-            # Test 8: Check blockchain state
-            self.log("\n=== Test 8: Blockchain State ===")
-            cur.execute("SELECT COUNT(*) FROM blockchain")
-            block_count = cur.fetchone()[0]
-            self.log(f"  Total blocks: {block_count}")
-            
-            cur.execute("SELECT COUNT(*) FROM ledger")
-            account_count = cur.fetchone()[0]
-            self.log(f"  Total accounts: {account_count}")
-            
-            cur.execute("SELECT SUM(credits) FROM ledger")
-            total_credits = cur.fetchone()[0]
-            self.log(f"  Total credits in circulation: {total_credits}")
-            
-            cur.close()
-            conn.close()
-            
-            self.log("\n=== All Tests Completed ===", "SUCCESS")
-            return True
-            
-        except Exception as e:
-            self.log(f"Test failed: {e}", "ERROR")
-            import traceback
-            traceback.print_exc()
-            return False
+def log(msg: str, level: str = "INFO") -> None:
+    print(f"[{level}] {msg}", flush=True)
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="SQLChain Manager - Manage PostgreSQL-based blockchain"
-    )
-    parser.add_argument("--build", "-b", action="store_true", help="Compile PostgreSQL")
-    parser.add_argument("--run", "-r", action="store_true", help="Run PostgreSQL server")
-    parser.add_argument("--stop", action="store_true", help="Stop PostgreSQL server")
-    parser.add_argument("--setup", action="store_true", help="Setup SQLChain database")
-    parser.add_argument("--clean-build", action="store_true", help="Clean build")
-    parser.add_argument("--clean-db", action="store_true", help="Clean DB data")
-    parser.add_argument("--test", action="store_true", help="Run tests")
-    parser.add_argument("--status", action="store_true", help="Check server status")
-    
-    args = parser.parse_args()
-    
-    manager = SQLChainManager()
-    
-    # Show usage if no arguments
-    if len(sys.argv) == 1:
-        parser.print_help()
-        print("\nCommon workflows:")
-        print("  Initial setup:    python sqlchain_manager.py --build --run --setup")
-        print("  Start server:     python sqlchain_manager.py --run")
-        print("  Stop server:      python sqlchain_manager.py --stop")
-        print("  Run tests:        python sqlchain_manager.py --test")
-        print("  Clean everything: python sqlchain_manager.py --clean")
-        return
-    
+
+def run(cmd, cwd=None, check=True, capture=False, env=None, quiet=False):
+    if not quiet:
+        log("$ " + " ".join(map(str, cmd)))
+    return subprocess.run([str(c) for c in cmd], cwd=cwd, check=check, text=True,
+                          capture_output=capture, env=env)
+
+
+def confirm(question: str, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        log(f"{question} — refusing without --yes (no terminal to ask)", "ERROR")
+        return False
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+# nodes ----------------------------------------------------------------------------------------
+
+class NodeDir:
+    def __init__(self, n: int):
+        self.n = n
+        self.data = ROOT / ("postgres_data" if n == 0 else f"postgres_data_{n}")
+        self.run = RUN / f"node{n}"
+        self.pg_port = PG_PORT + n
+        self.api_port = API_PORT + n
+        self.api_url = f"http://127.0.0.1:{self.api_port}"
+        self.key_file = self.run / "node.key"
+        self.pid_file = self.run / "sqlchaind.pid"
+
+    def dsn(self, user: str = "root", db: str = DB_NAME) -> str:
+        return f"postgresql://{user}@127.0.0.1:{self.pg_port}/{db}"
+
+    def pg_running(self) -> bool:
+        if not (self.data / "PG_VERSION").exists():
+            return False
+        return run([BIN / "pg_ctl", "-D", self.data, "status"], check=False, capture=True, quiet=True).returncode == 0
+
+    def daemon_pid(self) -> int | None:
+        try:
+            pid = int(self.pid_file.read_text())
+            os.kill(pid, 0)
+            return pid
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
+    def all(cls) -> list["NodeDir"]:
+        nodes = [cls(0)] if (ROOT / "postgres_data").exists() else []
+        for d in sorted(ROOT.glob("postgres_data_*")):
+            if d.name.rsplit("_", 1)[1].isdigit():
+                nodes.append(cls(int(d.name.rsplit("_", 1)[1])))
+        return nodes
+
+
+def is_chain_node(nd: NodeDir) -> bool:
+    import psycopg
     try:
-        if args.build:
-            manager.build()
-        
-        if args.run:
-            manager.run()
-        
-        if args.setup:
-            manager.setup()
-        
-        if args.stop:
-            manager.stop()
-        
-        if args.test:
-            manager.test()
-        
-        if args.status:
-            if manager.is_running():
-                manager.log(f"PostgreSQL is running on port {DB_PORT}", "SUCCESS")
-            else:
-                manager.log("PostgreSQL is not running", "INFO")
-        
-        if args.clean_build:
-            manager.clean_build()
-        
-        if args.clean_db:
-            manager.clean_db()
-            
+        with psycopg.connect(nd.dsn(), connect_timeout=5) as c:
+            return c.execute("SELECT to_regclass('sqlchain.chain_state') IS NOT NULL").fetchone()[0]
+    except psycopg.Error:
+        return False
+
+
+def pg_start(nd: NodeDir) -> None:
+    if nd.pg_running():
+        return
+    nd.run.mkdir(parents=True, exist_ok=True)
+    run([BIN / "pg_ctl", "-D", nd.data, "-l", nd.run / "postgres.log", "-w", "start"])
+
+
+def pg_stop(nd: NodeDir) -> None:
+    if nd.pg_running():
+        run([BIN / "pg_ctl", "-D", nd.data, "-m", "fast", "-w", "stop"], check=False)
+
+
+def daemon_start(nd: NodeDir) -> None:
+    if nd.daemon_pid():
+        log(f"node {nd.n}: daemon already running (pid {nd.daemon_pid()})")
+        return
+    cmd = [sys.executable, "-m", "sqlchaind", "node", "--db", nd.dsn("sqlchain_node"),
+           "--listen", f"127.0.0.1:{nd.api_port}"]
+    if nd.key_file.exists():
+        cmd += ["--key-file", nd.key_file]
+    out = open(nd.run / "sqlchaind.log", "a")
+    p = subprocess.Popen([str(c) for c in cmd], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+    nd.pid_file.write_text(str(p.pid))
+    import httpx
+    for _ in range(50):
+        try:
+            if httpx.get(nd.api_url + "/status", timeout=1).status_code == 200:
+                log(f"node {nd.n}: API on {nd.api_url} (log: {nd.run / 'sqlchaind.log'})")
+                return
+        except httpx.HTTPError:
+            pass
+        if p.poll() is not None:
+            break
+        time.sleep(0.2)
+    log(f"node {nd.n}: the daemon did not come up; see {nd.run / 'sqlchaind.log'}", "ERROR")
+
+
+def stop_pid(pid_file: Path) -> None:
+    try:
+        pid = int(pid_file.read_text())
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(50):
+            os.kill(pid, 0)
+            time.sleep(0.1)
+    except (OSError, ValueError):
+        pass
+    pid_file.unlink(missing_ok=True)
+
+
+# commands -------------------------------------------------------------------------------------
+
+def cmd_build(args) -> None:
+    if not (POSTGRES_SRC / "configure").exists():
+        sys.exit("postgres/ is empty: git submodule update --init")
+    if not args.extensions_only:
+        BUILD.mkdir(exist_ok=True)
+        if not (BUILD / "GNUmakefile").exists() or args.reconfigure:
+            flags = [f"--prefix={BUILD}", "--with-zlib", "--with-openssl"]
+            if args.no_readline:
+                flags.append("--without-readline")
+            if args.with_python:
+                flags.append("--with-python")
+            run([POSTGRES_SRC / "configure", *flags], cwd=BUILD)
+        run(["make", f"-j{args.jobs}"], cwd=BUILD)
+        run(["make", "install"], cwd=BUILD)
+    pg_config = BIN / "pg_config"
+    if shutil.which("cargo") is None:
+        sys.exit("cargo not found: install Rust, then `cargo install cargo-pgrx --version 0.16.1 --locked`")
+    pgrx_config = Path.home() / ".pgrx" / "config.toml"
+    if str(pg_config) not in (pgrx_config.read_text() if pgrx_config.exists() else ""):
+        run(["cargo", "pgrx", "init", "--pg18", pg_config])
+    for ext in EXTENSIONS:
+        if not (ext / "Cargo.toml").exists():
+            sys.exit(f"{ext.relative_to(ROOT)} is missing (git submodule update --init?)")
+        run(["cargo", "pgrx", "install", "--release", "-c", pg_config], cwd=ext)
+    log("build complete", "OK")
+
+
+def load_genesis(args) -> dict:
+    if args.join:
+        import httpx
+        return httpx.get(args.join.rstrip("/") + "/genesis", timeout=10).raise_for_status().json()
+    with open(args.genesis or GENESIS_DIR / "local.json") as f:
+        return json.load(f)
+
+
+def node_key(args, nd: NodeDir, genesis: dict, role: str):
+    """The node's key: signs blocks on the producer; receives query fees everywhere."""
+    from sqlchaind.keys import Key
+    if args.key_file:
+        return Key.from_hex(Path(args.key_file).read_text().strip())
+    if args.key_index is not None:
+        return Key.from_mnemonic(index=args.key_index)
+    if role == "producer":
+        dev = Key.from_mnemonic(index=0)
+        if dev.pub.hex() == genesis["config"]["producer_pub"]:
+            log("using the public development key (mnemonic index 0) as producer key: local chains only", "WARN")
+            return dev
+        sys.exit("the producer needs the key of the genesis producer_pub: --key-file FILE")
+    return Key.random()
+
+
+def cmd_init(args, n: int | None = None, role: str | None = None, extra: dict | None = None) -> NodeDir:
+    import psycopg
+
+    nd = NodeDir(args.node if n is None else n)
+    role = role or args.role
+    if nd.data.exists():
+        if not args.force:
+            sys.exit(f"{nd.data.name} already exists; `init --force` (or `wipe -n {nd.n}`) deletes it first")
+        if not wipe(nd, args.yes):
+            sys.exit("not wiped")
+    genesis = load_genesis(args)
+    key = node_key(args, nd, genesis, role)
+    nd.run.mkdir(parents=True, exist_ok=True)
+    nd.key_file.write_text(key.priv.hex() + "\n")
+    nd.key_file.chmod(0o600)
+
+    run([BIN / "initdb", "-D", nd.data, "-U", "root", "--no-locale", "-E", "UTF8", "-A", "trust"], capture=True)
+    with open(nd.data / "postgresql.conf", "a") as f:
+        f.write(f"\n# SQLChain node {nd.n}\nport = {nd.pg_port}\nlisten_addresses = '127.0.0.1'\n"
+                f"unix_socket_directories = ''\n")
+    pg_start(nd)
+    with psycopg.connect(nd.dsn(db="postgres"), autocommit=True) as c:
+        c.execute(f"CREATE DATABASE {DB_NAME}")
+    with psycopg.connect(nd.dsn()) as c:
+        for sql in sorted((ROOT / "db").glob("*.sql")):
+            c.execute(sql.read_text())
+        chain_id = c.execute("SELECT sqlchain.init_genesis(%s)", [json.dumps(genesis)]).fetchone()[0]
+        settings = {"role": role, "node_pub": key.pub.hex(), "public_url": nd.api_url,
+                    "free_reads": "on" if args.free_reads else "off", **(extra or {})}
+        if args.join:
+            settings["upstream_url"] = args.join.rstrip("/")
+        elif args.upstream:
+            settings["upstream_url"] = args.upstream
+        if args.seeds:
+            settings["seeds"] = args.seeds
+        if args.keep_blocks:
+            settings["keep_blocks"] = str(args.keep_blocks)
+        c.execute("SELECT sqlchain.configure_node(%s)", [json.dumps(settings)])
+        c.commit()
+    if args.join:
+        import httpx
+        theirs = httpx.get(args.join.rstrip("/") + "/status", timeout=10).json()["chain_id"]
+        if theirs != chain_id:
+            sys.exit(f"chain_id {chain_id} differs from {args.join}'s {theirs}: different PostgreSQL build?")
+    log(f"node {nd.n}: {role} of chain {chain_id[:16]}…, PostgreSQL on 127.0.0.1:{nd.pg_port}, "
+        f"node key {key.pub.hex()[:16]}… in {nd.key_file.relative_to(ROOT)}", "OK")
+    return nd
+
+
+def wipe(nd: NodeDir, yes: bool) -> bool:
+    if not nd.data.exists() and not nd.run.exists():
+        return True
+    if not confirm(f"Delete node {nd.n}: {nd.data} and {nd.run} (its data and its key)?", yes):
+        return False
+    stop_pid(nd.pid_file)
+    pg_stop(nd)
+    shutil.rmtree(nd.data, ignore_errors=True)
+    shutil.rmtree(nd.run, ignore_errors=True)
+    log(f"node {nd.n} deleted")
+    return True
+
+
+def selected(args) -> list[NodeDir]:
+    if getattr(args, "all", False):
+        return NodeDir.all()
+    return [NodeDir(args.node)]
+
+
+def cmd_start(args) -> None:
+    for nd in selected(args):
+        if not (nd.data / "PG_VERSION").exists():
+            sys.exit(f"node {nd.n} is not initialised: ./sqlchain.py init -n {nd.n}")
+        pg_start(nd)
+        if not args.no_daemon:
+            daemon_start(nd)
+
+
+def cmd_stop(args) -> None:
+    if getattr(args, "all", False):
+        stop_pid(RUN / "miner.pid")
+    for nd in selected(args):
+        stop_pid(nd.pid_file)
+        pg_stop(nd)
+        log(f"node {nd.n} stopped")
+
+
+def cmd_status(args) -> None:
+    import httpx
+    nodes = NodeDir.all()
+    if not nodes:
+        log("no nodes; create a local network with ./sqlchain.py local")
+    for nd in nodes:
+        line = f"node {nd.n}: postgres {'up' if nd.pg_running() else 'down'} (:{nd.pg_port})"
+        if nd.daemon_pid():
+            try:
+                s = httpx.get(nd.api_url + "/status", timeout=2).json()
+                line += (f", {s['role']} at height {s['mined_height']}, {s['accounts']} accounts, "
+                         f"pool {s['pool']}, peers {s['peers']} — {nd.api_url}")
+                if s.get("sync_error"):
+                    line += f"\n    SYNC ERROR: {s['sync_error']}"
+            except (httpx.HTTPError, KeyError, ValueError):
+                line += ", daemon not answering"
+        else:
+            line += ", daemon down"
+        print(line)
+    pid = (RUN / "miner.pid")
+    if pid.exists():
+        print(f"miner: pid {pid.read_text().strip()}, log {RUN / 'miner.log'}")
+
+
+def cmd_local(args) -> None:
+    """A producer (node 0) and followers (1…), all started, and a miner for the producer."""
+    producer = NodeDir(0)
+    if producer.data.exists() and not args.force:
+        pg_start(producer)
+        if not is_chain_node(producer):
+            sys.exit(f"{producer.data.name} holds a database that is not a SQLChain node (the old schema?).\n"
+                     f"`./sqlchain.py local --force` replaces it (asks first); `./sqlchain.py stop` stops it.")
+    if not producer.data.exists() or args.force:
+        args.node, args.role, args.join, args.upstream, args.seeds = 0, "producer", None, None, None
+        cmd_init(args, 0, "producer")
+    for i in range(1, args.followers + 1):
+        nd = NodeDir(i)
+        if not nd.data.exists() or args.force:
+            args.join, args.key_file, args.key_index = None, None, None
+            args.upstream, args.seeds = producer.api_url, producer.api_url
+            cmd_init(args, i, "follower")
+    for nd in [producer] + [NodeDir(i) for i in range(1, args.followers + 1)]:
+        pg_start(nd)
+        daemon_start(nd)
+    if args.miner and not _alive(RUN / "miner.pid"):
+        out = open(RUN / "miner.log", "a")
+        p = subprocess.Popen([sys.executable, "-m", "sqlchaind", "miner", "--api", producer.api_url,
+                              "--key-index", str(MINER_KEY_INDEX), "--workers", str(args.workers)],
+                             cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        (RUN / "miner.pid").write_text(str(p.pid))
+        log(f"miner started (log: {RUN / 'miner.log'})")
+    print()
+    cmd_status(args)
+    print(f"\nTry: python -m sqlchaind wallet --api {NodeDir(min(1, args.followers)).api_url} "
+          f"--key-index 1 exec \"CREATE TABLE notes(body text)\"")
+
+
+def _alive(pid_file: Path) -> bool:
+    try:
+        os.kill(int(pid_file.read_text()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def cmd_psql(args) -> None:
+    nd = NodeDir(args.node)
+    os.execv(str(BIN / "psql"), [str(BIN / "psql"), nd.dsn(), *args.psql_args])
+
+
+def cmd_genesis(args) -> None:
+    """Write genesis/<name>.json for a new chain, with a fresh producer key unless one is given."""
+    from sqlchaind.keys import Key
+    out = GENESIS_DIR / f"{args.name}.json"
+    if out.exists() and not args.force:
+        sys.exit(f"{out} exists (--force to overwrite)")
+    with open(GENESIS_DIR / "local.json") as f:
+        base = json.load(f)
+    if args.producer_key_file and Path(args.producer_key_file).exists():
+        key = Key.from_hex(Path(args.producer_key_file).read_text().strip())
+    else:
+        key = Key.random()
+        path = Path(args.producer_key_file or RUN / f"{args.name}-producer.key")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(key.priv.hex() + "\n")
+        path.chmod(0o600)
+        log(f"new producer key in {path}: keep it secret and backed up", "WARN")
+    allocations = []
+    for a in args.alloc:
+        pub, _, credits = a.partition(":")
+        allocations.append({"pub": pub, "credits": int(credits)})
+    doc = {"timestamp": int(time.time() * 1000),
+           "config": {**base["config"], "producer_pub": key.pub.hex(),
+                      "initial_difficulty": args.difficulty},
+           "allocations": allocations}
+    out.write_text(json.dumps(doc, indent=2) + "\n")
+    log(f"wrote {out}", "OK")
+
+
+def cmd_test(args) -> None:
+    sys.exit(subprocess.call([sys.executable, "-m", "pytest", *args.pytest_args], cwd=ROOT))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("build", help="build PostgreSQL and the extensions")
+    p.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 4)
+    p.add_argument("--extensions-only", action="store_true")
+    p.add_argument("--reconfigure", action="store_true")
+    p.add_argument("--no-readline", action="store_true", help="if libreadline-dev is missing")
+    p.add_argument("--with-python", action="store_true", help="also build PL/Python")
+
+    def init_args(p, single=True):
+        if single:
+            p.add_argument("-n", "--node", type=int, default=0)
+            p.add_argument("--role", choices=["producer", "follower"], default="producer")
+        p.add_argument("--genesis", help="genesis file (default genesis/local.json)")
+        p.add_argument("--join", metavar="URL", help="follow this node's chain (fetches its genesis)")
+        p.add_argument("--upstream", metavar="URL", help="follower: where to sync from and send transactions")
+        p.add_argument("--seeds", help="comma-separated peer URLs")
+        p.add_argument("--key-file", help="node key (hex private key)")
+        p.add_argument("--key-index", type=int, help="node key from the development mnemonic")
+        p.add_argument("--free-reads", action=argparse.BooleanOptionalAction, default=True)
+        p.add_argument("--keep-blocks", type=int, help="prune transaction bodies older than this")
+        p.add_argument("--force", action="store_true", help="delete an existing node first")
+        p.add_argument("--yes", "-y", action="store_true", help="do not ask before deleting")
+
+    init_args(sub.add_parser("init", help="create a node"))
+    p = sub.add_parser("local", help="init and start a local network")
+    init_args(p, single=False)
+    p.add_argument("--followers", type=int, default=1)
+    p.add_argument("--miner", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--workers", type=int, default=1, help="miner processes")
+
+    for name in ("start", "stop"):
+        p = sub.add_parser(name, help=f"{name} PostgreSQL and the node daemon")
+        p.add_argument("-n", "--node", type=int, default=0)
+        p.add_argument("--all", action="store_true")
+        if name == "start":
+            p.add_argument("--no-daemon", action="store_true", help="PostgreSQL only")
+    sub.add_parser("status", help="all nodes")
+    p = sub.add_parser("psql", help="psql as root on a node")
+    p.add_argument("-n", "--node", type=int, default=0)
+    p.add_argument("psql_args", nargs=argparse.REMAINDER)
+    p = sub.add_parser("wipe", help="delete a node")
+    p.add_argument("-n", "--node", type=int, required=True)
+    p.add_argument("--yes", "-y", action="store_true")
+    p = sub.add_parser("genesis", help="create a genesis file for a new chain")
+    p.add_argument("--name", required=True)
+    p.add_argument("--producer-key-file", help="existing key, or where to write a new one")
+    p.add_argument("--alloc", action="append", default=[], metavar="PUB:CREDITS")
+    p.add_argument("--difficulty", type=int, default=20, help="initial difficulty (bits)")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("test", help="run the test suite")
+    p.add_argument("pytest_args", nargs=argparse.REMAINDER)
+
+    args = ap.parse_args()
+    if args.cmd not in ("build", "test", "genesis") and not (BIN / "pg_ctl").exists():
+        sys.exit("PostgreSQL is not built yet: ./sqlchain.py build")
+    try:
+        {"build": cmd_build, "init": cmd_init, "local": cmd_local, "start": cmd_start, "stop": cmd_stop,
+         "status": cmd_status, "psql": cmd_psql, "genesis": cmd_genesis, "test": cmd_test,
+         "wipe": lambda a: wipe(NodeDir(a.node), a.yes)}[args.cmd](args)
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"command failed ({e.returncode}): {' '.join(map(str, e.cmd))}\n{e.stderr or ''}")
     except KeyboardInterrupt:
-        print("\n\nInterrupted by user")
-        sys.exit(1)
-    except Exception as e:
-        print(f"\n[ERROR] {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+        sys.exit(130)
+
 
 if __name__ == "__main__":
     main()

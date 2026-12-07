@@ -1,0 +1,42 @@
+{
+  "timestamp": 1796601600000,
+  "config": {
+    "block_reward": 1000000000000,
+    "producer_share_bp": 100,
+    "block_rate_ms": 10000,
+    "initial_difficulty": 16,
+    "min_difficulty": 8,
+    "max_difficulty": 40,
+    "retarget_window": 10,
+    "min_fee_exec": 1000,
+    "min_fee_query": 100,
+    "min_fee_transfer": 100,
+    "fee_per_byte": 1,
+    "rent_per_kib_block": 10,
+    "account_overhead_bytes": 256,
+    "object_overhead_bytes": 256,
+    "tx_timeout_ms": 2000,
+    "max_payload_bytes": 65536,
+    "max_result_rows": 1000,
+    "query_window": 100,
+    "producer_pub": "037beb1d74de217448a6e66425b9167831b0a9d939191bc1a77825071bd0eb073f"
+  },
+  "allocations": [
+    {
+      "pub": "038afe8842014a78d3ac81d19d5a54fc6b4a7a893551598eb5bccd69b4936a476f",
+      "credits": 1000000000000
+    },
+    {
+      "pub": "02e4506ec543fe6dd6c59b074a982f583574f9be4eed74c2386377b65fa716e663",
+      "credits": 1000000000000
+    },
+    {
+      "pub": "029607cdaeef6635f1e09f29561d9349191d7952e1f9fc52dc13c65396e81641e7",
+      "credits": 1000000000000
+    },
+    {
+      "pub": "0259f0eebcfc734220e4d12924fc6af79065dd243f68e0fae3347480d972bb0efe",
+      "credits": 1000000000000
+    }
+  ]
+}
