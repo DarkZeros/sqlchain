@@ -16,6 +16,7 @@ import argparse
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 
@@ -142,12 +143,17 @@ def main(argv=None) -> None:
         from .miner import Miner
         pub = bytes.fromhex(args.pub) if args.pub else load_key(args).pub
         logging.info("mining for %s with %d workers at %s", pub.hex(), args.workers, args.api)
+        signal.signal(signal.SIGTERM, _interrupt)      # stop the workers too (`sqlchain.py stop`)
         try:
             Miner(Client(args.api), pub, workers=args.workers).run(args.blocks)
         except KeyboardInterrupt:
             pass
     else:
         wallet(args)
+
+
+def _interrupt(*_) -> None:
+    raise KeyboardInterrupt
 
 
 def wallet(args) -> None:
