@@ -1,0 +1,121 @@
+{
+  "format": "SQLCHAIN client vectors v1",
+  "chain_id": "8d6abfbe8b3f3d3fbd8749d777d27f6f47c59c29ca8ba3ee57fcdd8acc353819",
+  "signer_priv": "94d7ae0d70b190c618ed3b7880796bb81d1aace823a620b0ba99ddc08b7d709e",
+  "signer_pub": "038afe8842014a78d3ac81d19d5a54fc6b4a7a893551598eb5bccd69b4936a476f",
+  "mnemonics": [
+    {
+      "entropy": "00000000000000000000000000000000",
+      "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    },
+    {
+      "entropy": "000102030405060708090a0b0c0d0e0f",
+      "mnemonic": "abandon amount liar amount expire adjust cage candy arch gather drum buyer"
+    },
+    {
+      "entropy": "39723e826bbe1aec259bdfa8ff565051",
+      "mnemonic": "defense music party student ticket invite nose know pottery wide neglect permit"
+    }
+  ],
+  "keys": [
+    {
+      "mnemonic": "remember always you liberty human group will win over abuse govern virus",
+      "index": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "priv": "192aa569ced6e6c63c78440b6cc328341039dfcf39df1e61d5bbc2ffde848b2e",
+      "pub": "037beb1d74de217448a6e66425b9167831b0a9d939191bc1a77825071bd0eb073f"
+    },
+    {
+      "mnemonic": "remember always you liberty human group will win over abuse govern virus",
+      "index": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "priv": "94d7ae0d70b190c618ed3b7880796bb81d1aace823a620b0ba99ddc08b7d709e",
+      "pub": "038afe8842014a78d3ac81d19d5a54fc6b4a7a893551598eb5bccd69b4936a476f"
+    },
+    {
+      "mnemonic": "remember always you liberty human group will win over abuse govern virus",
+      "index": 6,
+      "path": "m/44'/60'/0'/0/6",
+      "priv": "806f4f696a97ce0d8f693cb58325538b82b0150ccea1d9722353864e6b7886d6",
+      "pub": "03b8c03691822464a47a8a930a9752be551593ee9a7ca0b6b5ba30c7f084bf508f"
+    },
+    {
+      "mnemonic": "defense music party student ticket invite nose know pottery wide neglect permit",
+      "index": 0,
+      "path": "m/44'/60'/0'/0/0",
+      "priv": "9923b93f94b21f9abcae34130f8e0abe2e2cfd72f93dffed64860ec8bbf33a74",
+      "pub": "0225c762bcf2bec5fdc288a2d595a1319e90c9441aee7a2abb24462ea7b4e57d02"
+    },
+    {
+      "mnemonic": "defense music party student ticket invite nose know pottery wide neglect permit",
+      "index": 1,
+      "path": "m/44'/60'/0'/0/1",
+      "priv": "dd5f37958a5a145c5d2f3e9fff4733902b1066bf6869fc79e06f283856916596",
+      "pub": "024c89dd4072f76bc9f8207d72a9e790fedbf0e10b4a3f0d9957258985d8e2a82a"
+    },
+    {
+      "mnemonic": "defense music party student ticket invite nose know pottery wide neglect permit",
+      "index": 6,
+      "path": "m/44'/60'/0'/0/6",
+      "priv": "a0674293a17e44c5e9b012a0b2635e2d84e2225e31cf90b8037879b03650562e",
+      "pub": "03c8a63f53929a76782f1e64f60eb266be7ff1265899c15894776faee82cc64426"
+    }
+  ],
+  "transactions": [
+    {
+      "tx": {
+        "kind": "exec",
+        "acc_id": 2,
+        "nonce": 7,
+        "fee": 1036,
+        "ref_height": 0,
+        "payload": "CREATE TABLE notes(body text)",
+        "signature": "25cbf058e88663017e2ba85f4d8ce89e902984ce298b671e54abe72624be00a9343364011c4b26c35f5ff04b52c3901d6334e0f8d165a5e675ab96943882eb61"
+      },
+      "message": "53514c434841494e2f74782f76318d6abfbe8b3f3d3fbd8749d777d27f6f47c59c29ca8ba3ee57fcdd8acc3538190100000000000000020000000000000007000000000000040c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b1641723dd542ef88916f5206a19e6012b579fd9ccf47bf07eed356a4ae1945e",
+      "tx_hash": "8e4f1883acc1c8b6322ca1cd5f72552f121d7987ed5889199f25b7c6a7dbc716"
+    },
+    {
+      "tx": {
+        "kind": "query",
+        "acc_id": 2,
+        "nonce": 123456789,
+        "fee": 140,
+        "ref_height": 42,
+        "payload": "SELECT * FROM notes",
+        "fee_to": "038afe8842014a78d3ac81d19d5a54fc6b4a7a893551598eb5bccd69b4936a476f",
+        "signature": "fb27b7d9ce06d08fc396cb483b52b91a277ed279b70be6fe76b2d0606bc494527785be02df9e5ead5bd636e3b2eaeb0c786392aa9d350019e319cadbd172cbc6"
+      },
+      "message": "53514c434841494e2f74782f76318d6abfbe8b3f3d3fbd8749d777d27f6f47c59c29ca8ba3ee57fcdd8acc35381902000000000000000200000000075bcd15000000000000008c000000000000002a038afe8842014a78d3ac81d19d5a54fc6b4a7a893551598eb5bccd69b4936a476f00000000000000000000000000000000000000000000000000000000000000000000000000000000006415b5308cb626a14ce2ebaf6349b67b8a00c154d31ec3c2244294ccbab1234b",
+      "tx_hash": "31093569d7764006d66715caa76193f85f2298a7ab2e862c8ab0508929df4cf0"
+    },
+    {
+      "tx": {
+        "kind": "transfer",
+        "acc_id": 2,
+        "nonce": 8,
+        "fee": 100,
+        "ref_height": 0,
+        "payload": "",
+        "to_pub": "02e4506ec543fe6dd6c59b074a982f583574f9be4eed74c2386377b65fa716e663",
+        "amount": 5000000,
+        "signature": "416a3ea9871c200c79632f83de94b558acef6c5120d610ca34e12a81c2fa5956193e4d13c2fe9259748c532411836b3f8638ffe584bef2923e53cb3efa5b0882"
+      },
+      "message": "53514c434841494e2f74782f76318d6abfbe8b3f3d3fbd8749d777d27f6f47c59c29ca8ba3ee57fcdd8acc35381903000000000000000200000000000000080000000000000064000000000000000000000000000000000000000000000000000000000000000000000000000000000002e4506ec543fe6dd6c59b074a982f583574f9be4eed74c2386377b65fa716e66300000000004c4b40e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "tx_hash": "7a546bb1e24831132d96fd1d9aeb67593c807e441028b6a5020c14213e52c00a"
+    },
+    {
+      "tx": {
+        "kind": "exec",
+        "acc_id": 2,
+        "nonce": 9,
+        "fee": 1100,
+        "ref_height": 0,
+        "payload": "SELECT schema_1.send('\\x0102'::bytea) -- ¡ünïcödé!",
+        "signature": "00549cd4af4c2152992a431aa53a2cf789c008e2ff850213e6523a22690978fe1fcd5b78044fbf9b1f26d92e79f6830dfd2cad1f0c2fe55f90b6c7c2ac4ac3b0"
+      },
+      "message": "53514c434841494e2f74782f76318d6abfbe8b3f3d3fbd8749d777d27f6f47c59c29ca8ba3ee57fcdd8acc3538190100000000000000020000000000000009000000000000044c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cd62dec98d3995013d272f0964941fe1705250a3c8f20d78c2f456bd98d0a9af",
+      "tx_hash": "0696bb4f8359dfc07f6069109d49265599fa59d76a7158c488305f4d347d6aee"
+    }
+  ]
+}
