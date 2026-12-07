@@ -81,6 +81,26 @@ class Tx:
                    amount=int(d.get("amount") or 0), signature=unhex(d.get("signature")))
 
 
+def entry_hash(seq: int, ts: int, tx_hash: bytes, ok: bool, fee_acc: int | None) -> bytes:
+    """Hash of one log entry, as sqlchain.entry_hash() computes it."""
+    return sha256(b"SQLCHAIN/entry/v1" + i64(seq) + i64(ts) + tx_hash + bytes([1 if ok else 0])
+                  + i64(fee_acc or 0))
+
+
+def tx_root(entry_hashes: list[bytes]) -> bytes:
+    """The block's running hash over its entries, starting from 32 zero bytes."""
+    root = bytes(32)
+    for h in entry_hashes:
+        root = sha256(root + h)
+    return root
+
+
+def block_hash(height: int, prev_hash: bytes, tx_root_: bytes, ts: int, difficulty: int) -> bytes:
+    """Header hash, as sqlchain.block_hash() computes it."""
+    return sha256(b"SQLCHAIN/block/v1" + i64(height) + prev_hash + tx_root_ + i64(ts)
+                  + struct.pack(">i", difficulty))
+
+
 def pow_hash(block_hash: bytes, ledger_hash: bytes, miner_pub: bytes, nonce: int) -> bytes:
     """Proof of work, as sqlchain.pow_hash() computes it."""
     return sha256(block_hash + ledger_hash + miner_pub + i64(nonce))
