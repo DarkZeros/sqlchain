@@ -190,7 +190,21 @@ def create_app(node: Node) -> FastAPI:
     @app.get("/account/{ref}")
     def account(ref: str):
         """An account by id or public key (hex), with what it can spend now and the next nonce
-        to use (counting transactions waiting in this node's pool)."""
+        to use (counting transactions waiting in this node's pool). A follower answers with its
+        upstream's view, which is ahead of its own; from its own only if the upstream is down."""
+        if node.role == "follower" and (up := node.upstream()):
+            try:
+                r = node.http.get(f"{up}/account/{ref}", timeout=5)
+                if r.status_code in (200, 404):
+                    body = r.json()
+                    if r.status_code == 200:
+                        pooled = chain.value("SELECT max(nonce) FROM node.mempool WHERE acc_id = %s "
+                                             "AND kind <> 'query'", body["id"]) or 0
+                        body["next_nonce"] = max(body["next_nonce"], pooled + 1)
+                        body["source"] = "upstream"
+                    return JSONResponse(body, status_code=r.status_code)
+            except (httpx.HTTPError, ValueError, KeyError):
+                pass
         if ref.isdigit():
             rows = chain.rows("SELECT * FROM sqlchain.ledger WHERE id = %s", int(ref))
         else:
@@ -203,6 +217,7 @@ def create_app(node: Node) -> FastAPI:
                              a["id"]) or 0
         a["spendable"] = max(0, a["credits"] - max(0, h - 1 - a["rent_paid_height"]) * a["rent_per_block"])
         a["next_nonce"] = max(a["nonce"], pooled) + 1
+        a["source"] = "local"
         return to_json(a)
 
     @app.post("/tx")

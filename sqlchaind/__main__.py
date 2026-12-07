@@ -128,7 +128,7 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    if args.cmd != "wallet":
+    if not args.verbose:
         logging.getLogger("httpx").setLevel(logging.WARNING)
 
     if args.cmd in ("api", "node"):
