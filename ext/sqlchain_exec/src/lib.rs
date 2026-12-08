@@ -24,11 +24,14 @@
 //!   `now_ms`, the timestamp recorded in the transaction log;
 //! * when `read_only` is false, a parse-analysis hook rejects values that differ between nodes:
 //!   system columns (`xmin`, `ctid`, …), OID, xid and LSN typed values (also inside domains,
-//!   arrays, ranges and composite types), `session_user` and `current_catalog`, collations other
-//!   than C, POSIX and the builtin provider's, and `EXPLAIN`. Volatile functions (`random()`,
-//!   `clock_timestamp()`, …) are revoked in SQL;
+//!   arrays, ranges and composite types) and stored expressions, `session_user` and
+//!   `current_catalog`, collations other than C, POSIX and the builtin provider's, and `EXPLAIN`.
+//!   Volatile functions (`random()`, `clock_timestamp()`, …), floating-point maths from the
+//!   machine's maths library, and the hashes and binary forms of values that hold OIDs are
+//!   revoked in SQL;
 //! * the same rules apply to the expressions that DDL stores or evaluates: defaults, constraints,
-//!   index expressions, policies, `ALTER … USING`, partition bounds, … (`ddl.rs`).
+//!   index expressions, policies, `ALTER … USING`, partition bounds, … (`ddl.rs`); hash partition
+//!   keys may not hold enums.
 //!
 //! On error the error propagates. The caller is expected to run `run()` inside a subtransaction
 //! (a PL/pgSQL `BEGIN … EXCEPTION` block): aborting it restores the user id, the security context
@@ -198,6 +201,8 @@ fn forbidden_type(t: pg_sys::Oid) -> bool {
         pg_sys::PG_LSNOID,
         pg_sys::TXID_SNAPSHOTOID,
         pg_sys::PG_SNAPSHOTOID,
+        // Stored expressions (pg_attrdef.adbin, pg_class.relpartbound…), which name objects by OID.
+        pg_sys::PG_NODE_TREEOID,
     ]
     .contains(&t)
 }
@@ -213,10 +218,16 @@ fn is_sequence_function(f: pg_sys::Oid) -> bool {
     .any(|&o| pg_sys::Oid::from(o) == f)
 }
 
-/// Can a value of type `t` hold node-local values: is it one of `forbidden_type`, or does one hide
-/// in it, as the base type of a domain, the element of an array, the subtype of a range or
-/// multirange, or an attribute of a composite type?
-unsafe fn holds_node_local(t: pg_sys::Oid, depth: u32) -> bool {
+/// Types whose hash is node-local: an enum value is the OID of its label, an aclitem holds role
+/// OIDs. (Their text forms, the label and role names, are the same on every node.)
+unsafe fn hashes_node_local(t: pg_sys::Oid) -> bool {
+    t == pg_sys::ACLITEMOID || pg_sys::get_typtype(t) as u8 == b'e'
+}
+
+/// Does a value of type `t` hold a value of a type for which `kind` is true: is `t` such a type,
+/// or does one hide in it, as the base type of a domain, the element of an array, the subtype of
+/// a range or multirange, or an attribute of a composite type?
+unsafe fn type_holds(t: pg_sys::Oid, kind: unsafe fn(pg_sys::Oid) -> bool, depth: u32) -> bool {
     if t == pg_sys::InvalidOid {
         return false;
     }
@@ -224,21 +235,31 @@ unsafe fn holds_node_local(t: pg_sys::Oid, depth: u32) -> bool {
         return true; // deeper than any type made by hand: refuse rather than follow
     }
     let base = pg_sys::getBaseType(t);
-    if forbidden_type(base) {
+    if kind(base) {
         return true;
     }
     let elem = pg_sys::get_element_type(base);
     if elem != pg_sys::InvalidOid {
-        return holds_node_local(elem, depth + 1);
+        return type_holds(elem, kind, depth + 1);
     }
     match pg_sys::get_typtype(base) as u8 {
-        b'r' => holds_node_local(pg_sys::get_range_subtype(base), depth + 1),
-        b'm' => holds_node_local(pg_sys::get_multirange_range(base), depth + 1),
+        b'r' => type_holds(pg_sys::get_range_subtype(base), kind, depth + 1),
+        b'm' => type_holds(pg_sys::get_multirange_range(base), kind, depth + 1),
         b'c' => pgrx::PgTupleDesc::for_composite_type_by_oid(base).is_some_and(|desc| {
-            desc.iter().any(|a| !a.attisdropped && holds_node_local(a.atttypid, depth + 1))
+            desc.iter().any(|a| !a.attisdropped && type_holds(a.atttypid, kind, depth + 1))
         }),
         _ => false,
     }
+}
+
+/// Can a value of type `t` hold node-local values (`forbidden_type`)?
+unsafe fn holds_node_local(t: pg_sys::Oid) -> bool {
+    type_holds(t, forbidden_type, 0)
+}
+
+/// Does the hash of a value of type `t` depend on the node (`hashes_node_local`)?
+pub(crate) unsafe fn hash_is_node_local(t: pg_sys::Oid) -> bool {
+    type_holds(t, hashes_node_local, 0)
 }
 
 /// `sqlchain_exec.holds_node_local(type)`, for the DDL guard: columns of such a type are refused,
@@ -246,11 +267,11 @@ unsafe fn holds_node_local(t: pg_sys::Oid, depth: u32) -> bool {
 /// in `ALTER … USING`, a PL/pgSQL assignment).
 #[pg_extern(stable, parallel_safe, name = "holds_node_local")]
 fn holds_node_local_sql(t: pg_sys::Oid) -> bool {
-    unsafe { holds_node_local(t, 0) }
+    unsafe { holds_node_local(t) }
 }
 
 unsafe fn check_type(t: pg_sys::Oid) {
-    if holds_node_local(t, 0) {
+    if holds_node_local(t) {
         let name = cstring(pg_sys::format_type_be(pg_sys::getBaseType(t)));
         error!(
             "values of type {} are not allowed in transactions: they differ between nodes",

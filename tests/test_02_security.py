@@ -270,11 +270,41 @@ OID = "'t'::regclass::oid::bigint"
     ("SELECT current_setting('port')", "permission denied"),
     ("SELECT version()", "permission denied"),
     ("SELECT pg_relation_size('t')", None),
+    ("SELECT pg_column_size(x) FROM t", "permission denied"),
     ("SELECT pg_advisory_lock(1)", "permission denied"),
     ("SELECT count(*) FROM pg_stat_activity", "permission denied"),
     ("SELECT count(*) FROM pg_settings", "permission denied"),
     ("SELECT count(*) FROM pg_database", "permission denied"),
     ("SELECT relpages FROM pg_class", "permission denied"),
+    ("SELECT attoptions FROM pg_attribute", "permission denied"),   # column versions: WAL positions
+    ("SELECT adbin::text FROM pg_attrdef", "pg_node_tree"),        # stored expressions name OIDs
+    ("SELECT relpartbound FROM pg_class", "pg_node_tree"),
+    # Floating-point maths from the machine's maths library (numeric has exact versions).
+    ("SELECT exp(1)", "permission denied"),
+    ("SELECT ln(2.0::float8)", "permission denied"),
+    ("SELECT log(100::float8)", "permission denied"),
+    ("SELECT power(2, 10)", "permission denied"),
+    ("SELECT 2 ^ 10", "permission denied"),
+    ("SELECT ||/ 27::float8", "permission denied"),
+    ("SELECT sin(1), atan2d(1, 2)", "permission denied"),
+    ("SELECT erf(0.5)", "permission denied"),
+    ("SELECT ts_rank(to_tsvector('a b'), to_tsquery('a'))", "permission denied"),
+    ("SELECT polygon(circle '<(0,0),1>')", "permission denied"),
+    # Values that hold OIDs: their hashes and binary forms.
+    ("CREATE TYPE e AS ENUM ('a'); SELECT hashenum('a'::e)", "permission denied"),
+    ("CREATE TYPE e AS ENUM ('a'); SELECT hash_array(ARRAY['a'::e])", "permission denied"),
+    ("CREATE TYPE e AS ENUM ('a'); SELECT array_send(ARRAY['a'::e])", "permission denied"),
+    ("CREATE TYPE w AS (n int); SELECT record_send(ROW(1)::w)", "permission denied"),
+    ("SELECT hash_aclitem(relacl[1]) FROM pg_class WHERE relacl IS NOT NULL", "permission denied"),
+    ("CREATE TYPE e AS ENUM ('a'); CREATE TABLE p(x e) PARTITION BY HASH (x)", "hash partitioning"),
+    ("CREATE TYPE e AS ENUM ('a'); CREATE DOMAIN d AS e;"
+     "CREATE TABLE p(n int, x d[]) PARTITION BY HASH (n, x)", "hash partitioning"),
+    ("CREATE TYPE e AS ENUM ('a'); CREATE TYPE w AS (x e);"
+     "CREATE TABLE p(n int) PARTITION BY HASH ((ROW(CASE WHEN n > 0 THEN 'a'::e END)::w))",
+     "hash partitioning"),
+    ("CREATE TABLE p(a aclitem) PARTITION BY HASH (a)", "hash partitioning"),
+    ("CREATE TYPE e AS ENUM ('a'); CREATE TABLE p(n int, x e) PARTITION BY LIST (n);"
+     "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1) PARTITION BY HASH (x)", "hash partitioning"),
     ("CREATE UNLOGGED TABLE u(x int)", "unlogged"),
     ("CREATE SEQUENCE s CACHE 10", "CACHE 1"),
     ("CREATE TABLE u(id int GENERATED ALWAYS AS IDENTITY (CACHE 5))", "CACHE 1"),
@@ -383,6 +413,27 @@ def test_collations_must_sort_the_same_on_every_node(node, alice):
         f"CREATE TYPE r AS RANGE (subtype = text, collation = {coll})",
     ]:
         fails(alice, sql, "depend on the machine")
+
+
+def test_portable_maths_and_partitions_are_allowed(alice):
+    """numeric maths, float + - * / and sqrt (exact on every machine), and partitions whose keys
+    hash the same on every node, or that compare enums by their order."""
+    assert alice.rows(
+        "SELECT (power(2::numeric, 10))::text, (2::numeric ^ 3)::text, round(exp(1::numeric), 6)::text,"
+        " round(ln(10::numeric), 6)::text, sqrt(2::float8)::text, (0.1::float8 * 3)::text,"
+        " round(2.5::float8)::text, degrees(pi())::text") == [[
+            "1024.0000000000000", "8.0000000000000000", "2.718282", "2.302585",
+            "1.4142135623730951", "0.30000000000000004", "2", "180"]]
+    r = alice.exec(
+        "CREATE TYPE e AS ENUM ('a', 'b');"
+        "CREATE TABLE pl(x e) PARTITION BY LIST (x); CREATE TABLE pl_a PARTITION OF pl FOR VALUES IN ('a');"
+        "CREATE TABLE ph(n int, s text) PARTITION BY HASH (n, s);"
+        "CREATE TABLE ph0 PARTITION OF ph FOR VALUES WITH (MODULUS 2, REMAINDER 0);"
+        "CREATE TABLE ph1 PARTITION OF ph FOR VALUES WITH (MODULUS 2, REMAINDER 1);"
+        "INSERT INTO pl VALUES ('a'); INSERT INTO ph VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    assert r["status"] == "ok", r
+    assert alice.rows("SELECT (SELECT count(*) FROM ph0), (SELECT count(*) FROM ph1), "
+                      "(SELECT count(*) FROM pg_attribute WHERE attname = 'n')") == [[2, 1, 3]]
 
 
 def test_sequence_session_state_does_not_leak(node, alice):

@@ -23,7 +23,8 @@
 //! * **Evaluated but not stored** (`USING`, partition bounds): analysed here, as PostgreSQL will
 //!   analyse them, before the statement runs.
 //! * **Partition key expressions** are stored without a hook call. They are checked when
-//!   CREATE TABLE returns, before the table can hold a row.
+//!   CREATE TABLE returns, before the table can hold a row. So are the types of hash partition
+//!   keys: enums and aclitems hash differently on each node.
 //!
 //! Collations: only those that sort and compare the same on every machine are allowed
 //! (`portable_collation`).
@@ -394,5 +395,65 @@ unsafe fn check_after(stmt: *mut pg_sys::Node) {
             &[(1, pg_sys::F_OIDEQ, Datum::from(relid))],
             &[c"partexprs"],
         );
+        if (*(*create).partspec).strategy == pg_sys::PartitionStrategy::PARTITION_STRATEGY_HASH {
+            check_hash_partition_key(relid);
+        }
     }
+}
+
+/// Hash partitioning puts each row in the partition its key hashes to. A key that holds an enum
+/// or an aclitem hashes OIDs (`crate::hash_is_node_local`), which differ between nodes: each
+/// node would put the same row in another partition. The key is read from pg_partitioned_table
+/// as written (SnapshotSelf), like its expressions.
+unsafe fn check_hash_partition_key(relid: Oid) {
+    let catalog = Oid::from(PARTITIONED_RELATION_ID);
+    let rel = pg_sys::table_open(catalog, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    let mut skey: pg_sys::ScanKeyData = std::mem::zeroed();
+    pg_sys::ScanKeyInit(
+        &mut skey,
+        1,
+        pg_sys::BTEqualStrategyNumber as u16,
+        Oid::from(pg_sys::F_OIDEQ),
+        Datum::from(relid),
+    );
+    let scan = pg_sys::systable_beginscan(
+        rel,
+        Oid::from(PARTITIONED_RELID_INDEX_ID),
+        true,
+        &raw mut pg_sys::SnapshotSelfData,
+        1,
+        &mut skey,
+    );
+    let tup = pg_sys::systable_getnext(scan);
+    if !tup.is_null() {
+        let column = |name: &CStr| {
+            let mut isnull = false;
+            let attnum = pg_sys::get_attnum(catalog, name.as_ptr());
+            let d = pg_sys::heap_getattr(tup, attnum as i32, (*rel).rd_att, &mut isnull);
+            (!isnull).then_some(d)
+        };
+        // A key column's attribute number, or 0 for the next of the key expressions.
+        let attrs = column(c"partattrs").expect("partattrs").cast_mut_ptr::<pg_sys::int2vector>();
+        let exprs = column(c"partexprs").map_or(std::ptr::null_mut(), |d| {
+            pg_sys::stringToNode(pg_sys::text_to_cstring(d.cast_mut_ptr())).cast::<pg_sys::List>()
+        });
+        let exprs = PgList::<pg_sys::Node>::from_pg(exprs);
+        let mut exprs = exprs.iter_ptr();
+        for &attnum in (*attrs).values.as_slice((*attrs).dim1 as usize) {
+            let t = if attnum != 0 {
+                pg_sys::get_atttype(relid, attnum)
+            } else {
+                pg_sys::exprType(exprs.next().expect("partition key expression"))
+            };
+            if crate::hash_is_node_local(t) {
+                pgrx::error!(
+                    "hash partitioning by type {} is not allowed in transactions: its values hash to \
+                     different partitions on each node",
+                    crate::cstring(pg_sys::format_type_be(t))
+                );
+            }
+        }
+    }
+    pg_sys::systable_endscan(scan);
+    pg_sys::table_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
 }

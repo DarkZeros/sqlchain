@@ -28,6 +28,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -47,6 +49,10 @@ PG_PORT = int(os.environ.get("SQLCHAIN_PG_PORT_BASE", 5400))
 API_PORT = int(os.environ.get("SQLCHAIN_API_PORT_BASE", 8400))
 API_HOST = os.environ.get("SQLCHAIN_API_HOST", "127.0.0.1")
 MINER_KEY_INDEX = 6            # miner k of a local network: key 6 + k of the development mnemonic
+# No fused multiply-add: the compiler may otherwise turn a * b + c into one instruction where the
+# CPU has it (GCC does on ARM), which rounds once instead of twice, so float results would
+# differ between x86 and ARM nodes.
+PG_CFLAGS = "CFLAGS=-O2 -ffp-contract=off"
 
 sys.path.insert(0, str(ROOT))
 
@@ -172,17 +178,43 @@ def stop_pid(pid_file: Path) -> None:
 
 # commands -------------------------------------------------------------------------------------
 
+def source_version() -> str:
+    """The PostgreSQL release in postgres/."""
+    m = re.search(r"^PACKAGE_VERSION='([^']*)'", (POSTGRES_SRC / "configure").read_text(), re.M)
+    return m.group(1) if m else "?"
+
+
+def configured() -> tuple[str, list[str]] | None:
+    """The release postgres_build/ is configured for, and its configure options; None if it is not."""
+    if not (BUILD / "GNUmakefile").exists():
+        return None
+    status = BUILD / "config.status"
+    version = run([status, "--version"], capture=True, quiet=True).stdout.split("\n")[0].split()[-1]
+    return version, shlex.split(run([status, "--config"], capture=True, quiet=True).stdout)
+
+
 def cmd_build(args) -> None:
     if not (POSTGRES_SRC / "configure").exists():
         sys.exit("postgres/ is empty: git submodule update --init")
+    stale = False
     if not args.extensions_only:
         BUILD.mkdir(exist_ok=True)
-        if not (BUILD / "GNUmakefile").exists() or args.reconfigure:
-            flags = [f"--prefix={BUILD}", "--with-zlib", "--with-openssl"]
-            if args.no_readline:
-                flags.append("--without-readline")
-            if args.with_python:
-                flags.append("--with-python")
+        flags = [f"--prefix={BUILD}", "--with-zlib", "--with-openssl", PG_CFLAGS]
+        if args.no_readline:
+            flags.append("--without-readline")
+        if args.with_python:
+            flags.append("--with-python")
+        prev = configured()
+        # The build does not follow header dependencies: another release, or other compiler
+        # flags, needs every file compiled again. Unless --reconfigure, keep its other options.
+        stale = prev is not None and (prev[0] != source_version() or PG_CFLAGS not in prev[1])
+        if stale:
+            log(f"postgres_build/ is PostgreSQL {prev[0]} configured with {' '.join(prev[1])}; "
+                f"postgres/ is {source_version()}, to build with {PG_CFLAGS}: building again from clean")
+            if not args.reconfigure:
+                flags = [o for o in prev[1] if not o.startswith("CFLAGS=")] + [PG_CFLAGS]
+            run(["make", "distclean"], cwd=BUILD)
+        if prev is None or stale or args.reconfigure:
             run([POSTGRES_SRC / "configure", *flags], cwd=BUILD)
         run(["make", f"-j{args.jobs}"], cwd=BUILD)
         run(["make", "install"], cwd=BUILD)
@@ -195,6 +227,8 @@ def cmd_build(args) -> None:
     for ext in EXTENSIONS:
         if not (ext / "Cargo.toml").exists():
             sys.exit(f"{ext.relative_to(ROOT)} is missing (git submodule update --init?)")
+        if stale:   # pgrx makes its bindings again only when the path of pg_config changes
+            run(["cargo", "clean", "--release", "-p", "pgrx-pg-sys"], cwd=ext)
         run(["cargo", "pgrx", "install", "--release", "-c", pg_config], cwd=ext)
     log("build complete", "OK")
 

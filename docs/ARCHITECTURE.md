@@ -231,7 +231,8 @@ pgrx function that does the following:
   between nodes:
   - system columns (`xmin`, `ctid`, …);
   - OID, xid and LSN typed values, also inside domains, arrays, ranges and composite types
-    (except the regclass constant in `nextval('seq')`);
+    (except the regclass constant in `nextval('seq')`), and stored expressions (`pg_node_tree`,
+    such as `pg_attrdef.adbin`), which name objects by OID;
   - whole-row references to catalogs;
   - `session_user` and `current_catalog`;
   - collations other than `C`, `POSIX` and the builtin provider's (`ucs_basic`, `pg_c_utf8`,
@@ -251,7 +252,8 @@ pgrx function that does the following:
   - **Evaluated but not stored:** `ALTER COLUMN … TYPE … USING` and partition bounds. A utility
     hook analyses them before the statement runs, as Postgres will.
   - **Partition key expressions:** checked when `CREATE TABLE` returns, before the table can hold
-    a row.
+    a row. Hash partition keys may not hold enums or `aclitem`s: an enum value is the OID of its
+    label and an `aclitem` holds role OIDs, so each node would hash a row to another partition.
   - `CALL` arguments.
 
 The caller runs `run()` inside a PL/pgSQL `BEGIN … EXCEPTION` block. An error therefore rolls back the
@@ -261,8 +263,22 @@ Around it, in SQL (`db/90_permissions.sql`):
 - **Revoked from `PUBLIC`:**
   - volatile and node-local functions: `random()`, `clock_timestamp()`, `pg_sleep()`, advisory
     locks, large objects, `current_setting()`, `txid_current()`, relation sizes, statistics, …;
+  - stored column sizes (`pg_column_size()`): a large value is stored compressed, and the
+    compressed size of one that holds OIDs (an enum array, a row of an account's type)
+    differs between nodes;
+  - floating-point maths from the machine's maths library, whose last bits differ between
+    libraries, their versions and CPUs: `exp`, `ln`, `log`, `power` and `^`, `cbrt`,
+    trigonometry, `erf`, `gamma`, and `ts_rank` and `polygon(circle)`, which use it. `numeric`
+    has exact `exp`, `ln`, `log`, `power` and `sqrt` (`power(2::numeric, 10)`; with integer
+    arguments `power(2, 10)` picks the float version). `+ - * /` and `sqrt` on floats stay:
+    IEEE 754 makes them exact on every machine, and PostgreSQL is built with
+    `-ffp-contract=off` so that the compiler does not fuse them (§9);
+  - the hashes of values that hold OIDs (enums, `aclitem`, and the arrays, rows and ranges that
+    contain them), and the binary form of arrays and rows (`array_send`, `record_send`), which
+    names their types' OIDs;
   - catalog views that differ between nodes: `pg_settings`, `pg_stat_*`, `pg_roles`, …;
-  - the physical columns of `pg_class`.
+  - the physical columns of `pg_class`, and `pg_attribute.attoptions`, where PostgreSQL keeps
+    each column's version, a WAL position.
 - **DDL guards (event triggers):**
   - no `CREATE RULE`, schemas, extensions, publications, subscriptions or collations from
     account SQL;
@@ -486,7 +502,13 @@ Every node must compute exactly what the block's builder computed. Besides the s
   numbers rows as on every other node.
 - **Sequences** are replayed in order with `CACHE 1`, and session state is reset (§5).
 - **Same software and cluster settings on every node:**
-  - the same PostgreSQL build and extension versions;
+  - the same PostgreSQL release (the `postgres` submodule) and extension versions.
+    `sqlchain.apply_database_settings` refuses another release; a minor release changes results
+    too (time zone data, case mapping, bug fixes). `sqlchain.py build` compiles with
+    `-ffp-contract=off`: where the CPU can (ARM), compilers otherwise fuse `a * b + c` into one
+    instruction that rounds once, and float results would differ between x86 and ARM nodes. It
+    builds from clean when the release or these flags change, as the build does not track
+    header dependencies;
   - a cluster made with `initdb --no-locale -E UTF8` (collation and encoding change sort order and
     hashes). `sqlchain.apply_database_settings` refuses a database with another locale or
     encoding, and account SQL may only use collations that do not depend on the machine (§5);

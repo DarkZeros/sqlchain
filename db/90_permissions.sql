@@ -81,10 +81,41 @@ BEGIN
              'pg_relation_size', 'pg_total_relation_size', 'pg_table_size', 'pg_indexes_size',
              'pg_database_size', 'pg_tablespace_size', 'pg_relation_filenode',
              'pg_relation_filepath', 'pg_filenode_relation', 'pg_size_pretty_relation',
+             -- Stored sizes: PostgreSQL compresses large values, and the compressed size of a
+             -- value that holds OIDs (an enum array, a row of an account's type) differs too.
+             'pg_column_size', 'pg_column_compression',
              'lowrite', 'loread'])
            OR p.proname LIKE 'pg\_advisory%' OR p.proname LIKE 'pg\_try\_advisory%'
            OR p.proname LIKE 'lo\_%' OR p.proname LIKE 'pg\_stat\_%'
            OR p.proname LIKE 'pg\_%wal%' OR p.proname LIKE 'pg\_last\_%')
+  LOOP
+    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
+  END LOOP;
+
+  -- By the C function they run, so that every name of one goes (pow and power, ln and dlog1…).
+  FOR f IN
+    SELECT p.oid::regprocedure FROM pg_proc p
+     WHERE p.pronamespace = 'pg_catalog'::regnamespace
+       AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'internal')
+       AND p.prosrc = ANY (ARRAY[
+             -- Floating-point maths from the machine's maths library (libm), whose last bits
+             -- differ between libraries, their versions and CPUs: exp, ln, log, power (and ^),
+             -- cbrt (||/), trigonometry, erf, gamma; ts_rank and polygon(circle) use it inside.
+             -- numeric has exact exp, ln, log, power and sqrt. float8 keeps + - * / and sqrt,
+             -- which IEEE 754 makes exact on every machine (sqlchain.py builds PostgreSQL with
+             -- -ffp-contract=off, so the compiler does not fuse them into other operations).
+             'dexp', 'dlog1', 'dlog10', 'dpow', 'dcbrt', 'dsin', 'dcos', 'dtan', 'dcot',
+             'dasin', 'dacos', 'datan', 'datan2', 'dsind', 'dcosd', 'dtand', 'dcotd', 'dasind',
+             'dacosd', 'datand', 'datan2d', 'dsinh', 'dcosh', 'dtanh', 'dasinh', 'dacosh',
+             'datanh', 'derf', 'derfc', 'dgamma', 'dlgamma', 'circle_poly',
+             'ts_rank_tt', 'ts_rank_ttf', 'ts_rank_wtt', 'ts_rank_wttf',
+             'ts_rankcd_tt', 'ts_rankcd_ttf', 'ts_rankcd_wtt', 'ts_rankcd_wttf',
+             -- Values that hold OIDs: an enum value is the OID of its label, an aclitem holds
+             -- role OIDs, and the binary form of arrays and rows names their types' OIDs.
+             'hashenum', 'hashenumextended', 'hash_aclitem', 'hash_aclitem_extended',
+             'hash_array', 'hash_array_extended', 'hash_record', 'hash_record_extended',
+             'hash_range', 'hash_range_extended', 'hash_multirange', 'hash_multirange_extended',
+             'array_send', 'anyarray_send', 'record_send'])
   LOOP
     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
   END LOOP;
@@ -113,6 +144,15 @@ BEGIN
                          'relfrozenxid', 'relminmxid', 'relfilenode');
   REVOKE SELECT ON pg_catalog.pg_class FROM PUBLIC;
   EXECUTE format('GRANT SELECT (%s) ON pg_catalog.pg_class TO PUBLIC', cols);
+
+  -- pg_attribute without attoptions: PostgreSQL 18.7 keeps there each column's version
+  -- (pg_attver), a WAL position, which differs from node to node.
+  SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) INTO cols
+    FROM pg_attribute
+   WHERE attrelid = 'pg_catalog.pg_attribute'::regclass AND attnum > 0 AND NOT attisdropped
+     AND attname <> 'attoptions';
+  REVOKE SELECT ON pg_catalog.pg_attribute FROM PUBLIC;
+  EXECUTE format('GRANT SELECT (%s) ON pg_catalog.pg_attribute TO PUBLIC', cols);
 END
 $$;
 

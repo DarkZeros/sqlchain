@@ -34,6 +34,13 @@ $$;
 CREATE FUNCTION sqlchain.apply_database_settings() RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
+  -- Every node runs the PostgreSQL release in the postgres submodule: the same SQL can give
+  -- other results in another release, a minor one too (time zone data, case mapping, bug fixes).
+  -- Change this together with the submodule.
+  IF current_setting('server_version_num')::int <> 180007 THEN
+    RAISE EXCEPTION 'this node runs PostgreSQL %, the chain runs on 18.7: rebuild it (./sqlchain.py build)',
+      current_setting('server_version');
+  END IF;
   -- The default collation sorts and changes case the same on every machine only if it is C or
   -- POSIX (or the builtin provider's, which also keeps LC_COLLATE and LC_CTYPE at C), and
   -- hashes cover UTF-8 bytes.
