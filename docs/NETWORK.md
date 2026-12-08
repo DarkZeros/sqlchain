@@ -41,11 +41,11 @@ Every node runs PostgreSQL and `sqlchaind node` (API and network daemon), and ha
   entries, outcomes and state hash (§4.2).
 
 ```text
-block_hash   = sha256('SQLCHAIN/block/v2' ‖ int8 height ‖ prev_hash ‖ tx_root ‖ ledger_hash
-                      ‖ int8 ts ‖ int4 difficulty ‖ server_pub ‖ miner_pub)
+block_hash   = sha256('SQLCHAIN/block/v3' ‖ int8 height ‖ prev_hash ‖ tx_root ‖ ledger_hash
+                      ‖ int8 ts ‖ int8 difficulty ‖ server_pub ‖ miner_pub)
 server_sig   = ECDSA(server key, sha256('SQLCHAIN/seal/v2' ‖ block_hash))
-pow_hash     = sha256(block_hash ‖ int8 nonce)        valid if leading_zero_bits ≥ difficulty
-chain_work   = chain_work(parent) + 2^difficulty
+pow_hash     = sha256(block_hash ‖ int8 nonce)        valid if pow_hash × difficulty < 2^256
+chain_work   = chain_work(parent) + difficulty         (difficulty: expected hashes per block)
 ```
 
 `ledger_hash` is the state hash after the block: balances, nonces, rent and the content hash of
@@ -105,10 +105,13 @@ Every block a node hears of goes into `node.block_store` once its **header** che
 - the proof of work;
 - the server's signature;
 - the difficulty within the genesis limits;
-- `n_entries` equal to the number of entries.
+- `n_entries` equal to the number of entries;
+- a timestamp at most `max_future_ms` ahead of this node's clock. A block dated further ahead is
+  not stored and not marked invalid (SQ014): it is too early, and the sender or a pull offers it
+  again later.
 
 Once the parent is known: the height is the parent's + 1, and `chain_work` is the parent's plus
-2^difficulty. Until then the block is an **orphan** (`chain_work` NULL). It is linked when its parent
+the difficulty. Until then the block is an **orphan** (`chain_work` NULL). It is linked when its parent
 arrives, and the network daemon pulls when it has orphans.
 
 A block whose import fails is marked `invalid`, with the reason, and so are all its stored
@@ -120,7 +123,8 @@ descendants ("ancestor …"). Fork choice never tries them again.
 extend it. It changes nothing unless all of these hold (SQ011 otherwise):
 
 1. The header hashes, proof of work and signature (cheap checks first).
-2. The difficulty is what `next_difficulty` gives for this height and timestamp.
+2. The difficulty is what `next_difficulty` gives for this height; the timestamp is after the
+   parent's and at most `max_future_ms` ahead of this node's clock (SQ014 if it is further ahead).
 3. Replaying each entry gives the identical entry: outcome, fee receiver, sequence number and
    timestamp. Signatures, nonces, fees and credits are checked as when the block was built. An `exec`
    that failed there is run and thrown away. One that succeeded there must succeed here, with a
@@ -268,11 +272,11 @@ On another machine: `./sqlchain.py init --join http://host:8400 --public-url htt
   blocks. Fork choice resolves them, but each reorganisation copies a database and replays up to
   `confirmations` blocks. A public network needs a longer block time (30–60 s) or more
   `confirmations`.
-- **Difficulty adjustment** moves one bit at a time over `retarget_window` blocks, so the block
-  time overshoots when the hash rate changes.
-- **Timestamps are not checked against the clock**, only against the parent's. A builder can date
-  its blocks in the future, which lowers the difficulty by one bit per block. Nodes should refuse
-  blocks too far ahead of their clock, as Bitcoin does (2 hours there).
+- **Difficulty adjustment** happens every `retarget_blocks` blocks (60), by at most 4×, so the block
+  time lags behind a sudden change in hash rate until the next retarget.
+- **Timestamps depend on the nodes' clocks.** A block more than `max_future_ms` (60 s) ahead of a
+  node's clock waits (SQ014), so nodes need roughly synchronised clocks (NTP). Within that margin, and
+  backwards down to the parent's timestamp, a builder still chooses the timestamp.
 - **A slow transaction is everyone's cost.** Every node replays every `exec` with a 10× longer
   timeout. A transaction that takes almost `tx_timeout_ms` costs each node that much time per
   replay, and the fee does not scale with it.

@@ -183,12 +183,12 @@ class NetDaemon:
 
     def sync_from(self, url: str, their_height: int) -> int:
         """Store the peer's blocks after the last one in common (up to `batch` per round)."""
+        n = 0
         try:
             common = self.common_height(url, their_height)
             if common is None:
                 self.chain.execute("UPDATE node.peers SET failures = %s WHERE url = %s", BAD_PEER, url)
                 return 0
-            n = 0
             for h in range(common + 1, min(their_height, common + self.batch) + 1):
                 r = self.http.get(f"{url}/blocks/{h}")
                 if r.status_code != 200:
@@ -199,6 +199,9 @@ class NetDaemon:
                 n += bool(res.get("stored"))
             return n
         except ChainError as e:
+            if e.code == "SQ014":                   # dated ahead of our clock: try again later
+                log.warning("peer %s: %s", url, e.message)
+                return n
             if e.code != "SQ011":
                 raise
             log.error("peer %s sent a bad block: %s", url, e.message)

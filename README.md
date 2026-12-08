@@ -36,7 +36,7 @@ The block cycle:
    the transactions and adds the coinbase. It **seals** the block (rent, `ledger_hash`, header),
    rolls everything back, and **signs** the header with its key.
 3. The miner looks for a `nonce` with `sha256(block_hash ‖ nonce)` below the target
-   (`difficulty` leading zero bits), and submits it to that node.
+   (`2^256 / difficulty`: `difficulty` hashes on average), and submits it to that node.
 4. The node imports the mined block like any other and pushes it to its peers. Every node replays
    the block, seals it itself, and requires identical outcomes, hashes, signature and proof of work.
    The coinbase pays:
@@ -186,7 +186,7 @@ yet (see the limitations below), so prefer a reverse proxy with TLS in front of 
 | `GET /mining/template?miner_pub`, `POST /mining/submit` | for miners: a block built and signed by this node; its proof of work |
 | `POST /p2p/block`, `POST /p2p/tx`, `GET/POST /peers` | between nodes |
 
-Errors come back as `{"error": {"code", "message"}}`, with codes `SQ001`–`SQ013`
+Errors come back as `{"error": {"code", "message"}}`, with codes `SQ001`–`SQ014`
 ([docs/ARCHITECTURE.md §4.5](docs/ARCHITECTURE.md#45-errors)).
 
 ## Tests
@@ -245,7 +245,7 @@ The most important ones (the full list is in [TASKS.md](TASKS.md#known-limitatio
 - **Writes wait for a block**, and a block can still be undone by a reorganisation until it is 3
   blocks deep. Until then the answer is a dry run, and a transaction can still be dropped.
 - **Forks are costly.** With 10 s blocks, nodes often build competing blocks. Each reorganisation
-  copies the database and replays blocks. Block timestamps are not yet checked against the clock.
+  copies the database and replays blocks.
 - **No hardening for the internet yet.** There is no TLS, no rate limiting, and peer URLs are announced
   without authentication. Local PostgreSQL connections use `trust` authentication.
 - Sealing recomputes every account's size and content hash: O(state) per block. Each node replays

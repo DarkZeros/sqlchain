@@ -97,10 +97,10 @@ def tx_root(entry_hashes: list[bytes]) -> bytes:
 
 def block_hash(height: int, prev_hash: bytes, tx_root_: bytes, ledger_hash: bytes, ts: int,
                difficulty: int, server_pub: bytes, miner_pub: bytes) -> bytes:
-    """Header hash, as sqlchain.block_hash() computes it (v2: the state hash, the server that built
-    the block and the miner are part of it)."""
-    return sha256(b"SQLCHAIN/block/v2" + i64(height) + prev_hash + tx_root_ + ledger_hash + i64(ts)
-                  + struct.pack(">i", difficulty) + server_pub + miner_pub)
+    """Header hash, as sqlchain.block_hash() computes it (v3: the state hash, the server that built
+    the block and the miner are part of it; the difficulty is the expected number of hashes)."""
+    return sha256(b"SQLCHAIN/block/v3" + i64(height) + prev_hash + tx_root_ + ledger_hash + i64(ts)
+                  + i64(difficulty) + server_pub + miner_pub)
 
 
 def header_hash(h: dict) -> bytes:
@@ -121,14 +121,17 @@ def pow_hash(block_hash_: bytes, nonce: int) -> bytes:
 
 
 def block_work(difficulty: int) -> int:
-    """What a block adds to its chain's work (fork choice: the most work wins)."""
-    return 1 << difficulty
+    """What a block adds to its chain's work (fork choice: the most work wins): the expected
+    number of hashes, which is the difficulty."""
+    return difficulty
 
 
-def leading_zero_bits(h: bytes) -> int:
-    n = 0
-    for b in h:
-        if b:
-            return n + 8 - b.bit_length()
-        n += 8
-    return n
+def pow_target(difficulty: int) -> int:
+    """A proof of work is valid if pow_hash, as a 256-bit big-endian number, is below this:
+    2^256 / difficulty, rounded up (so that h < target exactly when h × difficulty < 2^256)."""
+    return -(-(1 << 256) // difficulty)
+
+
+def meets_difficulty(pw: bytes, difficulty: int) -> bool:
+    """As sqlchain.meets_difficulty(): on average `difficulty` hashes find one."""
+    return difficulty >= 1 and len(pw) == 32 and int.from_bytes(pw, "big") * difficulty < 1 << 256

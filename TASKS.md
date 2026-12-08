@@ -102,8 +102,9 @@ sqlchain.py          local tool: build, create nodes, run daemons
   back in the pool; interrupted swaps repaired.
 - [ ] T56 Fast sync from a snapshot (after pruning is in use).
 - [x] T57 Push of new tips, pull from peers with more work, `sync_error` and bad peers.
-- [ ] T58 Block timestamps against the clock (refuse blocks too far ahead), so that difficulty
-  cannot be lowered by dating blocks in the future.
+- [x] T58 Block timestamps against the clock: blocks more than `max_future_ms` ahead are refused
+  for now (SQ014), so that difficulty cannot be lowered by dating blocks in the future. Difficulty
+  is the expected number of hashes, retargeted Bitcoin-style every `retarget_blocks` blocks.
 - [ ] T59 Cheaper reorganisations: copy-on-write snapshots or an undo log, and `node.block_store`
   outside the copied database.
 
@@ -145,7 +146,7 @@ What v1 does not do, or does not protect against. Details are in the linked sect
   `confirmations` deep. The dry run is a forecast; a transaction can still be dropped (NETWORK.md §3).
 - **Paid queries are not checked**: the receipt proves payment, not the answer.
 - **Forks at a 10 s block time** are frequent with low difficulty, and each reorganisation copies
-  the database (NETWORK.md §9, T59). Block timestamps are not checked against the clock (T58).
+  the database (NETWORK.md §9, T59). Nodes need roughly synchronised clocks (`max_future_ms`).
 - **Slow transactions** cost every node up to 10× `tx_timeout_ms` per replay, at a flat fee.
 
 **Determinism**

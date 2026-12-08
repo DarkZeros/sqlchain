@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from sqlchaind.keys import Key  # noqa: E402
 from sqlchaind.db import ChainError  # noqa: E402  (.code: the SQLSTATE, SQ001…; .message)
-from sqlchaind.tx import (Tx, entry_hash, header_hash, leading_zero_bits, pow_hash,  # noqa: E402
+from sqlchaind.tx import (Tx, entry_hash, header_hash, meets_difficulty, pow_hash,  # noqa: E402
                           seal_message, tx_root)
 
 PG_BIN = Path(os.environ.get("SQLCHAIN_PG_BIN", ROOT / "postgres_build" / "bin"))
@@ -45,7 +45,8 @@ MINER = Key.from_mnemonic(index=6)
 
 TEST_CONFIG = dict(
     block_reward=10**12, server_fee_share_bp=5000, confirmations=3, block_rate_ms=10_000,
-    initial_difficulty=8, min_difficulty=8, max_difficulty=8, retarget_window=10,
+    initial_difficulty=256, min_difficulty=256, max_difficulty=256, retarget_blocks=60,
+    max_future_ms=2000,
     min_fee_exec=1000, min_fee_query=100, min_fee_transfer=100, fee_per_byte=1,
     rent_per_kib_block=10, account_overhead_bytes=256, object_overhead_bytes=256,
     tx_timeout_ms=1000, max_payload_bytes=65536, max_result_rows=1000, query_window=100,
@@ -225,7 +226,7 @@ def complete(template: dict, server: Key) -> dict:
     h = dict(template["header"])
     bh = bytes.fromhex(h["block_hash"])
     h["server_sig"] = server.sign(seal_message(bh)).hex()
-    h["nonce"] = next(n for n in range(1 << 40) if leading_zero_bits(pow_hash(bh, n)) >= h["difficulty"])
+    h["nonce"] = next(n for n in range(1 << 40) if meets_difficulty(pow_hash(bh, n), h["difficulty"]))
     h["pow_hash"] = pow_hash(bh, h["nonce"]).hex()
     return {**template, "header": h}
 

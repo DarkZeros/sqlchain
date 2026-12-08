@@ -26,6 +26,7 @@ HTTP_STATUS = {
     "SQ011": 422,  # invalid block
     "SQ012": 409,  # block does not extend the tip (stored for fork choice instead)
     "SQ013": 422,  # ran out of time where the block was built: not included
+    "SQ014": 422,  # block dated too far ahead of this node's clock: not stored, send it later
     "not_found": 404,
 }
 

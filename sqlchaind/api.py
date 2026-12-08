@@ -272,7 +272,7 @@ def create_app(node: Node) -> FastAPI:
     @app.get("/mining/template")
     def template(miner_pub: str = Query(...)):
         """A block header to mine, built from this node's pool and signed by it: find a nonce
-        with sha256(block_hash || nonce) below 2^(256 - difficulty). The coinbase pays the block
+        with sha256(block_hash || nonce) below 2^256 / difficulty. The coinbase pays the block
         reward to miner_pub. Poll it: a new block_hash means start over."""
         return node.template(unhex(miner_pub, "miner_pub", 33))
 

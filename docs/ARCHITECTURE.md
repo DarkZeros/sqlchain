@@ -168,6 +168,7 @@ Rejections are raised with SQLSTATE class `SQ`. The API maps each code to an HTT
 | SQ011 | invalid block: a header, outcome or state mismatch | 422 |
 | SQ012 | the block does not extend this node's tip (stored for fork choice) | 409 |
 | SQ013 | the transaction ran out of time when the block was built: not included | 422 |
+| SQ014 | the block is dated more than `max_future_ms` ahead of this node's clock: not stored, send it later | 422 |
 
 Also: `57014` (timeout) gives 408, a database that is unreachable gives 503, and other `42xxx` errors give 400.
 
@@ -298,19 +299,20 @@ that may apply later.
 3. Write the header:
 
 ```text
-block_hash  = sha256('SQLCHAIN/block/v2' ‖ int8(height) ‖ prev_hash ‖ tx_root ‖ ledger_hash
-                     ‖ int8(ts) ‖ int4(difficulty) ‖ server_pub ‖ miner_pub)
+block_hash  = sha256('SQLCHAIN/block/v3' ‖ int8(height) ‖ prev_hash ‖ tx_root ‖ ledger_hash
+                     ‖ int8(ts) ‖ int8(difficulty) ‖ server_pub ‖ miner_pub)
 ledger_hash = sha256 over the ledger rows in id order, each
               sha256(int8 id ‖ pub ‖ int8 credits ‖ int8 nonce ‖ int8 storage_bytes
                      ‖ int8 rent_per_block ‖ int8 rent_paid_height ‖ state_hash)
 prev_hash   = pow_hash of the previous block (zeros for block 0)
-chain_work  = chain_work of the previous block + 2^difficulty
+chain_work  = chain_work of the previous block + difficulty
 ```
 
 `state_hash` covers each account's tables (rows in text form, sorted bytewise) and functions. The
 `ledger_hash` is therefore the **state hash** of the database after the block: it commits to all
 account data, not just balances. The block's timestamp must be after the previous block's and not
-before its last entry.
+before its last entry, and at most `max_future_ms` ahead of the importing node's clock (SQ014: not
+invalid, only too early; the block is accepted once the clock has caught up).
 
 ### 7.3 Server signature
 
@@ -329,16 +331,31 @@ coinbase pays that node its share of the fees (§7.5).
 
 ```text
 pow_hash = sha256(block_hash ‖ int8(nonce))
-valid    = leading_zero_bits(pow_hash) ≥ difficulty
+valid    = pow_hash × difficulty < 2^256      (pow_hash as a 256-bit big-endian number)
 ```
+
+`difficulty` is the expected number of hashes per block, and also what the block adds to
+`chain_work`.
 
 `pow_hash` is also the block's id. `sqlchaind/miner.py` searches inline or with several processes.
 `miner.py` at the root is the original standalone miner, and does not know this header.
 
-`sqlchain.next_difficulty` looks at the average block time over the last `retarget_window` blocks:
-- faster than ⅔ of `block_rate_ms`: one bit more;
-- slower than 3⁄2 of it: one bit less;
+`sqlchain.next_difficulty` retargets as Bitcoin does. The difficulty stays the same for
+`retarget_blocks` blocks; at every multiple of `retarget_blocks` it is scaled by how long the last
+`retarget_blocks` blocks took against `block_rate_ms` each:
+
+```text
+new = old × (N × block_rate_ms) / (ts(h−1) − ts(h−1−N))      N = retarget_blocks
+```
+
+- at most 4× up or down per retarget;
+- integer arithmetic only, so every node gets the same number;
+- block 0 (dated by the genesis document) is left out of the first span;
 - the result stays within `[min_difficulty, max_difficulty]`.
+
+Because the span comes from block timestamps, a builder could lower the difficulty by dating
+blocks in the future. Nodes refuse blocks more than `max_future_ms` ahead of their clock (SQ014),
+as Bitcoin does (2 hours there), and every timestamp must be after its parent's.
 
 Importing nodes recompute the difficulty and refuse a block that does not match. Fork choice
 follows the branch with the most `chain_work` (NETWORK.md §4.3).
@@ -360,8 +377,9 @@ A genesis document holds a timestamp, the consensus `config` (all keys required)
 ```json
 {"timestamp": 1796601600000,
  "config": {"block_reward": 1000000000000, "server_fee_share_bp": 5000, "confirmations": 3,
-            "block_rate_ms": 10000, "initial_difficulty": 16, "min_difficulty": 8, "max_difficulty": 40,
-            "retarget_window": 10, "min_fee_exec": 1000, "min_fee_query": 100, "min_fee_transfer": 100,
+            "block_rate_ms": 10000, "initial_difficulty": 4194304, "min_difficulty": 65536,
+            "max_difficulty": 2305843009213693952, "retarget_blocks": 60, "max_future_ms": 60000,
+            "min_fee_exec": 1000, "min_fee_query": 100, "min_fee_transfer": 100,
             "fee_per_byte": 1, "rent_per_kib_block": 10, "account_overhead_bytes": 256,
             "object_overhead_bytes": 256, "tx_timeout_ms": 2000, "max_payload_bytes": 65536,
             "max_result_rows": 1000, "query_window": 100},

@@ -4,10 +4,10 @@ import time
 
 import pytest
 
-from conftest import (ALICE, CAROL, MINER, SERVER, SERVER2, TEST_CONFIG, ChainError, Wallet, genesis,
-                      reseal)
+from conftest import (ALICE, CAROL, GENESIS_TS, MINER, SERVER, SERVER2, TEST_CONFIG, ChainError, Wallet,
+                      genesis, reseal)
 from sqlchaind.keys import verify
-from sqlchaind.tx import (block_hash, block_work, entry_hash, header_hash, leading_zero_bits, pow_hash,
+from sqlchaind.tx import (block_hash, block_work, entry_hash, header_hash, meets_difficulty, pow_hash,
                           seal_message, tx_root)
 
 
@@ -15,11 +15,11 @@ def test_template(node, alice):
     alice.submit(alice.tx("exec", "SELECT 1"))
     t = node.build()
     h = t["header"]
-    assert h["height"] == 1 and h["prev_hash"] == node.chain_id.hex() and h["difficulty"] == 8
+    assert h["height"] == 1 and h["prev_hash"] == node.chain_id.hex() and h["difficulty"] == 256
     assert h["server_pub"] == SERVER.pub.hex() and h["miner_pub"] == MINER.pub.hex()
     assert "server_sig" not in h and "nonce" not in h and "pow_hash" not in h
     assert bytes.fromhex(h["block_hash"]) == header_hash(h)
-    assert h["chain_work"] == 1 + 2**8 and h["n_entries"] == 3          # exec + 2 coinbase outputs
+    assert h["chain_work"] == 256 and h["n_entries"] == 3              # exec + 2 coinbase outputs
     assert [e["seq"] for e in t["entries"]] == [4, 5, 6] and t["dropped"] == 0
     assert node.height() == 1                                             # nothing applied
     with pytest.raises(ChainError) as e:
@@ -30,7 +30,7 @@ def test_template(node, alice):
 def test_mine_and_rewards(node, alice):
     alice.exec("SELECT 1")
     b = node.q("SELECT miner_pub, server_pub, pow_hash FROM sqlchain.blocks WHERE height = 1")[0]
-    assert bytes(b[0]) == MINER.pub and bytes(b[1]) == SERVER.pub and leading_zero_bits(bytes(b[2])) >= 8
+    assert bytes(b[0]) == MINER.pub and bytes(b[1]) == SERVER.pub and meets_difficulty(bytes(b[2]), 256)
     reward = TEST_CONFIG["block_reward"]
     fee = TEST_CONFIG["min_fee_exec"] + len("SELECT 1")
     assert node.credits(MINER) == reward and node.credits(SERVER) == fee // 2
@@ -87,7 +87,7 @@ def test_import_rejects_bad_blocks(node, alice, bob):
         return {**good, "header": {**gh, **kw}}
 
     nonce_bad = next(n for n in range(10**6)
-                     if leading_zero_bits(pow_hash(bytes.fromhex(gh["block_hash"]), n)) < 8)
+                     if not meets_difficulty(pow_hash(bytes.fromhex(gh["block_hash"]), n), 256))
     bad(with_header(nonce=gh["nonce"] + 1), "proof of work")
     bad(with_header(nonce=nonce_bad, pow_hash=pow_hash(bytes.fromhex(gh["block_hash"]), nonce_bad).hex()),
         "proof of work")
@@ -99,7 +99,7 @@ def test_import_rejects_bad_blocks(node, alice, bob):
     bad(with_header(height=5), "does not extend", "SQ012")
     bad(with_header(prev_hash="00" * 32), "does not extend", "SQ012")
     bad(reseal(good, ledger_hash="11" * 32), "state differs")
-    bad(reseal(good, difficulty=9), "difficulty 9 should be 8")
+    bad(reseal(good, difficulty=257), "difficulty 257 should be 256")
     # Another node cannot take this template's fee share: the coinbase pays the block's server.
     bad(reseal(good, server=SERVER2, server_pub=SERVER2.pub.hex()), "entry .* differs")
     # Entries: one left out, a transaction after the coinbase, an inflated reward, a lie about
@@ -146,7 +146,7 @@ def test_headers_verify_independently(node, alice, bob):
         assert bytes(bh) == block_hash(h, bytes(prev), bytes(root), bytes(lh), ts, d, bytes(server), bytes(miner))
         assert h == 0 or verify(bytes(server), seal_message(bytes(bh)), bytes(sig))
         assert bytes(pw) == pow_hash(bytes(bh), nonce)
-        assert leading_zero_bits(bytes(pw)) >= d
+        assert h == 0 or meets_difficulty(bytes(pw), d)
         work += block_work(d)
         assert cw == work
         prev_pow = bytes(pw)
@@ -158,25 +158,83 @@ def test_chain_id_is_pow_of_block_0(node):
     assert bytes(node.q1("SELECT pow_hash FROM sqlchain.blocks WHERE height = 0")) == node.chain_id
 
 
-def test_difficulty_rises_when_blocks_are_fast(make_node):
-    n = make_node()
-    n.init(genesis(initial_difficulty=1, min_difficulty=1, max_difficulty=4, block_rate_ms=10**9,
-                   retarget_window=3))
-    for _ in range(6):
-        n.mine()
-    assert n.q("SELECT difficulty FROM sqlchain.blocks WHERE height > 0 ORDER BY height") == \
-        [(1,), (2,), (3,), (4,), (4,), (4,)]
+# difficulty and timestamps --------------------------------------------------------------------
+
+def expected_difficulties(rows, cfg) -> list[int]:
+    """The difficulty of blocks 1.. recomputed in Python from their timestamps, as
+    next_difficulty() should: the same for retarget_blocks blocks, then scaled by how long the
+    last ones took (at most ×4 or ÷4, within [min_difficulty, max_difficulty])."""
+    ts = {h: t for h, t, _ in rows}
+    n, d = cfg["retarget_blocks"], {}
+    for h in sorted(ts)[1:]:
+        if h == 1:
+            d[h] = cfg["initial_difficulty"]
+        elif h % n or max(1, h - 1 - n) >= h - 1:
+            d[h] = d[h - 1]
+        else:
+            first = max(1, h - 1 - n)
+            span, expected = ts[h - 1] - ts[first], (h - 1 - first) * cfg["block_rate_ms"]
+            new = (d[h - 1] * 4 if span * 4 < expected else d[h - 1] // 4 if span > expected * 4
+                   else d[h - 1] * expected // span)
+            d[h] = max(cfg["min_difficulty"], min(cfg["max_difficulty"], new))
+    return [d[h] for h in sorted(d)]
 
 
-def test_difficulty_falls_when_blocks_are_slow(make_node):
+def mine_blocks(cfg: dict, n_blocks: int, make_node, pause: float = 0.0):
     n = make_node()
-    n.init(genesis(initial_difficulty=4, min_difficulty=2, max_difficulty=8, block_rate_ms=1,
-                   retarget_window=3))
-    for _ in range(4):
+    n.init(genesis(**cfg))
+    for _ in range(n_blocks):
         n.mine()
-        time.sleep(0.01)
-    assert n.q("SELECT difficulty FROM sqlchain.blocks WHERE height > 0 ORDER BY height") == \
-        [(4,), (3,), (2,), (2,)]
+        time.sleep(pause)
+    rows = n.q("SELECT height, ts, difficulty FROM sqlchain.blocks ORDER BY height")
+    assert [d for _, _, d in rows[1:]] == expected_difficulties(rows, {**TEST_CONFIG, **cfg})
+    return n, [d for _, _, d in rows[1:]]
+
+
+def test_difficulty_rises_every_epoch_when_blocks_are_fast(make_node):
+    n, ds = mine_blocks(dict(initial_difficulty=2, min_difficulty=1, max_difficulty=100,
+                             block_rate_ms=10**9, retarget_blocks=3), 10, make_node)
+    #                   epoch: ×4 at most     ×4           ×4 → 128, at most 100
+    assert ds == [2, 2, 8, 8, 8, 32, 32, 32, 100, 100]
+    s = n.call("status")
+    assert s["difficulty"] == 100 and s["next_retarget"] == 12
+
+
+def test_difficulty_falls_every_epoch_when_blocks_are_slow(make_node):
+    _, ds = mine_blocks(dict(initial_difficulty=256, min_difficulty=4, max_difficulty=256,
+                             block_rate_ms=1, retarget_blocks=3), 11, make_node, pause=0.01)
+    assert ds == [256, 256, 64, 64, 64, 16, 16, 16, 4, 4, 4]
+
+
+def test_difficulty_follows_the_block_rate(make_node):
+    """Within ×4: new = old × expected / actual time, in integers (every node gets the same)."""
+    _, ds = mine_blocks(dict(initial_difficulty=10**6, min_difficulty=1, max_difficulty=10**9,
+                             block_rate_ms=40, retarget_blocks=4), 9, make_node, pause=0.04)
+    assert ds[:3] == [10**6] * 3 and len(set(ds[3:7])) == len(set(ds[7:])) == 1
+    assert 10**6 // 4 <= ds[3] < 10**6             # blocks took a little longer than 40 ms
+
+
+def test_blocks_from_the_future_wait(node, alice):
+    """A block dated more than max_future_ms ahead of this node's clock is refused for now
+    (SQ014), not as invalid: once the clock has caught up it is accepted. Without this a node
+    could date its blocks ahead to make the next difficulty lower."""
+    alice.submit(alice.tx("exec", "SELECT 1"))
+    blk = node.mine(apply=False)
+    ahead = TEST_CONFIG["max_future_ms"]
+    future = reseal(blk, ts=int(time.time() * 1000) + ahead + 1500)
+    with pytest.raises(ChainError, match="ahead of this node's clock") as e:
+        node.import_block(future)
+    assert e.value.code == "SQ014" and node.height() == 1
+    with pytest.raises(ChainError, match="not after the previous block") as e:
+        node.import_block(reseal(blk, ts=GENESIS_TS))
+    assert e.value.code == "SQ011"
+    while time.time() * 1000 < future["header"]["ts"] - ahead:
+        time.sleep(0.05)
+    node.import_block(future)
+    assert node.height() == 2 and node.q1("SELECT ts FROM sqlchain.blocks WHERE height = 1") == \
+        future["header"]["ts"]
+    nxt = node.mine()                                   # dated after it, even if that is ahead
+    assert nxt["header"]["ts"] > future["header"]["ts"]
 
 
 # storage and rent -----------------------------------------------------------------------------

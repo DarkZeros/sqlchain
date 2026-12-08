@@ -6,6 +6,7 @@
 --   SQ006 fee too low               SQ007 not enough credits     SQ008 not allowed on this node
 --   SQ009 duplicate transaction     SQ010 bad block submission   SQ011 invalid block
 --   SQ012 block does not extend this node's chain                 SQ013 timed out (not included)
+--   SQ014 block dated too far ahead of this node's clock (not yet)
 
 -- Settings -------------------------------------------------------------------------------------
 
@@ -53,25 +54,26 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
   SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
 $$;
 
-CREATE FUNCTION sqlchain.leading_zero_bits(h bytea) RETURNS int
+-- A hash as an unsigned big-endian number.
+CREATE FUNCTION sqlchain.hash_number(h bytea) RETURNS numeric
 LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
 DECLARE
-  n int := 0;
-  b int;
+  n numeric := 0;
 BEGIN
   FOR i IN 0 .. length(h) - 1 LOOP
-    b := get_byte(h, i);
-    IF b <> 0 THEN
-      WHILE b < 128 LOOP
-        n := n + 1;
-        b := b * 2;
-      END LOOP;
-      RETURN n;
-    END IF;
-    n := n + 8;
+    n := n * 256 + get_byte(h, i);
   END LOOP;
   RETURN n;
 END
+$$;
+
+-- Proof of work: difficulty is the expected number of hashes per block, and pow_hash must be
+-- below 2^256 / difficulty (as a 256-bit big-endian number).
+CREATE FUNCTION sqlchain.meets_difficulty(p_pow bytea, p_difficulty bigint) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+  SELECT p_difficulty >= 1 AND length(p_pow) = 32
+     AND sqlchain.hash_number(p_pow) * p_difficulty
+         < 115792089237316195423570985008687907853269984665640564039457584007913129639936  -- 2^256
 $$;
 
 CREATE FUNCTION sqlchain.valid_pub(p bytea) RETURNS boolean
@@ -122,11 +124,11 @@ $$;
 -- database after the block (balances, nonces, rent and the content hash of every account).
 CREATE FUNCTION sqlchain.block_hash(
   p_height bigint, p_prev_hash bytea, p_tx_root bytea, p_ledger_hash bytea, p_ts bigint,
-  p_difficulty int, p_server_pub bytea, p_miner_pub bytea
+  p_difficulty bigint, p_server_pub bytea, p_miner_pub bytea
 ) RETURNS bytea
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
-  SELECT sha256(sqlchain.utf8('SQLCHAIN/block/v2') || int8send(p_height) || p_prev_hash || p_tx_root
-                || p_ledger_hash || int8send(p_ts) || int4send(p_difficulty) || p_server_pub
+  SELECT sha256(sqlchain.utf8('SQLCHAIN/block/v3') || int8send(p_height) || p_prev_hash || p_tx_root
+                || p_ledger_hash || int8send(p_ts) || int8send(p_difficulty) || p_server_pub
                 || p_miner_pub)
 $$;
 
@@ -143,9 +145,10 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
 $$;
 
 -- Expected number of hashes to mine a block: what fork choice adds up (heaviest chain wins).
-CREATE FUNCTION sqlchain.block_work(p_difficulty int) RETURNS numeric
+-- That is the difficulty itself.
+CREATE FUNCTION sqlchain.block_work(p_difficulty bigint) RETURNS numeric
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
-  SELECT round(2::numeric ^ p_difficulty)
+  SELECT p_difficulty::numeric
 $$;
 
 CREATE FUNCTION sqlchain.verify_signature(p_pub bytea, p_msg bytea, p_sig bytea) RETURNS boolean

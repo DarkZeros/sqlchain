@@ -345,6 +345,7 @@ def cmd_status(args) -> None:
             try:
                 s = httpx.get(nd.api_url + "/status", timeout=2).json()
                 line += (f", height {s['height']} ({s['tip_hash'][:12]}…, final {s.get('final_height')}), "
+                         f"difficulty {s.get('difficulty')} (next retarget at {s.get('next_retarget')}), "
                          f"{s['accounts']} accounts, pool {s['pool']}, peers {s['peers']} — {nd.api_url}")
                 if s.get("sync_error"):
                     line += f"\n    SYNC ERROR: {s['sync_error']}"
@@ -479,7 +480,9 @@ def main() -> None:
     p = sub.add_parser("genesis", help="create a genesis file for a new chain")
     p.add_argument("--name", required=True)
     p.add_argument("--alloc", action="append", default=[], metavar="PUB:CREDITS")
-    p.add_argument("--difficulty", type=int, default=20, help="initial difficulty (bits)")
+    p.add_argument("--difficulty", type=int, default=1 << 22,
+                   help="initial difficulty: expected hashes per block (default 2^22, about 8 s for "
+                        "one miner process); it is retargeted every 60 blocks")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("test", help="run the test suite")
     p.add_argument("pytest_args", nargs=argparse.REMAINDER)

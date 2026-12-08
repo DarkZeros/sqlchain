@@ -10,12 +10,12 @@ import httpx
 import pytest
 
 from conftest import (ALICE, BOB, CAROL, MINER, ROOT, SERVER, SERVER2, SERVER3, TEST_CONFIG, genesis,
-                      mining, running, wait_for)
+                      mining, reseal, running, wait_for)
 from sqlchaind.client import ApiError, Client
 from sqlchaind.keys import Key, verify
 from sqlchaind.messaging import fetch_sql, install_sql, open_message, seal, send_sql
 from sqlchaind.miner import Miner, solve
-from sqlchaind.tx import leading_zero_bits, pow_hash, seal_message
+from sqlchaind.tx import meets_difficulty, pow_hash, seal_message
 
 GENESIS = genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 1000)])
 REWARD = TEST_CONFIG["block_reward"]
@@ -71,7 +71,7 @@ def test_status_and_genesis(api):
     c = Client(api.url)
     st = c.status()
     assert st["chain_id"] == api.node.chain_id.hex() and st["signing"] is True
-    assert st["node_pub"] == SERVER.pub.hex() and st["height"] == 0 and st["chain_work"] == 1
+    assert st["node_pub"] == SERVER.pub.hex() and st["height"] == 0 and st["chain_work"] == 0
     assert c.get("/genesis") == GENESIS
     assert set(c.get("/")["endpoints"]) >= {"/tx", "/status", "/mining/template", "/mining/submit",
                                              "/p2p/block", "/p2p/tx", "/blocks/hash/{pow_hash}"}
@@ -146,6 +146,13 @@ def test_request_limits(api):
     assert httpx.post(api.url + "/peers", json={"url": "file:///etc/passwd"}).status_code == 400
 
 
+def test_blocks_from_the_future_are_refused_for_now(api):
+    blk = reseal(api.node.mine(apply=False), ts=int(time.time() * 1000) + 60_000)
+    r = httpx.post(api.url + "/p2p/block", json={"header": blk["header"], "entries": blk["entries"]})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "SQ014"
+    assert Client(api.url).status()["height"] == 0
+
+
 def test_free_reads(api):
     c = Client(api.url)
     with pytest.raises(ApiError) as e:
@@ -207,7 +214,7 @@ def test_mining_submit_errors(api):
     assert e.value.code == "SQ010"
     t = c.template(MINER.pub)
     bh = bytes.fromhex(t["block_hash"])
-    bad = next(n for n in range(1000) if leading_zero_bits(pow_hash(bh, n)) < t["difficulty"])
+    bad = next(n for n in range(1000) if not meets_difficulty(pow_hash(bh, n), t["difficulty"]))
     with pytest.raises(ApiError) as e:
         c.submit_block(t["block_hash"], bad)
     assert e.value.code == "SQ011" and "proof of work" in e.value.message
@@ -232,10 +239,10 @@ def test_node_without_key_hands_out_no_templates(make_node, make_api):
 def test_solver_inline_and_parallel():
     bh = bytes(range(32))
     for workers in (1, 3):
-        nonce = solve(bh, 12, workers=workers, is_stale=lambda: False, poll=0.2)
-        assert leading_zero_bits(pow_hash(bh, nonce)) >= 12
-    assert solve(bh, 60, workers=1, is_stale=lambda: True, poll=0.05) is None
-    assert solve(bh, 60, workers=2, is_stale=lambda: True, poll=0.1) is None
+        nonce = solve(bh, 5000, workers=workers, is_stale=lambda: False, poll=0.2)
+        assert meets_difficulty(pow_hash(bh, nonce), 5000)
+    assert solve(bh, 1 << 60, workers=1, is_stale=lambda: True, poll=0.05) is None
+    assert solve(bh, 1 << 60, workers=2, is_stale=lambda: True, poll=0.1) is None
 
 
 def test_miner_starts_over_on_a_new_template(api):
@@ -250,7 +257,7 @@ def test_miner_starts_over_on_a_new_template(api):
             Client(api.url, ALICE).exec("SELECT 1")             # the pool changes: a new template
         return c.template(MINER.pub)["block_hash"] != t["block_hash"]
 
-    assert solve(bytes.fromhex(t["block_hash"]), 60, is_stale=stale, poll=0.05) is None
+    assert solve(bytes.fromhex(t["block_hash"]), 1 << 60, is_stale=stale, poll=0.05) is None
     assert len(checks) == 2
 
 

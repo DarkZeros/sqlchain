@@ -72,12 +72,12 @@ CREATE TABLE sqlchain.blocks (
   tx_root     bytea  NOT NULL,            -- running hash over the block's entry hashes
   ledger_hash bytea  NOT NULL,            -- state hash of the database after the block
   ts          bigint NOT NULL,            -- block time (ms): now() of its transactions
-  difficulty  int    NOT NULL,            -- required leading zero bits of pow_hash
+  difficulty  bigint NOT NULL,            -- expected hashes: pow_hash < 2^256 / difficulty
   n_entries   int    NOT NULL,
   server_pub  bytea  NOT NULL,            -- node that built and signed the block (fee share)
   miner_pub   bytea  NOT NULL,            -- receives the block reward
   block_hash  bytea  NOT NULL,            -- hash of all the fields above (except n_entries)
-  chain_work  numeric NOT NULL,           -- sum of 2^difficulty from block 0 to this one
+  chain_work  numeric NOT NULL,           -- sum of the difficulties from block 0 to this one
   server_sig  bytea,                      -- server's signature of seal_message (not on block 0)
   nonce       bigint,
   pow_hash    bytea UNIQUE                -- sha256(block_hash || nonce): the block's id
@@ -126,7 +126,7 @@ CREATE TABLE node.block_store (
   pow_hash    bytea PRIMARY KEY,
   prev_hash   bytea  NOT NULL,
   height      bigint NOT NULL,
-  difficulty  int    NOT NULL,
+  difficulty  bigint NOT NULL,
   chain_work  numeric,                    -- NULL while the parent is unknown
   block       jsonb  NOT NULL,            -- {"header": {...}, "entries": [...]}
   invalid     text,                       -- why it (or an ancestor) was refused

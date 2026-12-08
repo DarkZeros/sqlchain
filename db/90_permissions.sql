@@ -23,12 +23,13 @@ GRANT USAGE ON SCHEMA ecdsa_verify TO PUBLIC;
 GRANT EXECUTE ON FUNCTION
   sqlchain.block_height(), sqlchain.tx_account(),
   sqlchain.hex(text), sqlchain.to_hex(bytea), sqlchain.zero_pub(), sqlchain.zero_hash(),
-  sqlchain.utf8(text), sqlchain.leading_zero_bits(bytea), sqlchain.valid_pub(bytea),
+  sqlchain.utf8(text), sqlchain.hash_number(bytea), sqlchain.meets_difficulty(bytea, bigint),
+  sqlchain.valid_pub(bytea),
   sqlchain.kind_code(sqlchain.tx_kind),
   sqlchain.tx_message(bytea, sqlchain.tx_kind, bigint, bigint, bigint, bigint, bytea, bytea, bigint, text),
   sqlchain.entry_hash(bigint, bigint, bytea, sqlchain.tx_status, bigint),
-  sqlchain.block_hash(bigint, bytea, bytea, bytea, bigint, int, bytea, bytea),
-  sqlchain.pow_hash(bytea, bigint), sqlchain.seal_message(bytea), sqlchain.block_work(int),
+  sqlchain.block_hash(bigint, bytea, bytea, bytea, bigint, bigint, bytea, bytea),
+  sqlchain.pow_hash(bytea, bigint), sqlchain.seal_message(bytea), sqlchain.block_work(bigint),
   sqlchain.entry_json(sqlchain.tx_log), sqlchain.block_json(sqlchain.blocks),
   sqlchain.cfg(text), sqlchain.spendable(sqlchain.ledger, bigint), sqlchain.min_fee(sqlchain.tx_kind, text)
 TO PUBLIC;

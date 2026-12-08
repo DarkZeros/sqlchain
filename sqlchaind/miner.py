@@ -1,7 +1,8 @@
 """Miner (T37): template → proof of work on several cores → submit, in a loop against a node's
 API. Run with `python -m sqlchaind miner --api URL --key-index N`.
 
-The work: find a nonce such that sha256(block_hash || nonce) has `difficulty` leading zero bits.
+The work: find a nonce such that sha256(block_hash || nonce) is below 2^256 / difficulty, which
+takes `difficulty` hashes on average.
 The node built the block (its key signs the header and gets its share of the fees); the coinbase
 pays the block reward to the miner's key. The template is polled every `poll` seconds: when the
 node hands out another one (a new tip, new transactions), the search starts over on it.
@@ -18,6 +19,7 @@ import threading
 import time
 
 from .client import ApiError, Client
+from .tx import pow_target
 
 log = logging.getLogger("sqlchaind.miner")
 
@@ -27,7 +29,7 @@ CHUNK = 1 << 16
 def search(prefix: bytes, difficulty: int, start: int, step: int, found, stop) -> None:
     """Worker: scan nonces start, start + step, … until one is found or `stop` is set."""
     base = hashlib.sha256(prefix)
-    target = 1 << (256 - difficulty)
+    target = pow_target(difficulty)
     pack = struct.Struct(">q").pack
     nonce = start
     while not stop.is_set():

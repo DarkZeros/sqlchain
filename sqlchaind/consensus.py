@@ -2,7 +2,9 @@
 
 Blocks from anywhere (peers, this node's miners) go into node.block_store once their header is
 checked: hashes, proof of work, the server's signature, and height and chain_work against the
-parent. The node follows the valid branch with the most chain work (the sum of 2^difficulty):
+parent. A block dated more than max_future_ms ahead of this node's clock is not stored yet
+(SQ014): its sender can offer it again later. The node follows the valid branch with the most
+chain work (the sum of the difficulties, the expected number of hashes):
 - a branch that extends the live tip is imported block by block (import_block replays every
   entry and checks the resulting state hash);
 - a branch that forks below the tip is replayed on a copy of the final checkpoint, which is
@@ -18,6 +20,7 @@ waits for the daemon's next round.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Callable
 
 import psycopg
@@ -26,7 +29,7 @@ from psycopg.types.json import Jsonb
 from .checkpoint import Databases
 from .db import Chain, ChainError
 from .keys import verify
-from .tx import header_hash, leading_zero_bits, pow_hash, seal_message
+from .tx import header_hash, meets_difficulty, pow_hash, seal_message
 
 log = logging.getLogger("sqlchaind.consensus")
 
@@ -58,7 +61,8 @@ class Consensus:
     # storing blocks ----------------------------------------------------------------------------
 
     def check_header(self, block: dict) -> dict:
-        """What can be checked without the parent's state. Raises SQ011."""
+        """What can be checked without the parent's state. Raises SQ011, or SQ014 for a block
+        dated too far ahead of this node's clock (not invalid: too early)."""
         if not isinstance(block, dict) or not isinstance(block.get("header"), dict) \
                 or not isinstance(block.get("entries"), list):
             raise invalid("a block is {\"header\": {...}, \"entries\": [...]}")
@@ -84,12 +88,16 @@ class Consensus:
         if header_hash(h) != bh:
             raise invalid("block_hash does not match the header")
         pw = pow_hash(bh, h["nonce"])
-        if pw.hex() != h["pow_hash"] or leading_zero_bits(pw) < h["difficulty"]:
+        if pw.hex() != h["pow_hash"] or not meets_difficulty(pw, h["difficulty"]):
             raise invalid("invalid proof of work")
         if not verify(bytes.fromhex(h["server_pub"]), seal_message(bh), bytes.fromhex(h["server_sig"])):
             raise invalid("not signed by its server")
         if len(block["entries"]) != h["n_entries"]:
             raise invalid("n_entries does not match the entries")
+        ahead = h["ts"] - int(time.time() * 1000)
+        if ahead > cfg["max_future_ms"]:
+            raise ChainError("SQ014", f"block {h['height']} is dated {ahead / 1000:.1f} s ahead of this "
+                                      f"node's clock (at most {cfg['max_future_ms'] / 1000:g} s)")
         return h
 
     def add(self, block: dict, source: str, apply: bool = False) -> dict:
@@ -148,7 +156,7 @@ class Consensus:
     @staticmethod
     def work_after(parent: dict, h: dict) -> tuple[int, str | None]:
         """The chain work of a block on `parent`, and why it is invalid (or None)."""
-        work = int(parent["chain_work"]) + (1 << h["difficulty"])
+        work = int(parent["chain_work"]) + h["difficulty"]
         if parent["invalid"]:
             return work, f"ancestor: {parent['invalid']}"[:500]
         if h["height"] != parent["height"] + 1:
@@ -258,8 +266,8 @@ class Consensus:
             try:
                 self.chain.call("import_block", self.stored(pw))
             except ChainError as e:
-                if e.code == "SQ012":               # the API imported it (or another) meanwhile
-                    break
+                if e.code in ("SQ012", "SQ014"):    # the API imported it (or another) meanwhile;
+                    break                           # or this node's clock went back
                 if e.code != "SQ011":
                     raise
                 self.mark_invalid(pw, e.message)
@@ -287,6 +295,8 @@ class Consensus:
                 try:
                     import_into(c, self.stored(pw))
                 except ChainError as e:
+                    if e.code == "SQ014":                # this node's clock went back: later
+                        break
                     if e.code != "SQ011":
                         raise
                     self.mark_invalid(pw, e.message)

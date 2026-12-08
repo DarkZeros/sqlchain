@@ -10,37 +10,53 @@
 --      header commits to the state hash of the database after the block (ledger_hash). All of it
 --      is rolled back: the node signs the header (the API daemon holds the key) and keeps the
 --      template for miners.
---   2. A miner finds a nonce such that pow_hash = sha256(block_hash || int8(nonce)) has at
---      least `difficulty` leading zero bits.
+--   2. A miner finds a nonce such that pow_hash = sha256(block_hash || int8(nonce)) is below
+--      2^256 / difficulty: `difficulty` is the expected number of hashes. It is retargeted every
+--      retarget_blocks blocks (next_difficulty).
 --   3. Every node, the builder included, applies the mined block with import_block(): it
 --      replays the entries, seals the block itself and checks that every hash, the signature and
 --      the proof of work match. The network daemon decides which blocks to import (fork choice,
 --      sqlchaind/consensus.py).
 
--- Difficulty for block p_height sealed at p_ts: one bit up if recent blocks came faster than
--- 2/3 of block_rate_ms, one bit down if slower than 3/2 of it.
-CREATE FUNCTION sqlchain.next_difficulty(p_height bigint, p_ts bigint) RETURNS int
+-- Difficulty of block p_height (Bitcoin-style retargeting). It stays the same for
+-- retarget_blocks blocks. At every multiple of retarget_blocks it is scaled by how long the last
+-- retarget_blocks blocks took against block_rate_ms each:
+--   new = old × expected / span,   span = ts(h−1) − ts(h−1−N),   expected = N × block_rate_ms
+-- at most 4× up or down, within [min_difficulty, max_difficulty]. Block 0 (whose timestamp is
+-- the genesis document's) is left out of the first span. Integer arithmetic only: every node
+-- gets the same number.
+CREATE FUNCTION sqlchain.next_difficulty(p_height bigint) RETURNS bigint
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
-  d int;
-  w bigint;
-  t0 bigint;
-  avg_ms numeric;
-  rate bigint := sqlchain.cfg('block_rate_ms');
+  n bigint := sqlchain.cfg('retarget_blocks');
+  d bigint;
+  first bigint;
+  span numeric;
+  expected numeric;
+  nd numeric;
 BEGIN
   IF p_height <= 1 THEN
     RETURN sqlchain.cfg('initial_difficulty');
   END IF;
   SELECT difficulty INTO d FROM sqlchain.blocks WHERE height = p_height - 1;
-  w := least(sqlchain.cfg('retarget_window'), p_height - 1);
-  SELECT ts INTO t0 FROM sqlchain.blocks WHERE height = p_height - w;
-  avg_ms := (p_ts - t0)::numeric / w;
-  IF avg_ms * 3 < rate * 2 THEN
-    d := d + 1;
-  ELSIF avg_ms * 2 > rate * 3 THEN
-    d := d - 1;
+  IF p_height % n <> 0 THEN
+    RETURN d;
   END IF;
-  RETURN greatest(sqlchain.cfg('min_difficulty'), least(sqlchain.cfg('max_difficulty'), d));
+  first := greatest(1, p_height - 1 - n);
+  IF first >= p_height - 1 THEN
+    RETURN d;
+  END IF;
+  span := (SELECT ts FROM sqlchain.blocks WHERE height = p_height - 1)
+        - (SELECT ts FROM sqlchain.blocks WHERE height = first);
+  expected := (p_height - 1 - first) * sqlchain.cfg('block_rate_ms');
+  IF span * 4 < expected THEN
+    nd := d::numeric * 4;
+  ELSIF span > expected * 4 THEN
+    nd := div(d::numeric, 4);
+  ELSE
+    nd := div(d::numeric * expected, span);
+  END IF;
+  RETURN greatest(sqlchain.cfg('min_difficulty'), least(sqlchain.cfg('max_difficulty'), nd))::bigint;
 END
 $$;
 
@@ -78,7 +94,7 @@ END
 $$;
 
 -- Seal the open block. Shared by templates, imports and genesis, so all compute the same.
-CREATE FUNCTION sqlchain.seal_block(p_ts bigint, p_difficulty int, p_server_pub bytea, p_miner_pub bytea)
+CREATE FUNCTION sqlchain.seal_block(p_ts bigint, p_difficulty bigint, p_server_pub bytea, p_miner_pub bytea)
 RETURNS sqlchain.blocks
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -223,7 +239,7 @@ BEGIN
     FOR o IN SELECT idx FROM sqlchain.coinbase_outputs(miner, server) LOOP
       PERFORM sqlchain.apply_coinbase(o.idx, miner, server, v_ts);
     END LOOP;
-    b := sqlchain.seal_block(v_ts, sqlchain.next_difficulty(st.open_height, v_ts), server, miner);
+    b := sqlchain.seal_block(v_ts, sqlchain.next_difficulty(st.open_height), server, miner);
     out := jsonb_build_object(
       'header', sqlchain.block_json(b),
       'entries', coalesce((SELECT jsonb_agg(sqlchain.entry_json(l) ORDER BY l.seq)
@@ -303,7 +319,9 @@ $$;
 
 -- Any node: apply a mined block (the output of block_export) on top of this node's chain.
 -- Everything is checked; on any difference nothing is applied and SQ011 is raised. A block
--- that does not extend this node's tip raises SQ012 (fork choice handles those).
+-- that does not extend this node's tip raises SQ012 (fork choice handles those). A block dated
+-- more than max_future_ms ahead of this node's clock raises SQ014: not invalid, only too early
+-- (a builder could otherwise date blocks in the future to lower the next difficulty).
 CREATE FUNCTION sqlchain.import_block(p_block jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -313,7 +331,7 @@ DECLARE
   e jsonb;
   b sqlchain.blocks;
   v_ts bigint;
-  d int;
+  d bigint;
   server bytea;
   miner bytea;
   v_nonce bigint;
@@ -326,7 +344,7 @@ BEGIN
   PERFORM sqlchain.chain_lock();
   BEGIN
     v_ts := (hd ->> 'ts')::bigint;
-    d := (hd ->> 'difficulty')::int;
+    d := (hd ->> 'difficulty')::bigint;
     v_nonce := (hd ->> 'nonce')::bigint;
     server := sqlchain.hex(hd ->> 'server_pub');
     miner := sqlchain.hex(hd ->> 'miner_pub');
@@ -351,16 +369,25 @@ BEGIN
     RAISE EXCEPTION 'block %: block_hash does not match the header', h USING ERRCODE = 'SQ011';
   END IF;
   pow := sqlchain.pow_hash(sqlchain.hex(hd ->> 'block_hash'), v_nonce);
-  IF pow IS DISTINCT FROM sqlchain.hex(hd ->> 'pow_hash') OR sqlchain.leading_zero_bits(pow) < d THEN
+  IF pow IS DISTINCT FROM sqlchain.hex(hd ->> 'pow_hash') OR NOT sqlchain.meets_difficulty(pow, d) THEN
     RAISE EXCEPTION 'block %: invalid proof of work', h USING ERRCODE = 'SQ011';
   END IF;
   IF sig IS NULL OR NOT sqlchain.verify_signature(server,
                                                   sqlchain.seal_message(sqlchain.hex(hd ->> 'block_hash')), sig) THEN
     RAISE EXCEPTION 'block %: not signed by its server %', h, hd ->> 'server_pub' USING ERRCODE = 'SQ011';
   END IF;
-  IF d IS DISTINCT FROM sqlchain.next_difficulty(h, v_ts) THEN
-    RAISE EXCEPTION 'block %: difficulty % should be %', h, d, sqlchain.next_difficulty(h, v_ts)
+  IF d IS DISTINCT FROM sqlchain.next_difficulty(h) THEN
+    RAISE EXCEPTION 'block %: difficulty % should be %', h, d, sqlchain.next_difficulty(h)
       USING ERRCODE = 'SQ011';
+  END IF;
+  IF v_ts <= tip.ts THEN
+    RAISE EXCEPTION 'block %: timestamp % is not after the previous block (%)', h, v_ts, tip.ts
+      USING ERRCODE = 'SQ011';
+  END IF;
+  IF v_ts > sqlchain.now_ms() + sqlchain.cfg('max_future_ms') THEN
+    RAISE EXCEPTION 'block %: dated % s ahead of this node''s clock (at most % s)', h,
+      round((v_ts - sqlchain.now_ms()) / 1000.0, 1), sqlchain.cfg('max_future_ms') / 1000.0
+      USING ERRCODE = 'SQ014';
   END IF;
 
   -- A rejected block is rolled back, but sequence positions are not: they are put back, or this
@@ -444,6 +471,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
     'mined_height', t.height,
     'tip_hash', sqlchain.to_hex(t.pow_hash),
     'chain_work', t.chain_work,
+    'difficulty', t.difficulty,
+    'next_retarget', (s.open_height + (s.config ->> 'retarget_blocks')::bigint - 1)
+                     / (s.config ->> 'retarget_blocks')::bigint * (s.config ->> 'retarget_blocks')::bigint,
     'final_height', sqlchain.node_setting('final_height')::bigint,
     'open_height', s.open_height,
     'last_seq', s.last_seq,
@@ -477,7 +507,7 @@ BEGIN
   END IF;
   FOREACH k IN ARRAY ARRAY[
     'block_reward', 'server_fee_share_bp', 'confirmations', 'block_rate_ms', 'initial_difficulty',
-    'min_difficulty', 'max_difficulty', 'retarget_window', 'min_fee_exec', 'min_fee_query',
+    'min_difficulty', 'max_difficulty', 'retarget_blocks', 'max_future_ms', 'min_fee_exec', 'min_fee_query',
     'min_fee_transfer', 'fee_per_byte', 'rent_per_kib_block', 'account_overhead_bytes',
     'object_overhead_bytes', 'tx_timeout_ms', 'max_payload_bytes', 'max_result_rows', 'query_window']
   LOOP
@@ -487,6 +517,15 @@ BEGIN
   END LOOP;
   IF (c ->> 'server_fee_share_bp')::numeric > 10000 THEN
     RAISE EXCEPTION 'genesis config: server_fee_share_bp is in basis points (at most 10000)';
+  END IF;
+  IF NOT ((c ->> 'min_difficulty')::numeric BETWEEN 1 AND (c ->> 'initial_difficulty')::numeric
+          AND (c ->> 'initial_difficulty')::numeric <= (c ->> 'max_difficulty')::numeric
+          AND (c ->> 'max_difficulty')::numeric < 2::numeric ^ 62) THEN
+    RAISE EXCEPTION 'genesis config: difficulties (expected hashes per block) must satisfy '
+                    '1 <= min_difficulty <= initial_difficulty <= max_difficulty < 2^62';
+  END IF;
+  IF (c ->> 'retarget_blocks')::numeric < 1 OR (c ->> 'block_rate_ms')::numeric < 1 THEN
+    RAISE EXCEPTION 'genesis config: retarget_blocks and block_rate_ms must be at least 1';
   END IF;
   IF ts IS NULL THEN
     RAISE EXCEPTION 'genesis: timestamp (Unix ms) is required';

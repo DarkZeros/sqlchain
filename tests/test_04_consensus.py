@@ -1,10 +1,12 @@
 """T64: several nodes: blocks pass between them, the node follows the chain with the most work,
 and switches branches through its final checkpoint (sqlchaind/consensus.py, checkpoint.py)."""
 
+import time
+
 import pytest
 
-from conftest import (ALICE, BOB, CAROL, SERVER, SERVER2, ChainError, Wallet, complete, genesis,
-                      reseal)
+from conftest import (ALICE, BOB, CAROL, SERVER, SERVER2, TEST_CONFIG, ChainError, Wallet, complete,
+                      genesis, reseal)
 from sqlchaind.keys import Key
 from sqlchaind.tx import seal_message
 
@@ -33,7 +35,7 @@ def child_of(parent: dict, server=SERVER2) -> dict:
     """A block on `parent` with a consistent header (its entries are never replayed)."""
     h = parent["header"]
     return reseal({"header": {**h, "height": h["height"] + 1, "prev_hash": h["pow_hash"],
-                              "chain_work": h["chain_work"] + 2 ** h["difficulty"],
+                              "chain_work": h["chain_work"] + h["difficulty"],
                               "server_pub": server.pub.hex()}, "entries": []},
                   server=server)
 
@@ -60,7 +62,7 @@ def test_headers_are_checked_before_storing(pair):
     bad({**blk, "header": {**h, "extra": 1}}, "header fields")
     bad({**blk, "header": {**h, "pow_hash": h["pow_hash"].upper()}}, "lowercase hex")
     bad({**blk, "entries": blk["entries"][1:]}, "n_entries")
-    bad(reseal(blk, difficulty=9, chain_work=1 + 2 ** 9), "outside the chain's limits")
+    bad(reseal(blk, difficulty=257, chain_work=257), "outside the chain's limits")
     bad({"header": h}, "a block is")
     # Consistent, but its claimed chain work is wrong: stored as invalid (and never imported).
     r = b.receive(reseal(blk, server=SERVER, chain_work=10**6, ts=h["ts"] + 5))[0]
@@ -70,12 +72,29 @@ def test_headers_are_checked_before_storing(pair):
     assert b.step() == {}
 
 
+def test_blocks_from_the_future_are_not_stored_yet(pair):
+    """Too far ahead of this node's clock: refused (SQ014) without storing it or marking it
+    invalid, so the same block is taken when it is offered again later."""
+    a, b = pair
+    blk = a.mine()
+    ahead = TEST_CONFIG["max_future_ms"]
+    future = reseal(blk, server=SERVER, ts=int(time.time() * 1000) + ahead + 1000)
+    with pytest.raises(ChainError, match="ahead of this node's clock") as e:
+        b.receive(future)
+    assert e.value.code == "SQ014"
+    assert b.q("SELECT count(*) FROM node.block_store") == [(0,)] and b.height() == 1
+    while time.time() * 1000 < future["header"]["ts"] - ahead:
+        time.sleep(0.05)
+    assert b.receive(future)[0]["stored"] and b.step() == {"imported": 1}
+    assert b.q1("SELECT ts FROM sqlchain.blocks WHERE height = 1") == future["header"]["ts"]
+
+
 def test_orphans_wait_for_their_parent(pair):
     a, b = pair
     bs = [a.mine() for _ in range(3)]
     assert [r["orphan"] for r in b.receive(*reversed(bs))] == [True, True, False]
     assert b.q("SELECT height, chain_work FROM node.block_store ORDER BY height") == \
-        [(1, 1 + 256), (2, 1 + 512), (3, 1 + 768)]
+        [(1, 256), (2, 512), (3, 768)]
     assert b.step()["imported"] == 3
     same(a, b)
 

@@ -35,6 +35,10 @@ def test_genesis_validates_config(make_node):
     del doc["config"]["min_fee_exec"]
     with pytest.raises(ChainError, match="min_fee_exec"):
         n.call("init_genesis", doc, conn=n.su)
+    for bad in (dict(min_difficulty=0), dict(initial_difficulty=10**3), dict(max_difficulty=2**62),
+                dict(retarget_blocks=0)):
+        with pytest.raises(ChainError, match="difficult|retarget_blocks"):
+            n.call("init_genesis", genesis(**bad), conn=n.su)
     n.init(genesis())
     with pytest.raises(ChainError, match="already applied"):
         n.call("init_genesis", genesis(), conn=n.su)
@@ -43,7 +47,7 @@ def test_genesis_validates_config(make_node):
 def test_status(node):
     s = node.call("status")
     assert s["chain_id"] == node.chain_id.hex()
-    assert s["open_height"] == 1 and s["height"] == 0 and s["chain_work"] == 1
+    assert s["open_height"] == 1 and s["height"] == 0 and s["chain_work"] == 0
     assert s["tip_hash"] == node.chain_id.hex() and s["node_pub"] == SERVER.pub.hex()
     assert s["config"]["block_reward"] == 10**12
 
@@ -358,11 +362,13 @@ def test_dry_run(node, alice):
     # The next one runs after the pooled one of the same account.
     r = alice.exec("SELECT count(*) FROM t")
     assert r["dry_run"]["result"]["rows"] == [[2]]
-    assert alice.exec("SELECT 1/0")["dry_run"]["status"] == "error"
+    r = alice.exec("SELECT 1/0")
+    assert r["dry_run"]["status"] == "error"
     assert node.q1("SELECT count(*) FROM pg_tables WHERE schemaname = 'schema_1'") == 0
     assert node.q1("SELECT count(*) FROM node.mempool") == 3
     b = node.mine()
-    assert [r["status"] for r in b["results"].values()] == ["ok", "ok", "error"]
+    assert sorted(r["status"] for r in b["results"].values()) == ["error", "ok", "ok"]
+    assert b["results"][r["tx_hash"]]["status"] == "error"      # (a JSON object: in no order)
 
 
 def test_timed_out_transactions_are_not_included(node, alice):
