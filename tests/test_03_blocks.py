@@ -2,10 +2,12 @@
 
 import time
 
+import psycopg
+import psycopg.types.json
 import pytest
 
-from conftest import (ALICE, CAROL, GENESIS_TS, MINER, SERVER, SERVER2, TEST_CONFIG, ChainError, Wallet,
-                      genesis, reseal)
+from conftest import (ALICE, CAROL, GENESIS_TS, MINER, SERVER, SERVER2, SERVER3, TEST_CONFIG, ChainError,
+                      Wallet, genesis, reseal)
 from sqlchaind.keys import verify
 from sqlchaind.tx import (block_hash, block_work, entry_hash, header_hash, meets_difficulty, pow_hash,
                           seal_message, tx_root)
@@ -137,7 +139,8 @@ def test_headers_verify_independently(node, alice, bob):
             "SELECT height, prev_hash, tx_root, ledger_hash, ts, difficulty, n_entries, server_pub, "
             "miner_pub, block_hash, chain_work, server_sig, nonce, pow_hash FROM sqlchain.blocks "
             "ORDER BY height"):
-        entries = node.q("SELECT seq, ts, tx_hash, status = 'ok', fee_acc, entry_hash FROM sqlchain.tx_log "
+        entries = node.q("SELECT seq, ts, tx_hash, status = 'ok', fee_acc, "
+                         "sqlchain.entry_hash(seq, ts, tx_hash, status, fee_acc) FROM sqlchain.tx_log "
                          "WHERE height = %s ORDER BY seq", h)
         hashes = [entry_hash(s, t, bytes(x), ok, fa) for s, t, x, ok, fa, _ in entries]
         assert hashes == [bytes(e[5]) for e in entries]
@@ -278,6 +281,106 @@ def test_state_hash_tracks_contents(node, alice, bob):
         node.q1("SELECT sqlchain.ledger_hash()")
 
 
+def test_state_hashes_follow_changes_made_by_other_accounts(node, alice, bob):
+    """Sealing hashes only the accounts that changed (sqlchain.changed_accounts). Changes reach an
+    account through other accounts too: through its dependencies (an enum label, a composite type,
+    a renamed table its view reads, an operator or a collation it uses), through functions and
+    triggers that write its tables, through its sequences, and through drops that cascade. After
+    every block, every account's stored state must be the one computed from scratch."""
+    alice.transfer(CAROL, 10**7)
+    alice.transfer(SERVER3, 10**7)
+    carol, dave = Wallet(node, CAROL), Wallet(node, SERVER3)
+    while node.height() <= max(w.acc_id for w in (alice, bob, carol, dave)):
+        node.mine()                       # past the heights at which these accounts are rehashed in turn
+    a, b = (f"schema_{w.acc_id}" for w in (alice, bob))
+    ra = f"role_{alice.acc_id}"
+
+    def states():
+        return dict(node.q("SELECT id, state_hash FROM sqlchain.ledger"))
+
+    steps = [
+        (alice, "CREATE TABLE t(id int PRIMARY KEY, x text); INSERT INTO t VALUES (1, 'one');"
+                "CREATE TYPE mood AS ENUM ('ok', 'meh'); CREATE TYPE pair AS (n int, m mood);"
+                "CREATE SEQUENCE s; CREATE FUNCTION twice(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 2 * $1';"
+                f"CREATE FUNCTION add(int) RETURNS void SECURITY DEFINER LANGUAGE sql AS 'INSERT INTO {a}.t VALUES ($1, null)';"
+                "CREATE FUNCTION eq(int, int) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT $1 = $2';"
+                "CREATE OPERATOR === (leftarg = int, rightarg = int, function = eq);"
+                "CREATE COLLATION c1 (provider = libc, locale = 'C');"
+                f"GRANT USAGE ON SCHEMA {a} TO PUBLIC; GRANT USAGE ON TYPE mood, pair TO PUBLIC;"
+                "GRANT SELECT, REFERENCES ON t TO PUBLIC; GRANT USAGE ON SEQUENCE s TO PUBLIC", {alice}),
+        (bob, f"CREATE DOMAIN dmood AS {a}.mood; CREATE TYPE tagged AS (m {a}.mood);"
+              f"GRANT USAGE ON SCHEMA {b} TO PUBLIC; GRANT USAGE ON TYPE dmood, tagged TO PUBLIC;"
+              f"CREATE TABLE u(p {a}.pair, ms {a}.mood[], ref int REFERENCES {a}.t(id));"
+              f"INSERT INTO u VALUES ((1, 'ok'), '{{ok,meh}}', 1);"
+              f"CREATE VIEW v AS SELECT x, {a}.twice(id) FROM {a}.t;"
+              f"CREATE VIEW ops AS SELECT id OPERATOR({a}.===) 1 AS one, x COLLATE {a}.c1 AS cx FROM {a}.t;"
+              "CREATE TABLE log(what text); GRANT INSERT ON log TO PUBLIC", {bob}),
+        (carol, f"CREATE TABLE w(t {b}.tagged); INSERT INTO w VALUES (ROW('ok'))", {carol}),
+        (dave, f"CREATE TABLE w(d {b}.dmood); INSERT INTO w VALUES ('ok')", {dave}),
+        # Bob writes Alice's table and moves her sequence; Alice writes Bob's table.
+        (bob, f"SELECT {a}.add(2)", {alice}),
+        (bob, f"SELECT nextval('{a}.s')", {alice}),
+        (alice, f"INSERT INTO {b}.log VALUES ('hello')", {bob}),
+        # Alice changes what other accounts' rows and definitions print.
+        (alice, "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'", {alice, bob, carol, dave}),
+        (alice, "ALTER TABLE t RENAME COLUMN x TO label", {alice, bob}),
+        (alice, "ALTER TABLE t RENAME TO items", {alice, bob}),
+        (alice, "ALTER FUNCTION twice(int) RENAME TO double", {alice, bob}),
+        (alice, "ALTER TYPE pair ADD ATTRIBUTE note text", {bob}),    # Bob's rows print it
+        # Switches that only touch one catalog row.
+        (alice, "CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';"
+                "CREATE TRIGGER noted BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION note()", {alice}),
+        (alice, "ALTER TABLE items DISABLE TRIGGER noted", {alice}),
+        (alice, "SELECT setval('s', 100, false)", {alice}),
+        (bob, "TRUNCATE log", {bob}),
+        # Objects that leave a schema: moved to another one, or dropped with what depends on them.
+        (bob, f"GRANT CREATE ON SCHEMA {b} TO {ra}", {bob}),
+        # Objects that no account hashes, but that Bob's view names.
+        (alice, f"ALTER OPERATOR === (int, int) SET SCHEMA {b}", {bob}),
+        (alice, "ALTER COLLATION c1 RENAME TO c2", {bob}),
+        (alice, "CREATE TABLE gift(n int)", {alice}),
+        (alice, f"ALTER TABLE gift SET SCHEMA {b}", {alice, bob}),     # Alice keeps no trace of it
+        (alice, "DROP TABLE items CASCADE", {alice, bob}),
+        (alice, "DROP TYPE pair CASCADE", {alice, bob}),
+    ]
+    for wallet, sql, changed in steps:
+        before = states()
+        r = wallet.exec(sql, fee=10**5)
+        assert r["status"] == "ok", (sql, r)
+        after = states()
+        stale = node.q("SELECT l.id FROM sqlchain.ledger l, sqlchain.account_state(l.id) s "
+                       "WHERE s.bytes <> l.storage_bytes OR s.hash <> l.state_hash")
+        assert stale == [], sql
+        for w in changed:
+            assert after[w.acc_id] != before[w.acc_id], (sql, w.acc_id)
+
+
+def test_changed_accounts_count_only_the_blocks_writes(node, alice):
+    """PostgreSQL holds back a session's row counts for a while before reporting them (it reports
+    at most once a second), so the counters that sealing reads can also hold writes made before
+    the block, which differ from node to node. Sealing subtracts what they held at its start."""
+    while node.height() <= alice.acc_id:
+        node.mine()
+    alice.exec("CREATE TABLE t(x int)")
+    t = f"schema_{alice.acc_id}.t"
+    oid = str(node.su.execute(f"SELECT '{t}'::regclass::oid").fetchone()[0])
+    height = 1023 - alice.acc_id                       # not Alice's turn
+    for _ in range(10):
+        with node.su.transaction(force_rollback=True):     # a write before the block, undone
+            node.su.execute(f"INSERT INTO {t} VALUES (1)")
+        with node.su.transaction(force_rollback=True):
+            counts = node.su.execute("SELECT sqlchain.write_counts()").fetchone()[0]
+            if not counts.get(oid):
+                continue                                   # reported already: try again
+            changed = lambda: [r[0] for r in node.su.execute(           # noqa: E731
+                "SELECT sqlchain.changed_accounts(%s, %s)", [height, psycopg.types.json.Jsonb(counts)])]
+            assert alice.acc_id not in changed()
+            node.su.execute(f"INSERT INTO {t} VALUES (2)")              # a write in the block
+            assert alice.acc_id in changed()
+            return
+    pytest.fail("the counters never held the earlier write")
+
+
 def test_templates_and_failed_imports_keep_sequences(make_node, node, alice):
     """nextval() is not undone by a rollback: templates and rejected blocks put sequences back,
     so the next block numbers rows the same on every node."""
@@ -354,3 +457,12 @@ def test_pruning(node, alice):
         node.export(1)
     assert e.value.code == "SQ008"
     assert node.export(2) is not None
+    # A call only visits the blocks that became old enough since the last one.
+    assert node.q1("SELECT value FROM node.settings WHERE key = 'pruned_below'") == "3"   # open height 7 - 4
+    assert node.call("prune", 1) == 0
+    alice.exec("SELECT 'newer'")                  # block 7
+    for _ in range(5):
+        node.mine()
+    assert node.call("prune", 1) == 1             # blocks 3 to 8: only block 7 has a transaction
+    assert node.q1("SELECT value FROM node.settings WHERE key = 'pruned_below'") == "9"
+    assert node.q1("SELECT count(*) FROM sqlchain.tx_log WHERE signature IS NULL AND kind = 'exec'") == 2

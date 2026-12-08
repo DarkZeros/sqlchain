@@ -41,6 +41,8 @@ BEGIN
   EXECUTE format('ALTER DATABASE %I SET DateStyle = %L', current_database(), 'ISO, MDY');
   EXECUTE format('ALTER DATABASE %I SET IntervalStyle = %L', current_database(), 'postgres');
   EXECUTE format('ALTER DATABASE %I SET bytea_output = %L', current_database(), 'hex');
+  -- Sealing finds the accounts a block changed from the row counters (sqlchain.changed_accounts).
+  EXECUTE format('ALTER DATABASE %I SET track_counts = on', current_database());
 END
 $$;
 SELECT sqlchain.apply_database_settings();

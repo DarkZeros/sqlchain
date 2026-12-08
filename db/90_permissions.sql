@@ -133,7 +133,10 @@ END
 $$;
 
 -- After DDL from account SQL: unlogged tables lose their rows in a crash, and sequences with
--- CACHE > 1 hand out numbers per session; both would make nodes diverge.
+-- CACHE > 1 hand out numbers per session; both would make nodes diverge. So would columns that
+-- store object ids (oid, regclass, …) or transaction ids: the ids differ from node to node, and
+-- a regclass prints the name of the table it points to, which can change without its row
+-- changing (sealing would not know that the row's account changed).
 CREATE FUNCTION sqlchain.ddl_guard_end() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -156,6 +159,19 @@ BEGIN
                JOIN pg_sequence s ON s.seqrelid = dep.objid
               WHERE d.classid = 'pg_class'::regclass AND s.seqcache <> 1) THEN
     RAISE EXCEPTION 'sequences must use CACHE 1 in transactions';
+  END IF;
+  -- Columns of tables, materialized views and composite types (CREATE/ALTER TYPE report the type).
+  SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS typ INTO r
+    FROM pg_event_trigger_ddl_commands() d
+    JOIN pg_class c ON c.oid = CASE d.classid
+                                 WHEN 'pg_class'::regclass THEN d.objid
+                                 WHEN 'pg_type'::regclass THEN (SELECT typrelid FROM pg_type WHERE oid = d.objid)
+                               END
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+   WHERE c.relkind IN ('r', 'p', 'm', 'c', 'f') AND sqlchain_exec.holds_node_local(a.atttypid)
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'column %.% is of type %: its values would differ between nodes', r.relname, r.attname, r.typ;
   END IF;
 END
 $$;

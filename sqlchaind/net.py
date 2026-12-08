@@ -143,7 +143,7 @@ class NetDaemon:
 
     def known_work(self) -> int:
         return int(self.chain.value(
-            "SELECT greatest((SELECT max(chain_work) FROM sqlchain.blocks), "
+            "SELECT greatest((SELECT chain_work FROM sqlchain.blocks ORDER BY height DESC LIMIT 1), "
             "(SELECT max(chain_work) FROM node.block_store WHERE invalid IS NULL))"))
 
     def pull(self) -> int:

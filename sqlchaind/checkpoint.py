@@ -124,6 +124,9 @@ class Databases:
                                 dst.cursor().copy(f"COPY node.{t} FROM STDIN (FORMAT binary)") as inp:
                             for data in out:
                                 inp.write(data)
+                    # The copy's log comes from the checkpoint, which is never pruned: pruning
+                    # (sqlchain.prune) starts over.
+                    dst.execute("DELETE FROM node.settings WHERE key = 'pruned_below'")
                 src.close()
                 self._close_others(a, None, wait)
                 self.rename(a, self.live, self.old)

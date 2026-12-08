@@ -93,8 +93,186 @@ BEGIN
 END
 $$;
 
+-- Rows written so far in this session, per account table and per catalog, as PostgreSQL counts
+-- them (pg_stat_get_xact_tuples_*: inserted, updated and deleted, also in subtransactions that
+-- were rolled back). The counters keep the writes of transactions that ended in the last second
+-- or so until they are reported, and those differ from node to node: a block takes this at its
+-- start and sealing only counts what was written after (sqlchain.changed_accounts).
+CREATE FUNCTION sqlchain.write_counts() RETURNS jsonb
+LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
+  SELECT coalesce(jsonb_object_agg(c.oid::text, w.n), '{}')
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+         LATERAL (SELECT pg_stat_get_xact_tuples_inserted(c.oid) + pg_stat_get_xact_tuples_updated(c.oid)
+                         + pg_stat_get_xact_tuples_deleted(c.oid) AS n) w
+   WHERE c.relkind IN ('r', 'm') AND (n.nspname LIKE 'schema\_%' OR n.nspname = 'pg_catalog')
+     AND w.n > 0
+$$;
+
+-- Accounts whose schema may have changed since a block was last sealed: those seal_block hashes
+-- again, the others keep their storage_bytes and state_hash. p_counts is write_counts() at the
+-- start of the block. PostgreSQL records what the block changed, whoever changed it:
+--  * rows: the tables whose row counters moved since the block started;
+--  * definitions and privileges: the rows the block wrote to any catalog (their xmin), and the
+--    objects of other accounts that depend on them (pg_depend): their definitions print the
+--    names (of tables, columns, functions, operators, collations, …), their rows the values
+--    (enum labels, composite types). Rows hold no other reference to an object: columns of
+--    oid, regclass and the like are refused (sqlchain.ddl_guard_end);
+-- and sealing keeps the rest in sqlchain.account_marks:
+--  * objects dropped or moved to another schema leave no catalog row behind, but lower the
+--    number of objects in the schema (a new object in their place has a new row);
+--  * nextval() and setval() write no row: sequence positions are compared with the last seal's.
+-- Every input is the same on every node that runs the block, so every node lists the same
+-- accounts. Listing one that did not change only costs its hash; missing one would leave a
+-- state hash that no longer matches the contents (the same on every node) until the account
+-- changes again. Every block also hashes 1/1024 of the accounts in turn, so that would not last.
+CREATE FUNCTION sqlchain.changed_accounts(p_height bigint, p_counts jsonb) RETURNS SETOF bigint
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  written oid[];                            -- catalogs the block wrote to
+  seeds text;
+BEGIN
+  IF NOT current_setting('track_counts')::boolean THEN
+    RETURN QUERY SELECT id FROM sqlchain.ledger;       -- no counters: every account
+    RETURN;
+  END IF;
+
+  -- Rows.
+  RETURN QUERY
+    SELECT sqlchain.name_account(n.nspname, 'schema')
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind IN ('r', 'm') AND n.nspname LIKE 'schema\_%'
+       AND pg_stat_get_xact_tuples_inserted(c.oid) + pg_stat_get_xact_tuples_updated(c.oid)
+           + pg_stat_get_xact_tuples_deleted(c.oid) <> coalesce((p_counts ->> c.oid::text)::bigint, 0);
+
+  SELECT coalesce(array_agg(c.oid), '{}') INTO written
+    FROM pg_class c
+   WHERE c.relnamespace = 'pg_catalog'::regnamespace AND c.relkind = 'r'
+     AND pg_stat_get_xact_tuples_inserted(c.oid) + pg_stat_get_xact_tuples_updated(c.oid)
+         + pg_stat_get_xact_tuples_deleted(c.oid) <> coalesce((p_counts ->> c.oid::text)::bigint, 0);
+
+  -- Definitions and privileges: the objects whose catalog rows the block wrote, then whatever
+  -- depends on them. A catalog row stands for its object: its oid, or for the catalogs that
+  -- describe part of an object, the object (an attribute its table, an enum label its type…).
+  -- Shared catalogs (roles, databases) hold nothing of a schema; pg_namespace is seen below.
+  SELECT string_agg(format('SELECT %L::regclass::oid, %I FROM pg_catalog.%I WHERE age(xmin) <= 0',
+                           coalesce(m.class, c.relname), coalesce(m.col, 'oid'), c.relname), ' UNION ')
+    INTO seeds
+    FROM pg_class c
+    LEFT JOIN (VALUES ('pg_attribute', 'pg_class', 'attrelid'), ('pg_trigger', 'pg_class', 'tgrelid'),
+                      ('pg_rewrite', 'pg_class', 'ev_class'), ('pg_attrdef', 'pg_class', 'adrelid'),
+                      ('pg_policy', 'pg_class', 'polrelid'), ('pg_index', 'pg_class', 'indexrelid'),
+                      ('pg_inherits', 'pg_class', 'inhrelid'), ('pg_sequence', 'pg_class', 'seqrelid'),
+                      ('pg_partitioned_table', 'pg_class', 'partrelid'), ('pg_foreign_table', 'pg_class', 'ftrelid'),
+                      ('pg_enum', 'pg_type', 'enumtypid'), ('pg_range', 'pg_type', 'rngtypid'),
+                      ('pg_aggregate', 'pg_proc', 'aggfnoid'), ('pg_ts_config_map', 'pg_ts_config', 'mapcfg'),
+                      ('pg_statistic_ext_data', 'pg_statistic_ext', 'stxoid'))
+           AS m(cat, class, col) ON m.cat = c.relname
+   WHERE c.oid = ANY (written) AND NOT c.relisshared AND c.relname <> 'pg_namespace'
+     AND (m.cat IS NOT NULL
+          OR EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'oid'));
+  IF seeds IS NOT NULL THEN
+    RETURN QUERY EXECUTE format($q$
+      WITH RECURSIVE objs(classid, objid) AS (
+          %s
+        UNION
+        SELECT x.classid, x.objid
+          FROM objs o, LATERAL (
+                 SELECT d.classid, d.objid FROM pg_depend d
+                  WHERE d.refclassid = o.classid AND d.refobjid = o.objid
+                 UNION ALL           -- a table's row type, which columns of other tables use
+                 SELECT 'pg_type'::regclass::oid, c.reltype FROM pg_class c
+                  WHERE o.classid = 'pg_class'::regclass AND c.oid = o.objid AND c.reltype <> 0) x
+      )
+      SELECT sqlchain.name_account(n.nspname, 'schema')
+        FROM objs o
+        JOIN pg_namespace n ON n.oid = CASE o.classid
+          WHEN 'pg_class'::regclass THEN (SELECT relnamespace FROM pg_class WHERE oid = o.objid)
+          WHEN 'pg_type'::regclass THEN (SELECT typnamespace FROM pg_type WHERE oid = o.objid)
+          WHEN 'pg_proc'::regclass THEN (SELECT pronamespace FROM pg_proc WHERE oid = o.objid)
+          WHEN 'pg_constraint'::regclass THEN (SELECT connamespace FROM pg_constraint WHERE oid = o.objid)
+          WHEN 'pg_operator'::regclass THEN (SELECT oprnamespace FROM pg_operator WHERE oid = o.objid)
+          WHEN 'pg_collation'::regclass THEN (SELECT collnamespace FROM pg_collation WHERE oid = o.objid)
+          WHEN 'pg_conversion'::regclass THEN (SELECT connamespace FROM pg_conversion WHERE oid = o.objid)
+          WHEN 'pg_opclass'::regclass THEN (SELECT opcnamespace FROM pg_opclass WHERE oid = o.objid)
+          WHEN 'pg_opfamily'::regclass THEN (SELECT opfnamespace FROM pg_opfamily WHERE oid = o.objid)
+          WHEN 'pg_statistic_ext'::regclass THEN (SELECT stxnamespace FROM pg_statistic_ext WHERE oid = o.objid)
+          WHEN 'pg_ts_config'::regclass THEN (SELECT cfgnamespace FROM pg_ts_config WHERE oid = o.objid)
+          WHEN 'pg_ts_dict'::regclass THEN (SELECT dictnamespace FROM pg_ts_dict WHERE oid = o.objid)
+          WHEN 'pg_ts_parser'::regclass THEN (SELECT prsnamespace FROM pg_ts_parser WHERE oid = o.objid)
+          WHEN 'pg_ts_template'::regclass THEN (SELECT tmplnamespace FROM pg_ts_template WHERE oid = o.objid)
+          WHEN 'pg_rewrite'::regclass THEN
+            (SELECT c.relnamespace FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class WHERE r.oid = o.objid)
+          WHEN 'pg_trigger'::regclass THEN
+            (SELECT c.relnamespace FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE t.oid = o.objid)
+          WHEN 'pg_attrdef'::regclass THEN
+            (SELECT c.relnamespace FROM pg_attrdef a JOIN pg_class c ON c.oid = a.adrelid WHERE a.oid = o.objid)
+          WHEN 'pg_policy'::regclass THEN
+            (SELECT c.relnamespace FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE p.oid = o.objid)
+          END                        -- objects outside schemas (casts, languages, …): none
+       WHERE n.nspname LIKE 'schema\_%%'
+    $q$, seeds);
+  END IF;
+  -- Schema privileges, and new accounts.
+  IF 'pg_namespace'::regclass = ANY (written) THEN
+    RETURN QUERY
+      SELECT sqlchain.name_account(nspname, 'schema') FROM pg_namespace
+       WHERE age(xmin) <= 0 AND nspname LIKE 'schema\_%';
+  END IF;
+
+  -- Objects dropped or moved away: the number of objects in each schema.
+  IF written && '{pg_class, pg_constraint, pg_trigger, pg_proc, pg_type}'::regclass[]::oid[] THEN
+    RETURN QUERY
+      WITH counted AS (
+        SELECT sqlchain.name_account(n.nspname, 'schema') AS acc_id, count(*) AS objects
+          FROM (SELECT relnamespace AS ns FROM pg_class
+                UNION ALL SELECT connamespace FROM pg_constraint
+                UNION ALL SELECT c.relnamespace FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+                UNION ALL SELECT pronamespace FROM pg_proc
+                UNION ALL SELECT typnamespace FROM pg_type) o
+          JOIN pg_namespace n ON n.oid = o.ns
+         WHERE n.nspname LIKE 'schema\_%'
+         GROUP BY 1
+      ), changed AS (
+        SELECT coalesce(c.acc_id, m.acc_id) AS acc_id, coalesce(c.objects, 0) AS objects
+          FROM counted c FULL JOIN sqlchain.account_marks m ON m.acc_id = c.acc_id
+         WHERE coalesce(c.objects, 0) <> coalesce(m.objects, 0)
+      ), noted AS (
+        INSERT INTO sqlchain.account_marks AS m (acc_id, objects) SELECT acc_id, objects FROM changed
+        ON CONFLICT (acc_id) DO UPDATE SET objects = excluded.objects
+      )
+      SELECT acc_id FROM changed;
+  END IF;
+
+  -- Sequence positions.
+  RETURN QUERY
+    WITH now AS (
+      SELECT sqlchain.name_account(n.nspname, 'schema') AS acc_id,
+             sha256(convert_to(string_agg(c.relname || ' ' || s.last_value || ' ' || s.is_called, ','
+                                          ORDER BY c.relname COLLATE "C"), 'UTF8')) AS sequences
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+             pg_get_sequence_data(c.oid) s
+       WHERE c.relkind = 'S' AND n.nspname LIKE 'schema\_%'
+       GROUP BY 1
+    ), changed AS (
+      SELECT coalesce(w.acc_id, m.acc_id) AS acc_id, w.sequences
+        FROM now w FULL JOIN (SELECT * FROM sqlchain.account_marks WHERE sequences IS NOT NULL) m
+          ON m.acc_id = w.acc_id
+       WHERE w.sequences IS DISTINCT FROM m.sequences
+    ), noted AS (
+      INSERT INTO sqlchain.account_marks AS m (acc_id, sequences) SELECT acc_id, sequences FROM changed
+      ON CONFLICT (acc_id) DO UPDATE SET sequences = excluded.sequences
+    )
+    SELECT acc_id FROM changed;
+
+  -- And 1/1024 of the accounts, in turn.
+  RETURN QUERY SELECT id FROM sqlchain.ledger WHERE id % 1024 = p_height % 1024;
+END
+$$;
+
 -- Seal the open block. Shared by templates, imports and genesis, so all compute the same.
-CREATE FUNCTION sqlchain.seal_block(p_ts bigint, p_difficulty bigint, p_server_pub bytea, p_miner_pub bytea)
+-- p_counts: sqlchain.write_counts() when the block started.
+CREATE FUNCTION sqlchain.seal_block(p_ts bigint, p_difficulty bigint, p_server_pub bytea, p_miner_pub bytea,
+                                    p_counts jsonb)
 RETURNS sqlchain.blocks
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -132,7 +310,8 @@ BEGIN
   END LOOP;
   -- Account sizes and contents: where they changed, rent up to this block is charged at the old
   -- rate and the new rate applies from the next block.
-  FOR a IN SELECT id, storage_bytes, state_hash FROM sqlchain.ledger ORDER BY id LOOP
+  FOR a IN SELECT id, storage_bytes, state_hash FROM sqlchain.ledger
+            WHERE id IN (SELECT sqlchain.changed_accounts(b.height, p_counts)) ORDER BY id LOOP
     s := sqlchain.account_state(a.id);
     IF s.bytes <> a.storage_bytes OR s.hash <> a.state_hash THEN
       PERFORM sqlchain.settle_rent(a.id, b.height);
@@ -180,6 +359,7 @@ DECLARE
   miner bytea;
   st sqlchain.chain_state;
   seqs jsonb;
+  counts jsonb;
   v_ts bigint;
   r record;
   o record;
@@ -209,6 +389,7 @@ BEGIN
     RAISE EXCEPTION 'this node has no genesis block' USING ERRCODE = 'SQ008';
   END IF;
   v_ts := greatest(sqlchain.now_ms(), st.last_ts, (sqlchain.tip()).ts + 1);
+  counts := sqlchain.write_counts();
   seqs := sqlchain.sequence_state();
   BEGIN
     -- Several passes: a transaction can make another one valid (a transfer creates the account
@@ -239,7 +420,7 @@ BEGIN
     FOR o IN SELECT idx FROM sqlchain.coinbase_outputs(miner, server) LOOP
       PERFORM sqlchain.apply_coinbase(o.idx, miner, server, v_ts);
     END LOOP;
-    b := sqlchain.seal_block(v_ts, sqlchain.next_difficulty(st.open_height), server, miner);
+    b := sqlchain.seal_block(v_ts, sqlchain.next_difficulty(st.open_height), server, miner, counts);
     out := jsonb_build_object(
       'header', sqlchain.block_json(b),
       'entries', coalesce((SELECT jsonb_agg(sqlchain.entry_json(l) ORDER BY l.seq)
@@ -339,6 +520,7 @@ DECLARE
   pow bytea;
   cb int[] := '{}';
   seqs jsonb;
+  counts jsonb;
 BEGIN
   PERFORM sqlchain.entry_guard();
   PERFORM sqlchain.chain_lock();
@@ -392,6 +574,7 @@ BEGIN
 
   -- A rejected block is rolled back, but sequence positions are not: they are put back, or this
   -- node would number rows differently from the others in the next blocks.
+  counts := sqlchain.write_counts();
   seqs := sqlchain.sequence_state();
   BEGIN
     FOR e IN SELECT value FROM jsonb_array_elements(p_block -> 'entries') ORDER BY (value ->> 'seq')::bigint
@@ -407,7 +590,7 @@ BEGIN
       RAISE EXCEPTION 'block %: the coinbase must be outputs % (has %)', h,
         ARRAY(SELECT idx FROM sqlchain.coinbase_outputs(miner, server)), cb USING ERRCODE = 'SQ011';
     END IF;
-    b := sqlchain.seal_block(v_ts, d, server, miner);
+    b := sqlchain.seal_block(v_ts, d, server, miner, counts);
     IF b.n_entries IS DISTINCT FROM (hd ->> 'n_entries')::int
        OR b.tx_root IS DISTINCT FROM sqlchain.hex(hd ->> 'tx_root') THEN
       RAISE EXCEPTION 'block %: entries differ (tx_root % here, % in the block)', h,
@@ -442,19 +625,27 @@ $$;
 -- Headers and entry hashes stay, so the chain can still be verified; a pruned node cannot
 -- serve those blocks to nodes that sync from scratch. Blocks after the final checkpoint
 -- (final_height) and the last confirmations + 1 blocks are always kept: a checkpoint restore
--- replays them.
+-- replays them. The node setting pruned_below remembers where the last call stopped, so a call
+-- only visits the blocks that became old enough since (the network daemon calls it every 10 s).
+-- A reorganisation swaps in a copy of the unpruned checkpoint and clears it (checkpoint.py).
 CREATE FUNCTION sqlchain.prune(p_keep_blocks bigint) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   n bigint;
   keep bigint := greatest(p_keep_blocks, sqlchain.cfg('confirmations') + 1,
                           sqlchain.block_height() - sqlchain.node_setting('final_height')::bigint);
+  below bigint := sqlchain.block_height() - keep;
+  done bigint := coalesce(sqlchain.node_setting('pruned_below')::bigint, 0);
 BEGIN
   PERFORM sqlchain.entry_guard();
+  IF below <= done THEN
+    RETURN 0;
+  END IF;
   UPDATE sqlchain.tx_log SET payload = NULL, signature = NULL
-   WHERE height < sqlchain.block_height() - keep
+   WHERE height >= done AND height < below
      AND kind IN ('exec', 'query', 'transfer') AND signature IS NOT NULL;
   GET DIAGNOSTICS n = ROW_COUNT;
+  PERFORM sqlchain.configure_node(jsonb_build_object('pruned_below', below::text));
   RETURN n;
 END
 $$;
@@ -501,6 +692,7 @@ DECLARE
   amt bigint;
   b sqlchain.blocks;
   pow bytea;
+  counts jsonb := sqlchain.write_counts();
 BEGIN
   IF EXISTS (SELECT 1 FROM sqlchain.chain_state) THEN
     RAISE EXCEPTION 'genesis was already applied';
@@ -544,7 +736,7 @@ BEGIN
     PERFORM sqlchain.log_entry(ts, 'genesis', NULL, i, 0, 0, NULL, NULL, pub, amt, NULL, NULL,
                                sqlchain.unsigned_tx_hash('genesis', 0, i, pub, amt, NULL), 'ok', NULL);
   END LOOP;
-  b := sqlchain.seal_block(ts, 0, sqlchain.zero_pub(), sqlchain.zero_pub());
+  b := sqlchain.seal_block(ts, 0, sqlchain.zero_pub(), sqlchain.zero_pub(), counts);
   pow := sqlchain.pow_hash(b.block_hash, 0);
   UPDATE sqlchain.blocks SET nonce = 0, pow_hash = pow WHERE height = 0;
   UPDATE sqlchain.chain_state SET chain_id = pow;

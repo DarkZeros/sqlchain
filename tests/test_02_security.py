@@ -197,7 +197,7 @@ def test_anonymous_is_read_only(node):
 
 def test_node_role_cannot_call_internals(node):
     for sql in ["SELECT sqlchain.credit('\\x02'::bytea, 1)",
-                "SELECT sqlchain.seal_block(0, 0, '\\x00', '\\x00')",
+                "SELECT sqlchain.seal_block(0, 0, '\\x00', '\\x00', '{}')",
                 "SELECT sqlchain.restore_sequences('{}')",
                 "SELECT sqlchain.apply_database_settings()",
                 "SELECT sqlchain.init_genesis('{}')",
@@ -275,6 +275,16 @@ def test_free_reads(node, alice):
     ("CREATE TABLE u(id int GENERATED ALWAYS AS IDENTITY (CACHE 5))", "CACHE 1"),
     ("CREATE RULE r AS ON INSERT TO t DO ALSO NOTHING", "CREATE RULE"),
     ("DROP SCHEMA schema_1 CASCADE", "DROP SCHEMA"),
+    # Columns that could store object or transaction ids, however the values would get there.
+    ("CREATE TABLE u(r regclass DEFAULT 't')", "u.r is of type regclass"),
+    ("ALTER TABLE t ADD COLUMN r regclass[]", "t.r is of type regclass"),
+    ("CREATE TYPE w AS (n int, r regtype)", "w.r is of type regtype"),
+    ("CREATE TYPE w AS (n int); ALTER TYPE w ADD ATTRIBUTE r oid", "w.r is of type oid"),
+    ("CREATE DOMAIN d AS xid; CREATE TABLE u(x d)", "u.x is of type schema_"),
+    ("CREATE TYPE r AS RANGE (subtype = oid); CREATE TABLE u(x r)", "u.x is of type schema_"),
+    ("CREATE TABLE u(x int); ALTER TABLE u ALTER x TYPE pg_lsn USING '0/0'", "u.x is of type pg_lsn"),
+    # Values of such types are refused also inside ranges and composite types.
+    ("CREATE TYPE r AS RANGE (subtype = oid); SELECT '[1,2]'::r", "differ between nodes"),
 ])
 def test_nondeterminism_is_rejected(alice, sql, match):
     alice.exec("CREATE TABLE IF NOT EXISTS t(x int)")

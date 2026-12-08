@@ -255,6 +255,27 @@ def test_final_checkpoint_follows_the_tip(pair):
     assert a.call("prune", 0) == 0
 
 
+def test_pruning_starts_over_after_a_reorganisation(pair):
+    """The swapped-in copy comes from the checkpoint, which is never pruned: the next prune goes
+    over the old blocks again instead of resuming where it stopped on the database it replaced."""
+    a, b = pair
+    Wallet(a, ALICE).exec("SELECT 'old'")              # block 1, on both chains
+    for _ in range(5):
+        a.mine()
+    b.receive(*[a.export(h) for h in range(1, 7)])
+    b.step()
+    a.step()                                           # final at 3
+    assert a.call("prune", 0) == 1                     # block 1's transaction
+    assert a.call("prune", 0) == 0
+    a.mine()                                           # a: block 7
+    b.mine()
+    b.mine()                                           # b: blocks 7 and 8, more work
+    a.receive(b.export(7), b.export(8))
+    assert a.step()["reorg"]["fork"] == 6
+    assert a.q1("SELECT signature IS NULL FROM sqlchain.tx_log WHERE height = 1 AND kind = 'exec'") is False
+    assert a.call("prune", 0) == 1
+
+
 def test_an_interrupted_swap_is_finished(pair):
     a, _ = pair
     e = a.engine()

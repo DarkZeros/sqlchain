@@ -234,7 +234,7 @@ sqlchain.py            node manager: build, local, init, start, stop, status, ps
 crypto.py, miner.py    the original key helper and standalone miner (sqlchaind replaces both;
                        miner.py still hashes the older header)
 postgres/              submodule: PostgreSQL REL_18_0
-pg_ecdsa_verify/       submodule: secp256k1 ECDSA verification extension (fork with 33-byte keys)
+pg_ecdsa_verify/       submodule: secp256k1 ECDSA verification extension (fork: 33-byte keys, libsecp256k1)
 docs/                  ARCHITECTURE.md, NETWORK.md, MESSAGING.md, ANDROID.md
 ```
 
@@ -248,8 +248,9 @@ The most important ones (the full list is in [TASKS.md](TASKS.md#known-limitatio
   copies the database and replays blocks.
 - **No hardening for the internet yet.** There is no TLS, no rate limiting, and peer URLs are announced
   without authentication. Local PostgreSQL connections use `trust` authentication.
-- Sealing recomputes every account's size and content hash: O(state) per block. Each node replays
-  every block twice (live database and checkpoint).
+- Sealing hashes again only the accounts a block changed, and 1/1024 of the others in turn. A hand
+  edit of a node's database is therefore found when a block changes that account or its turn comes,
+  not at the next block. Each node replays every block twice (live database and checkpoint).
 - Account SQL must give the same result on every node. Some results depend on row order, such as
   `LIMIT` without `ORDER BY`. Nodes detect the mismatch and refuse the block; they do not prevent it.
 - Every node needs the same PostgreSQL build, `initdb --no-locale -E UTF8`, and the database name `sqlchain`.

@@ -209,7 +209,7 @@ class Consensus:
         """The valid stored block with more chain work than the live tip, if any."""
         rows = self.chain.rows(
             "SELECT pow_hash, height, chain_work FROM node.block_store WHERE invalid IS NULL "
-            "AND chain_work > (SELECT max(chain_work) FROM sqlchain.blocks) "
+            "AND chain_work > (SELECT chain_work FROM sqlchain.blocks ORDER BY height DESC LIMIT 1) "
             "ORDER BY chain_work DESC, received_at LIMIT 1")
         return rows[0] if rows else None
 
@@ -302,7 +302,7 @@ class Consensus:
                     self.mark_invalid(pw, e.message)
                     break
                 imported += 1
-            work = c.execute("SELECT max(chain_work) FROM sqlchain.blocks").fetchone()[0]
+            work = c.execute("SELECT chain_work FROM sqlchain.blocks ORDER BY height DESC LIMIT 1").fetchone()[0]
         tip = self.tip()
         if imported == 0 or work <= tip["chain_work"]:
             self.dbs.drop(self.dbs.next)

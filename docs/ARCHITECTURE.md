@@ -103,7 +103,7 @@ block 0. `coinbase` entries pay the block reward and the builder's share of the 
 msg = 'SQLCHAIN/tx/v1' ‖ chain_id (32) ‖ kind (1: exec 1, query 2, transfer 3)
     ‖ int8(acc_id) ‖ int8(nonce) ‖ int8(fee) ‖ int8(ref_height)
     ‖ fee_to (33) ‖ to_pub (33) ‖ int8(amount) ‖ sha256(utf8(payload))
-signature = secp256k1 ECDSA over sha256(msg), 64 bytes r‖s     (checked by pg_ecdsa_verify)
+signature = secp256k1 ECDSA over sha256(msg), 64 bytes r‖s     (pg_ecdsa_verify: libsecp256k1, low or high s)
 tx_hash   = sha256(msg)
 ```
 
@@ -139,6 +139,11 @@ state:
              "result": {"columns": ["id", "at"], "rows": [[1, "2026-12-07 12:21:02.961+00"]],
                         "rows_affected": 1, "truncated": false}}}
 ```
+
+The dry run replays the account's earlier pooled transactions first. When more than
+`dry_run_max_pending` of them (a node setting, 16 by default) are waiting, it is skipped:
+`"dry_run": {"status": "skipped", "pending": n}`. Replaying them all for every new transaction
+would cost O(n²) under the chain lock.
 
 `GET /tx/{tx_hash}` then gives the logged entry, with its `status` (`ok` or `error`), `seq` and
 `height`, once a block includes it. A paid `query` (`sqlchain.serve_query`) answers at once with
@@ -225,7 +230,8 @@ pgrx function that does the following:
 - For state-changing SQL, installs a **post-parse-analysis hook** that rejects values that differ
   between nodes:
   - system columns (`xmin`, `ctid`, …);
-  - OID, xid and LSN typed values (except the regclass constant in `nextval('seq')`);
+  - OID, xid and LSN typed values, also inside domains, arrays, ranges and composite types
+    (except the regclass constant in `nextval('seq')`);
   - whole-row references to catalogs;
   - `session_user` and `current_catalog`.
 
@@ -241,7 +247,11 @@ Around it, in SQL (`db/90_permissions.sql`):
 - **DDL guards (event triggers):**
   - no `CREATE RULE`, schemas, extensions, publications or subscriptions from account SQL;
   - no unlogged tables;
-  - sequences must use `CACHE 1`.
+  - sequences must use `CACHE 1`;
+  - no columns of tables or composite types that could hold such values (`oid`, `regclass`, `xid`,
+    …, also through a domain, an array, a range or a composite type). A value can reach a column
+    without a statement of that type (a column default, `ALTER … USING`, a PL/pgSQL assignment),
+    and a `regclass` prints the name of its table, which changes without its row changing.
 - **Public chain state for account SQL:** `chain_state`, `ledger` and the header columns of `blocks`.
   The log, the signatures and the miner fields are not included, because they can differ between
   nodes at the same log position (pruning, and the time a block is imported).
@@ -255,13 +265,21 @@ Around it, in SQL (`db/90_permissions.sql`):
   signature;
 - the timestamp the SQL saw (`ts`);
 - the outcome (`status`, `error`);
-- who received the fee (`fee_acc`);
-- `entry_hash`:
+- who received the fee (`fee_acc`).
+
+Its `entry_hash` chains it into the block's `tx_root`. It is computed from the columns above,
+not stored, and so is the payload's hash (`sqlchain.entry_json` adds both):
 
 ```text
 entry_hash = sha256('SQLCHAIN/entry/v1' ‖ int8(seq) ‖ int8(ts) ‖ tx_hash ‖ ok (1 byte) ‖ int8(fee_acc))
 tx_root    = h_n, where h_0 = 32 zero bytes and h_i = sha256(h_{i−1} ‖ entry_hash_i)
 ```
+
+The log grows with the chain, so it stores only what cannot be derived. Its columns are ordered
+fixed-width first (less alignment padding). `tx_hash` has a hash index rather than a unique
+B-tree, at half the size: it is unique by construction (`check_tx` refuses a transaction already
+in the log; coinbase and genesis hashes commit to their height and output index). The index on
+the sender covers only entries that have one. `blocks.pow_hash` has a hash index too.
 
 Timestamps never decrease. `chain_state` keeps the open height, the last `seq` and `ts`, and the
 open block's running `tx_root`.
@@ -294,8 +312,21 @@ that may apply later.
 ### 7.2 Sealing (`sqlchain.seal_block`, shared by templates, imports and genesis)
 
 1. Delete accounts whose `expires_at` is before this block (§8).
-2. Recompute every account's logical size and content hash (`sqlchain.account_state`). Where they
-   changed, charge rent up to this block at the old rate, then set the new rate.
+2. Recompute the logical size and content hash (`sqlchain.account_state`) of the accounts the
+   block may have changed (`sqlchain.changed_accounts`), and of 1/1024 of the accounts in turn
+   (`id % 1024 = height % 1024`). Where they changed, charge rent up to this block at the old
+   rate, then set the new rate. What the block changed is what PostgreSQL records, whoever made
+   the change, not who sent the transactions:
+   - rows: the tables whose row counters moved since the block started (`sqlchain.write_counts()`
+     at the start; the counters also hold the last transactions before it, which differ from
+     node to node);
+   - definitions and privileges: the rows the block wrote to any catalog (their `xmin`), and the
+     objects of other accounts that depend on them (`pg_depend`): a renamed table, column,
+     function, operator, collation or enum label changes what their definitions and rows print;
+   - objects dropped or moved away (per-schema object counts) and sequence positions, compared
+     with the last seal's in `sqlchain.account_marks`, a node-side table.
+
+   Every node that runs the block gets the same list.
 3. Write the header:
 
 ```text
@@ -308,7 +339,8 @@ prev_hash   = pow_hash of the previous block (zeros for block 0)
 chain_work  = chain_work of the previous block + difficulty
 ```
 
-`state_hash` covers each account's tables (rows in text form, sorted bytewise) and functions. The
+`state_hash` covers each account's tables (each table's rows as a set: the SHA-256 of the sorted
+SHA-256 digests of the rows in text form, `sqlchain_exec.set_hash`) and functions. The
 `ledger_hash` is therefore the **state hash** of the database after the block: it commits to all
 account data, not just balances. The block's timestamp must be after the previous block's and not
 before its last entry, and at most `max_future_ms` ahead of the importing node's clock (SQ014: not
@@ -447,8 +479,13 @@ Every node must compute exactly what the block's builder computed. Besides the s
 
 ## 10. Known limitations of the design
 
-- **O(state) per block.** Sealing recomputes the size and hash of every account, including those
-  that did not change. Track dirty accounts (event triggers and row triggers) to fix this.
+- **Changes outside blocks.** Sealing hashes again the accounts the block changed, as PostgreSQL
+  records it (`sqlchain.changed_accounts`), and 1/1024 of the accounts in turn. A change made
+  outside a block, such as a hand edit of one node's database, is found when a block changes that
+  account or its turn comes (at most 1024 blocks), not at the next block. Per block, sealing still
+  reads every table's counters and every sequence: O(tables), but no rows. A transaction that a
+  builder tries and drops (it never enters a block) can add to the builder's list: that only
+  costs it a hash.
 - **Row-order dependence** (§9) is detected, not prevented.
 - **Shared tables.** The sandbox refuses another account's code unless it runs as its owner (§5).
   A table that grants writes to others therefore cannot have invoker triggers or defaults. The

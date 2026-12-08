@@ -371,6 +371,21 @@ def test_dry_run(node, alice):
     assert b["results"][r["tx_hash"]]["status"] == "error"      # (a JSON object: in no order)
 
 
+def test_dry_run_skipped_behind_a_long_queue(node, alice):
+    """Past dry_run_max_pending earlier pooled transactions of the same account, the dry run is
+    skipped rather than replaying them all for every new one (O(n²) under the chain lock)."""
+    node.call("configure_node", {"dry_run_max_pending": "2"}, conn=node.su)
+    alice.auto_mine = False
+    rs = [alice.exec(f"SELECT {i}") for i in range(4)]
+    assert [r["dry_run"]["status"] for r in rs] == ["ok", "ok", "ok", "skipped"]
+    assert rs[2]["dry_run"]["result"]["rows"] == [[2]] and rs[3]["dry_run"]["pending"] == 3
+    assert all(r["accepted"] for r in rs)                           # pooled all the same
+    b = node.mine()
+    assert sorted(r["status"] for r in b["results"].values()) == ["ok"] * 4
+    # Transactions already in the log do not count, even before the pool forgets them.
+    assert alice.exec("SELECT 4")["dry_run"]["result"]["rows"] == [[4]]
+
+
 def test_timed_out_transactions_are_not_included(node, alice):
     r = alice.exec("SELECT count(*) FROM generate_series(1, 10000000000)")
     assert r["status"] == "pending" and r["dry_run"]["code"] == "SQ013"

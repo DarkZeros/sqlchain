@@ -396,6 +396,8 @@ def test_refused_blocks_are_reported(make_node, make_api):
     a.mine()
     settle([a, b])
     b.node.su.execute("UPDATE schema_1.t SET x = 2")      # b's state no longer matches the chain
+    # Sealing hashes the accounts a block changes (and others in turn): block 2 changes Alice's.
+    Client(a.url, ALICE).exec("INSERT INTO t VALUES (3)")
     a.mine()
     a.step()                                              # pushed to b, refused there
     b.step()

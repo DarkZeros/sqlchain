@@ -38,30 +38,35 @@ CREATE INDEX ledger_expires_at ON sqlchain.ledger (expires_at);
 CREATE TYPE sqlchain.tx_kind AS ENUM ('genesis', 'exec', 'query', 'transfer', 'coinbase');
 CREATE TYPE sqlchain.tx_status AS ENUM ('ok', 'error');
 
--- The log: every entry of every block, in execution order.
+-- The log: every entry of every block, in execution order. It grows with the chain (one row per
+-- coinbase output and per transaction), so it keeps what cannot be derived: an entry's hash
+-- (sqlchain.entry_hash) and its payload's hash are computed when they are needed
+-- (sqlchain.entry_json). Columns are ordered fixed-width first, which saves alignment padding.
 CREATE TABLE sqlchain.tx_log (
   seq          bigint PRIMARY KEY,
   height       bigint NOT NULL,
   ts           bigint NOT NULL,           -- what now() returned to the transaction (ms)
-  kind         sqlchain.tx_kind NOT NULL,
   acc_id       bigint,                    -- sender (exec, query, transfer)
   nonce        bigint,                    -- sender nonce; coinbase: output index
   fee          bigint NOT NULL DEFAULT 0,
   ref_height   bigint,                    -- query: height seen by the client; coinbase: its block
-  fee_to       bytea,                     -- query: the node that served it (as signed)
   fee_acc      bigint,                    -- query: the account that received the fee
-  to_pub       bytea,                     -- transfer/coinbase/genesis recipient
   amount       bigint,
-  payload      text,                      -- SQL (exec, query), genesis config; NULL once pruned
-  payload_hash bytea,
-  signature    bytea,                     -- NULL once pruned
-  tx_hash      bytea  NOT NULL UNIQUE,
+  kind         sqlchain.tx_kind NOT NULL,
   status       sqlchain.tx_status NOT NULL,
-  error        text,
-  entry_hash   bytea  NOT NULL
+  fee_to       bytea,                     -- query: the node that served it (as signed)
+  to_pub       bytea,                     -- transfer/coinbase/genesis recipient
+  tx_hash      bytea  NOT NULL,
+  signature    bytea,                     -- NULL once pruned
+  payload      text,                      -- SQL (exec, query), genesis config; NULL once pruned
+  error        text
 );
-CREATE INDEX tx_log_height ON sqlchain.tx_log (height, seq);
-CREATE INDEX tx_log_acc ON sqlchain.tx_log (acc_id, seq);
+-- tx_hash is unique by construction: check_tx refuses a transaction already in the log, and
+-- coinbase and genesis hashes commit to their height and output index. A hash index serves the
+-- lookups at half the size of a unique B-tree.
+CREATE INDEX tx_log_tx_hash ON sqlchain.tx_log USING hash (tx_hash);
+CREATE INDEX tx_log_height ON sqlchain.tx_log (height);
+CREATE INDEX tx_log_acc ON sqlchain.tx_log (acc_id, seq) WHERE acc_id IS NOT NULL;
 
 -- Block headers of this node's chain (the heaviest it knows, docs/NETWORK.md). A row is written
 -- when the block is sealed, and completed with the signature and proof of work in the same
@@ -80,7 +85,19 @@ CREATE TABLE sqlchain.blocks (
   chain_work  numeric NOT NULL,           -- sum of the difficulties from block 0 to this one
   server_sig  bytea,                      -- server's signature of seal_message (not on block 0)
   nonce       bigint,
-  pow_hash    bytea UNIQUE                -- sha256(block_hash || nonce): the block's id
+  pow_hash    bytea                       -- sha256(block_hash || nonce): the block's id
+);
+-- pow_hash is unique by construction (block_hash commits to the height). Hash index, as tx_hash.
+CREATE INDEX blocks_pow_hash ON sqlchain.blocks USING hash (pow_hash);
+
+-- What sealing last saw of each account's schema that PostgreSQL does not record as a change of
+-- the transaction (sqlchain.changed_accounts): how many objects it holds, which falls when one is
+-- dropped or moved to another schema, and where its sequences are. Node-local, not part of the
+-- state; a missing row is an account without objects or sequences.
+CREATE TABLE sqlchain.account_marks (
+  acc_id    bigint PRIMARY KEY,
+  objects   bigint NOT NULL DEFAULT 0,
+  sequences bytea                         -- sha256 of its sequences' positions
 );
 
 -- Node-local ------------------------------------------------------------------------------------

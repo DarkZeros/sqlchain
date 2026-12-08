@@ -183,11 +183,18 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
   SELECT (p_bytes * sqlchain.cfg('rent_per_kib_block') + 1023) / 1024
 $$;
 
+-- Account of a schema (schema_<id>) or of a role (role_<id>); NULL for any other.
+CREATE FUNCTION sqlchain.name_account(p_name name, p_prefix text) RETURNS bigint
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+  SELECT CASE WHEN p_name ~ ('^' || p_prefix || '_[1-9][0-9]{0,17}$')
+              THEN substr(p_name, length(p_prefix) + 2)::bigint END
+$$;
+
 -- Logical size and content hash of an account's schema. Every node computes the same values
--- from the same contents: rows are hashed in their text form, sorted bytewise, with fixed
--- output settings; with them the definitions that change what later transactions do
--- (privileges, views, indexes, constraints, triggers, sequence positions, functions, types).
--- Physical sizes are not included.
+-- from the same contents: each table's rows are hashed in their text form, with fixed output
+-- settings, as a set (the SHA-256 of their sorted SHA-256 digests); with them the definitions
+-- that change what later transactions do (privileges, views, indexes, constraints, triggers,
+-- sequence positions, functions, types). Physical sizes are not included.
 CREATE FUNCTION sqlchain.account_state(p_id bigint, OUT bytes bigint, OUT hash bytea)
 LANGUAGE plpgsql STABLE
 SET search_path = pg_catalog
@@ -237,10 +244,11 @@ BEGIN
       SELECT string_agg(quote_ident(attname) || ' ' || format_type(atttypid, atttypmod)
                         || CASE WHEN attnotnull THEN ' not null' ELSE '' END, ', ' ORDER BY attnum)
         INTO cols FROM pg_attribute WHERE attrelid = r.oid AND attnum > 0 AND NOT attisdropped;
+      -- The rows, in any order (sqlchain_exec.set_hash). ONLY: a child table's rows are its own.
       EXECUTE format(
         'SELECT coalesce(sum(pg_column_size(t.*)), 0)::bigint,
-                sha256(convert_to(coalesce(string_agg((t.*)::text, E''\n'' ORDER BY (t.*)::text COLLATE "C"), ''''), ''UTF8''))
-           FROM %I.%I t', sch, r.relname) INTO rb, rh;
+                sqlchain_exec.set_hash((t.*)::text)
+           FROM ONLY %I.%I t', sch, r.relname) INTO rb, rh;
       bytes := bytes + rb;
       h := sha256(h || sqlchain.utf8(r.relname || '(' || coalesce(cols, '') || ')' || r.acl || def) || rh);
     ELSE
@@ -344,6 +352,7 @@ LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
   EXECUTE format('DROP OWNED BY %I CASCADE', 'role_' || p_id);
   DELETE FROM sqlchain.ledger WHERE id = p_id;
+  DELETE FROM sqlchain.account_marks WHERE acc_id = p_id;
 END
 $$;
 
@@ -388,29 +397,31 @@ BEGIN
   e.to_pub := p_to_pub;
   e.amount := p_amount;
   e.payload := p_payload;
-  e.payload_hash := CASE WHEN p_payload IS NOT NULL THEN sha256(sqlchain.utf8(p_payload)) END;
   e.signature := p_signature;
   e.tx_hash := p_tx_hash;
   e.status := p_status;
   e.error := p_error;
-  e.entry_hash := sqlchain.entry_hash(e.seq, e.ts, e.tx_hash, e.status, e.fee_acc);
   INSERT INTO sqlchain.tx_log VALUES (e.*);
   UPDATE sqlchain.chain_state
-     SET last_seq = e.seq, last_ts = e.ts, block_root = sha256(block_root || e.entry_hash);
+     SET last_seq = e.seq, last_ts = e.ts,
+         block_root = sha256(block_root || sqlchain.entry_hash(e.seq, e.ts, e.tx_hash, e.status, e.fee_acc));
   RETURN e;
 END
 $$;
 
--- A log entry as JSON (bytea as hex), the format of /log and of block import.
+-- A log entry as JSON (bytea as hex), the format of /log and of block import. payload_hash and
+-- entry_hash are not stored: they are computed here (payload_hash only while the payload is kept).
 CREATE FUNCTION sqlchain.entry_json(e sqlchain.tx_log) RETURNS jsonb
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
   SELECT jsonb_strip_nulls(jsonb_build_object(
     'seq', e.seq, 'height', e.height, 'ts', e.ts, 'kind', e.kind, 'acc_id', e.acc_id,
     'nonce', e.nonce, 'fee', e.fee, 'ref_height', e.ref_height,
     'fee_to', sqlchain.to_hex(e.fee_to), 'fee_acc', e.fee_acc, 'to_pub', sqlchain.to_hex(e.to_pub),
-    'amount', e.amount, 'payload', e.payload, 'payload_hash', sqlchain.to_hex(e.payload_hash),
+    'amount', e.amount, 'payload', e.payload,
+    'payload_hash', sqlchain.to_hex(sha256(sqlchain.utf8(e.payload))),
     'signature', sqlchain.to_hex(e.signature), 'tx_hash', sqlchain.to_hex(e.tx_hash),
-    'status', e.status, 'error', e.error, 'entry_hash', sqlchain.to_hex(e.entry_hash)))
+    'status', e.status, 'error', e.error,
+    'entry_hash', sqlchain.to_hex(sqlchain.entry_hash(e.seq, e.ts, e.tx_hash, e.status, e.fee_acc))))
 $$;
 
 CREATE FUNCTION sqlchain.block_json(b sqlchain.blocks) RETURNS jsonb
@@ -453,37 +464,22 @@ $$;
 -- Callers hold the chain lock, so no block import runs in between.
 
 CREATE FUNCTION sqlchain.sequence_state() RETURNS jsonb
-LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
-DECLARE
-  r record;
-  v bigint;
-  c boolean;
-  out jsonb := '{}';
-BEGIN
-  FOR r IN SELECT c.oid, n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind = 'S' AND n.nspname LIKE 'schema\_%'
-  LOOP
-    EXECUTE format('SELECT last_value, is_called FROM %I.%I', r.nspname, r.relname) INTO v, c;
-    out := out || jsonb_build_object(r.oid::text, jsonb_build_array(v, c));
-  END LOOP;
-  RETURN out;
-END
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+  SELECT coalesce(jsonb_object_agg(c.oid::text, jsonb_build_array(s.last_value, s.is_called)), '{}')
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+         pg_get_sequence_data(c.oid) s
+   WHERE c.relkind = 'S' AND n.nspname LIKE 'schema\_%'
 $$;
 
 CREATE FUNCTION sqlchain.restore_sequences(p_state jsonb) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-  k text;
-  val jsonb;
-  v bigint;
-  c boolean;
 BEGIN
-  FOR k, val IN SELECT key, value FROM jsonb_each(p_state) LOOP
-    CONTINUE WHEN NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = k::oid AND relkind = 'S');
-    EXECUTE format('SELECT last_value, is_called FROM %s', k::oid::regclass) INTO v, c;
-    IF v IS DISTINCT FROM (val ->> 0)::bigint OR c IS DISTINCT FROM (val ->> 1)::boolean THEN
-      PERFORM setval(k::oid::regclass, (val ->> 0)::bigint, (val ->> 1)::boolean);
-    END IF;
-  END LOOP;
+  -- Sequences dropped since are skipped (the join); only those that moved are set.
+  PERFORM setval(c.oid::regclass, (j.value ->> 0)::bigint, (j.value ->> 1)::boolean)
+     FROM jsonb_each(p_state) j
+     JOIN pg_class c ON c.oid = j.key::oid AND c.relkind = 'S',
+          pg_get_sequence_data(c.oid) s
+    WHERE s.last_value IS DISTINCT FROM (j.value ->> 0)::bigint
+       OR s.is_called IS DISTINCT FROM (j.value ->> 1)::boolean;
 END
 $$;

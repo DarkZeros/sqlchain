@@ -267,7 +267,10 @@ $$;
 
 -- Run a pooled transaction on this node's state, after the same account's earlier pooled ones,
 -- and roll everything back: what the transaction will probably do once in a block. Returns
--- {"status": "ok" | "error" | "rejected", "error", "code", "result"}.
+-- {"status": "ok" | "error" | "rejected", "error", "code", "result"}, or {"status": "skipped",
+-- "pending": n} when more than the node's dry_run_max_pending earlier transactions of the
+-- account wait in the pool: replaying them all for every new one would cost O(n²) under the
+-- chain lock, and stall the node.
 CREATE FUNCTION sqlchain.dry_run(t sqlchain.tx_in) RETURNS jsonb
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -275,13 +278,23 @@ DECLARE
   r record;
   res jsonb;
   v_ts bigint;
+  pending bigint;
 BEGIN
+  -- The account's pooled transactions before this one that are not in the log yet.
+  SELECT count(*) INTO pending FROM node.mempool m
+   WHERE m.acc_id = t.acc_id AND m.kind <> 'query' AND m.nonce < t.nonce
+     AND m.nonce > coalesce((SELECT nonce FROM sqlchain.ledger WHERE id = t.acc_id), 0);
+  IF pending > sqlchain.node_setting('dry_run_max_pending', '16')::bigint THEN
+    RETURN jsonb_build_object('status', 'skipped', 'pending', pending);
+  END IF;
   PERFORM sqlchain.chain_lock();
   seqs := sqlchain.sequence_state();
   v_ts := greatest(sqlchain.now_ms(), (SELECT last_ts FROM sqlchain.chain_state));
   BEGIN
-    FOR r IN SELECT tx FROM node.mempool WHERE acc_id = t.acc_id AND kind <> 'query' AND nonce < t.nonce
-              ORDER BY nonce LOOP
+    FOR r IN SELECT m.tx FROM node.mempool m
+              WHERE m.acc_id = t.acc_id AND m.kind <> 'query' AND m.nonce < t.nonce
+                AND m.nonce > coalesce((SELECT nonce FROM sqlchain.ledger WHERE id = t.acc_id), 0)
+              ORDER BY m.nonce LOOP
       BEGIN
         PERFORM sqlchain.apply_tx(sqlchain.parse_tx(r.tx), v_ts, NULL);
       EXCEPTION WHEN others THEN

@@ -68,7 +68,7 @@ that served it (`fee_to`), when its receipt is included in a block.
 | Transaction | What the node does |
 |---|---|
 | `query` | `fee_to` must be this node's `node_pub` (SQ008 otherwise). It runs the query on its own state at once (`sqlchain.serve_query`) and returns the rows. It keeps the signed receipt in its pool, so the fee is paid when a block includes the receipt. |
-| `exec`, `transfer` | checks it and pools it (`sqlchain.submit_tx`). It runs a **dry run** on its state, after the same account's earlier pooled transactions, and rolls it back. It answers 202 `{"status": "pending", "tx_hash", "accepted", "dry_run": {"status", "result" or "error"}}`. |
+| `exec`, `transfer` | checks it and pools it (`sqlchain.submit_tx`). It runs a **dry run** on its state, after the same account's earlier pooled transactions, and rolls it back (skipped, `{"status": "skipped", "pending": n}`, behind more than `dry_run_max_pending` of them). It answers 202 `{"status": "pending", "tx_hash", "accepted", "dry_run": {"status", "result" or "error"}}`. |
 
 Rejected transactions leave no trace (SQ001–SQ009, ARCHITECTURE.md §4.5). A nonce ahead of the
 account's next one is pooled, and the dry run says `rejected` with SQ005 until its turn.
@@ -237,7 +237,10 @@ failed fewer than 3 times in a row. Peers that keep failing are deleted after a 
 
 With `keep_blocks = N`, a node drops the payload and signature of `exec`, `query` and `transfer`
 entries more than N blocks old (`sqlchain.prune`). Headers, entry hashes and outcomes stay, so
-the chain can still be verified, and the state is unaffected.
+the chain can still be verified, and the state is unaffected. The `pruned_below` setting records
+where the last run stopped, so each run visits only the blocks that became old enough since. A
+reorganisation swaps in a copy of the checkpoint, which is never pruned, and clears the setting:
+the next run goes over the old blocks once more.
 
 The blocks after the checkpoint, and at least `confirmations + 1` blocks, are always kept, because
 a reorganisation replays them. A checkpoint rebuild that needs a pruned block fetches it from a
@@ -255,7 +258,8 @@ needs at least one unpruned source to sync from genesis.
 | `seeds` | comma-separated peer URLs to start from (`--seeds`, or the `--join` URL) |
 | `free_reads` | `on` / `off` (D3) |
 | `keep_blocks` | pruning (§7) |
-| `final_height`, `sync_error` | written by the network daemon |
+| `dry_run_max_pending` | the most earlier pooled transactions of an account a dry run replays (16); past it the dry run is skipped |
+| `final_height`, `sync_error`, `pruned_below` | written by the network daemon |
 
 ```bash
 ./sqlchain.py local --nodes 3 --miners 2      # 3 nodes on genesis/local.json, 2 miners
@@ -286,8 +290,9 @@ On another machine: `./sqlchain.py init --join http://host:8400 --public-url htt
   `block_store` included, so a reorganisation costs O(database size). A fork below the checkpoint
   replays from genesis. Copy-on-write filesystems (ZFS, btrfs), or an undo log, would make this
   cheaper.
-- The Python header check accepts high-s signatures, which `pg_ecdsa_verify` may refuse at
-  import. Such a block is then marked invalid; nothing worse happens.
+- Signatures with a high s are valid, in SQL (`pg_ecdsa_verify`) as in the Python header check,
+  so (r, n − s) is a second signature of the same transaction or block. It changes no hash:
+  `tx_hash` and `block_hash` do not cover the signature.
 
 **Network**
 - A pushed block names its sender only as `push:<IP>`, which is not a peer URL, so a peer that

@@ -23,8 +23,8 @@
 //! * `now()`, `CURRENT_TIMESTAMP`, `'now'::timestamptz` and `statement_timestamp()` return
 //!   `now_ms`, the timestamp recorded in the transaction log;
 //! * when `read_only` is false, a parse-analysis hook rejects values that differ between nodes:
-//!   system columns (`xmin`, `ctid`, …), OID, xid and LSN typed values, `session_user` and
-//!   `current_catalog`. Volatile functions (`random()`, `clock_timestamp()`, …) are revoked in SQL.
+//!   system columns (`xmin`, `ctid`, …), OID, xid and LSN typed values (also inside domains,
+//!   arrays, ranges and composite types), `session_user` and `current_catalog`. Volatile functions (`random()`, `clock_timestamp()`, …) are revoked in SQL.
 //!
 //! On error the error propagates. The caller is expected to run `run()` inside a subtransaction
 //! (a PL/pgSQL `BEGIN … EXCEPTION` block): aborting it restores the user id, the security context
@@ -36,6 +36,8 @@ use pgrx::{pg_guard, pg_sys, JsonB, PgLogLevel};
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+mod set_hash;
 
 ::pgrx::pg_module_magic!();
 
@@ -205,14 +207,45 @@ fn is_sequence_function(f: pg_sys::Oid) -> bool {
     .any(|&o| pg_sys::Oid::from(o) == f)
 }
 
-unsafe fn check_type(t: pg_sys::Oid) {
+/// Can a value of type `t` hold node-local values: is it one of `forbidden_type`, or does one hide
+/// in it, as the base type of a domain, the element of an array, the subtype of a range or
+/// multirange, or an attribute of a composite type?
+unsafe fn holds_node_local(t: pg_sys::Oid, depth: u32) -> bool {
     if t == pg_sys::InvalidOid {
-        return;
+        return false;
+    }
+    if depth > 64 {
+        return true; // deeper than any type made by hand: refuse rather than follow
     }
     let base = pg_sys::getBaseType(t);
+    if forbidden_type(base) {
+        return true;
+    }
     let elem = pg_sys::get_element_type(base);
-    if forbidden_type(base) || (elem != pg_sys::InvalidOid && forbidden_type(elem)) {
-        let name = cstring(pg_sys::format_type_be(base));
+    if elem != pg_sys::InvalidOid {
+        return holds_node_local(elem, depth + 1);
+    }
+    match pg_sys::get_typtype(base) as u8 {
+        b'r' => holds_node_local(pg_sys::get_range_subtype(base), depth + 1),
+        b'm' => holds_node_local(pg_sys::get_multirange_range(base), depth + 1),
+        b'c' => pgrx::PgTupleDesc::for_composite_type_by_oid(base).is_some_and(|desc| {
+            desc.iter().any(|a| !a.attisdropped && holds_node_local(a.atttypid, depth + 1))
+        }),
+        _ => false,
+    }
+}
+
+/// `sqlchain_exec.holds_node_local(type)`, for the DDL guard: columns of such a type are refused,
+/// since a value can reach a column without a statement of that type (a column default, a cast
+/// in `ALTER … USING`, a PL/pgSQL assignment).
+#[pg_extern(stable, parallel_safe, name = "holds_node_local")]
+fn holds_node_local_sql(t: pg_sys::Oid) -> bool {
+    unsafe { holds_node_local(t, 0) }
+}
+
+unsafe fn check_type(t: pg_sys::Oid) {
+    if holds_node_local(t, 0) {
+        let name = cstring(pg_sys::format_type_be(pg_sys::getBaseType(t)));
         error!(
             "values of type {} are not allowed in transactions: they differ between nodes",
             name
