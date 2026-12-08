@@ -244,6 +244,10 @@ def test_free_reads(node, alice):
 
 # determinism ----------------------------------------------------------------------------------
 
+# A node-local value turned into an ordinary one: t's OID as a bigint.
+OID = "'t'::regclass::oid::bigint"
+
+
 @pytest.mark.parametrize("sql,match", [
     ("SELECT xmin FROM t", "system columns"),
     ("SELECT ctid FROM t", "system columns"),
@@ -256,7 +260,8 @@ def test_free_reads(node, alice):
     ("SELECT session_user", "session_user"),
     ("CREATE TABLE u AS SELECT xmin AS x FROM t", "system columns"),
     ("CREATE VIEW v AS SELECT ctid FROM t", "system columns"),
-    ("EXPLAIN ANALYZE INSERT INTO t SELECT 1 FROM t WHERE ctid IS NOT NULL", "system columns"),
+    ("EXPLAIN ANALYZE INSERT INTO t SELECT 1 FROM t WHERE ctid IS NOT NULL", "EXPLAIN"),
+    ("EXPLAIN SELECT x FROM t", "EXPLAIN"),       # costs come from the node's statistics
     ("SELECT random()", "permission denied"),
     ("SELECT gen_random_uuid()", "permission denied"),
     ("SELECT clock_timestamp()", "permission denied"),
@@ -276,7 +281,7 @@ def test_free_reads(node, alice):
     ("CREATE RULE r AS ON INSERT TO t DO ALSO NOTHING", "CREATE RULE"),
     ("DROP SCHEMA schema_1 CASCADE", "DROP SCHEMA"),
     # Columns that could store object or transaction ids, however the values would get there.
-    ("CREATE TABLE u(r regclass DEFAULT 't')", "u.r is of type regclass"),
+    ("CREATE TABLE u(r regclass DEFAULT 't')", "type regclass"),
     ("ALTER TABLE t ADD COLUMN r regclass[]", "t.r is of type regclass"),
     ("CREATE TYPE w AS (n int, r regtype)", "w.r is of type regtype"),
     ("CREATE TYPE w AS (n int); ALTER TYPE w ADD ATTRIBUTE r oid", "w.r is of type oid"),
@@ -285,10 +290,99 @@ def test_free_reads(node, alice):
     ("CREATE TABLE u(x int); ALTER TABLE u ALTER x TYPE pg_lsn USING '0/0'", "u.x is of type pg_lsn"),
     # Values of such types are refused also inside ranges and composite types.
     ("CREATE TYPE r AS RANGE (subtype = oid); SELECT '[1,2]'::r", "differ between nodes"),
+    # ... and inside the expressions DDL stores, before they are used: defaults (also the value
+    # ADD COLUMN gives the existing rows), generated columns, constraints, indexes, policies,
+    # trigger conditions, function parameter defaults and bodies, domains, statistics, partition
+    # keys; and inside those it evaluates without storing them (USING, partition bounds).
+    (f"CREATE TABLE u(x bigint DEFAULT {OID})", "differ between nodes"),
+    (f"ALTER TABLE t ADD COLUMN y bigint DEFAULT {OID}", "differ between nodes"),
+    (f"ALTER TABLE t ALTER x SET DEFAULT {OID}", "differ between nodes"),
+    (f"ALTER TABLE t ADD COLUMN g bigint GENERATED ALWAYS AS (x + {OID}) STORED", "differ between nodes"),
+    (f"ALTER TABLE t ADD CHECK (x <> {OID})", "differ between nodes"),
+    ("CREATE TABLE u(x int CHECK (tableoid::text <> ''))", "system columns"),
+    (f"CREATE INDEX ON t ((x + {OID}))", "differ between nodes"),
+    (f"CREATE UNIQUE INDEX ON t (x) WHERE x <> {OID}", "differ between nodes"),
+    (f"CREATE POLICY p ON t USING (x <> {OID})", "differ between nodes"),
+    (f"CREATE POLICY p ON t USING (true); ALTER POLICY p ON t WITH CHECK (x <> {OID})", "differ between nodes"),
+    ("CREATE POLICY p ON t USING (xmin::text <> '')", "system columns"),
+    ("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';"
+     f"CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.x <> {OID}) EXECUTE FUNCTION f()",
+     "differ between nodes"),
+    (f"CREATE FUNCTION f(a bigint DEFAULT {OID}) RETURNS bigint LANGUAGE sql AS 'SELECT a'", "differ between nodes"),
+    (f"CREATE FUNCTION f() RETURNS bigint LANGUAGE sql RETURN {OID}", "differ between nodes"),
+    (f"CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT {OID}; END", "differ between nodes"),
+    (f"CREATE PROCEDURE pr(a bigint) LANGUAGE sql AS 'SELECT 1'; CALL pr({OID})", "differ between nodes"),
+    (f"CREATE DOMAIN d AS bigint DEFAULT {OID}", "differ between nodes"),
+    (f"CREATE DOMAIN d AS bigint; ALTER DOMAIN d SET DEFAULT {OID}", "differ between nodes"),
+    (f"CREATE DOMAIN d AS bigint CHECK (VALUE <> {OID})", "differ between nodes"),
+    (f"CREATE DOMAIN d AS bigint; ALTER DOMAIN d ADD CHECK (VALUE <> {OID})", "differ between nodes"),
+    (f"CREATE STATISTICS st ON (x + {OID}) FROM t", "differ between nodes"),
+    (f"ALTER TABLE t ALTER x TYPE bigint USING x + {OID}", "differ between nodes"),
+    (f"CREATE TABLE p(x bigint) PARTITION BY RANGE ((x + {OID}))", "differ between nodes"),
+    ("CREATE TABLE p(x bigint) PARTITION BY RANGE (x);"
+     f"CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO ({OID})", "differ between nodes"),
+    ("CREATE TABLE p(x bigint) PARTITION BY LIST (x); CREATE TABLE p1(x bigint);"
+     f"ALTER TABLE p ATTACH PARTITION p1 FOR VALUES IN (1, {OID})", "differ between nodes"),
 ])
 def test_nondeterminism_is_rejected(alice, sql, match):
     alice.exec("CREATE TABLE IF NOT EXISTS t(x int)")
     fails(alice, sql, match)
+
+
+def test_deterministic_ddl_is_allowed(alice):
+    """The checks of DDL expressions let ordinary DDL through (sequence defaults included)."""
+    for sql in [
+        "CREATE TABLE u(id serial PRIMARY KEY, n bigint GENERATED ALWAYS AS IDENTITY,"
+        " x text DEFAULT 'a' CHECK (length(x) < 10), y int GENERATED ALWAYS AS (id * 2) STORED);"
+        "INSERT INTO u(x) VALUES ('b')",
+        "ALTER TABLE u ADD COLUMN z bigint DEFAULT nextval('u_id_seq')",
+        "ALTER TABLE u ADD CHECK (z > 0); CREATE INDEX ON u (lower(x)) WHERE id > 0",
+        "ALTER TABLE u ALTER x TYPE varchar(20) USING upper(x)",
+        "CREATE POLICY p ON u USING (x <> 'secret'); ALTER POLICY p ON u USING (x <> 'hidden')",
+        "CREATE FUNCTION f(a int DEFAULT 2) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT a * 2; END;"
+        "CREATE PROCEDURE pr(a int) LANGUAGE sql AS 'SELECT 1'; CALL pr(f())",
+        "CREATE DOMAIN d AS int DEFAULT 1 CHECK (VALUE > 0); ALTER DOMAIN d SET DEFAULT 2",
+        "CREATE TABLE p(x bigint, s text COLLATE \"C\") PARTITION BY RANGE ((x * 2));"
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO (10);"
+        "CREATE TABLE p2(x bigint, s text COLLATE \"C\"); ALTER TABLE p ATTACH PARTITION p2 FOR VALUES FROM (10) TO (MAXVALUE);"
+        "INSERT INTO p VALUES (1, 'a'), (100, 'b')",
+        "CREATE STATISTICS st ON (x * 2) FROM p1",
+    ]:
+        r = alice.exec(sql)
+        assert r["status"] == "ok", (sql, r)
+    assert alice.rows("SELECT id, n, x, y, z FROM u") == [[1, 1, "B", 2, 2]]
+
+
+def test_collations_must_sort_the_same_on_every_node(node, alice):
+    """Only collations whose rules are the same on every machine: C, POSIX and the builtin
+    provider's. ICU and C library locales follow the libraries installed on the machine."""
+    alice.exec("CREATE TABLE IF NOT EXISTS t(x int)")
+    for c in ["C", "POSIX", "ucs_basic", "pg_c_utf8", "pg_unicode_fast"]:
+        assert alice.rows(f"SELECT upper('é' COLLATE \"{c}\"), 'a' < 'B' COLLATE \"{c}\"") in \
+            ([["é", False]], [["É", False]]), c
+    fails(alice, "CREATE COLLATION c1 (provider = libc, locale = 'C')", "CREATE COLLATION")
+    # One the machine provides (initdb imports them into pg_catalog).
+    coll = node.q1("SELECT quote_ident(collname) FROM pg_collation WHERE collprovider IN ('i', 'c') "
+                   "AND collname NOT IN ('C', 'POSIX') ORDER BY collprovider DESC, collname LIMIT 1")
+    if coll is None:
+        pytest.skip("this PostgreSQL has no ICU or C library collations")
+    for sql in [
+        f"SELECT 'a' < 'B' COLLATE {coll}",
+        f"SELECT x FROM t ORDER BY x::text COLLATE {coll}",
+        f"SELECT upper('é' COLLATE {coll})",
+        f"DO $$ DECLARE v text COLLATE {coll} := 'a'; BEGIN PERFORM v < 'b'; END $$",
+        f"CREATE VIEW v AS SELECT x::text COLLATE {coll} AS s FROM t",
+        f"CREATE TABLE u(s text COLLATE {coll})",
+        f"CREATE TABLE u(s text); ALTER TABLE u ALTER s TYPE text COLLATE {coll}",
+        f"CREATE TABLE u(s text); CREATE INDEX ON u (s COLLATE {coll})",
+        f"CREATE TABLE u(s text); ALTER TABLE u ADD CONSTRAINT k EXCLUDE (s COLLATE {coll} WITH =)",
+        f"CREATE TABLE u(s text CHECK (s COLLATE {coll} > 'a'))",
+        f"CREATE TABLE u(s text) PARTITION BY RANGE (s COLLATE {coll})",
+        f"CREATE TYPE w AS (s text COLLATE {coll})",
+        f"CREATE DOMAIN d AS text COLLATE {coll}",
+        f"CREATE TYPE r AS RANGE (subtype = text, collation = {coll})",
+    ]:
+        fails(alice, sql, "depend on the machine")
 
 
 def test_sequence_session_state_does_not_leak(node, alice):

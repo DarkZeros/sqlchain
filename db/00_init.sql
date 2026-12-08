@@ -34,6 +34,15 @@ $$;
 CREATE FUNCTION sqlchain.apply_database_settings() RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
+  -- The default collation sorts and changes case the same on every machine only if it is C or
+  -- POSIX (or the builtin provider's, which also keeps LC_COLLATE and LC_CTYPE at C), and
+  -- hashes cover UTF-8 bytes.
+  IF NOT EXISTS (SELECT 1 FROM pg_database
+                  WHERE datname = current_database() AND datlocprovider IN ('c', 'b')
+                    AND datcollate IN ('C', 'POSIX') AND datctype IN ('C', 'POSIX')
+                    AND pg_encoding_to_char(encoding) = 'UTF8') THEN
+    RAISE EXCEPTION 'database % must use the C locale and UTF8 (initdb --no-locale -E UTF8)', current_database();
+  END IF;
   EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO anonymous, sqlchain_node', current_database());
   -- Defaults for direct connections; account SQL gets fixed settings from sqlchain_exec.run.

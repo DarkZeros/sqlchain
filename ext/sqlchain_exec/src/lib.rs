@@ -24,7 +24,11 @@
 //!   `now_ms`, the timestamp recorded in the transaction log;
 //! * when `read_only` is false, a parse-analysis hook rejects values that differ between nodes:
 //!   system columns (`xmin`, `ctid`, …), OID, xid and LSN typed values (also inside domains,
-//!   arrays, ranges and composite types), `session_user` and `current_catalog`. Volatile functions (`random()`, `clock_timestamp()`, …) are revoked in SQL.
+//!   arrays, ranges and composite types), `session_user` and `current_catalog`, collations other
+//!   than C, POSIX and the builtin provider's, and `EXPLAIN`. Volatile functions (`random()`,
+//!   `clock_timestamp()`, …) are revoked in SQL;
+//! * the same rules apply to the expressions that DDL stores or evaluates: defaults, constraints,
+//!   index expressions, policies, `ALTER … USING`, partition bounds, … (`ddl.rs`).
 //!
 //! On error the error propagates. The caller is expected to run `run()` inside a subtransaction
 //! (a PL/pgSQL `BEGIN … EXCEPTION` block): aborting it restores the user id, the security context
@@ -37,6 +41,7 @@ use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+mod ddl;
 mod set_hash;
 
 ::pgrx::pg_module_magic!();
@@ -99,6 +104,7 @@ pub unsafe extern "C-unwind" fn _PG_init() {
     pg_sys::needs_fmgr_hook = Some(needs_owner_check);
     PREV_FMGR_HOOK = pg_sys::fmgr_hook;
     pg_sys::fmgr_hook = Some(owner_check);
+    ddl::install_hooks();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -253,8 +259,14 @@ unsafe fn check_type(t: pg_sys::Oid) {
     }
 }
 
+/// Are the determinism rules in force: state-changing account SQL is running, and the current
+/// user is not a superuser (chain functions, owned by one, are trusted when account SQL calls them).
+pub(crate) unsafe fn guard_active() -> bool {
+    DETERMINISTIC.load(Ordering::Relaxed) && !pg_sys::superuser()
+}
+
 #[pg_guard]
-unsafe extern "C-unwind" fn determinism_walker(node: *mut pg_sys::Node, ctx: *mut c_void) -> bool {
+pub(crate) unsafe extern "C-unwind" fn determinism_walker(node: *mut pg_sys::Node, ctx: *mut c_void) -> bool {
     use pg_sys::NodeTag::*;
     if node.is_null() {
         return false;
@@ -264,11 +276,13 @@ unsafe extern "C-unwind" fn determinism_walker(node: *mut pg_sys::Node, ctx: *mu
             let q = node as *mut pg_sys::Query;
             let u = (*q).utilityStmt;
             if !u.is_null() {
-                // Utility statements that carry an analysed query.
+                // Utility statements that carry an analysed query or expression.
                 let inner = match (*u).type_ {
                     T_CreateTableAsStmt => (*(u as *mut pg_sys::CreateTableAsStmt)).query,
-                    T_ExplainStmt => (*(u as *mut pg_sys::ExplainStmt)).query,
                     T_DeclareCursorStmt => (*(u as *mut pg_sys::DeclareCursorStmt)).query,
+                    T_CallStmt => (*(u as *mut pg_sys::CallStmt)).funcexpr.cast(),
+                    // Plans and their costs follow each node's table statistics.
+                    T_ExplainStmt => error!("EXPLAIN is not allowed in transactions: plans differ between nodes"),
                     _ => std::ptr::null_mut(),
                 };
                 if determinism_walker(inner, ctx) {
@@ -292,6 +306,7 @@ unsafe extern "C-unwind" fn determinism_walker(node: *mut pg_sys::Node, ctx: *mu
                 }
             } else {
                 check_type((*v).vartype);
+                ddl::check_collation((*v).varcollid);
             }
         }
         T_SQLValueFunction => {
@@ -319,8 +334,13 @@ unsafe extern "C-unwind" fn determinism_walker(node: *mut pg_sys::Node, ctx: *mu
         T_Const | T_Param | T_FuncExpr | T_OpExpr | T_DistinctExpr | T_NullIfExpr
         | T_ScalarArrayOpExpr | T_RelabelType | T_CoerceViaIO | T_ArrayCoerceExpr
         | T_ConvertRowtypeExpr | T_Aggref | T_WindowFunc | T_SubscriptingRef | T_CaseExpr
-        | T_CoalesceExpr | T_MinMaxExpr | T_ArrayExpr | T_FieldSelect | T_CoerceToDomain => {
+        | T_CoalesceExpr | T_MinMaxExpr | T_ArrayExpr | T_FieldSelect | T_CoerceToDomain
+        | T_CollateExpr | T_CaseTestExpr | T_CoerceToDomainValue | T_SetToDefault => {
             check_type(pg_sys::exprType(node));
+            // The collation it produces (a COLLATE clause, a column's, a domain's) and the one
+            // it compares with.
+            ddl::check_collation(pg_sys::exprCollation(node));
+            ddl::check_collation(pg_sys::exprInputCollation(node));
         }
         _ => {}
     }
@@ -336,8 +356,7 @@ unsafe extern "C-unwind" fn determinism_hook(
     if let Some(prev) = PREV_POST_PARSE_ANALYZE_HOOK {
         prev(pstate, query, jstate);
     }
-    // Chain functions (owned by a superuser) called from account SQL are trusted.
-    if DETERMINISTIC.load(Ordering::Relaxed) && !pg_sys::superuser() {
+    if guard_active() {
         determinism_walker(query as *mut pg_sys::Node, std::ptr::null_mut());
     }
 }
@@ -364,7 +383,7 @@ unsafe fn set_guc(name: &str, value: &str, action: pg_sys::GucAction::Type) {
     );
 }
 
-unsafe fn cstring(p: *const c_char) -> String {
+pub(crate) unsafe fn cstring(p: *const c_char) -> String {
     if p.is_null() {
         String::new()
     } else {

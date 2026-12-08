@@ -119,14 +119,16 @@ $$;
 -- DDL guards -----------------------------------------------------------------------------------
 
 -- Before DDL from account SQL: forbid statements that would break the account model or hide
--- work from the determinism checks (rule actions are not analysed by sqlchain_exec).
+-- work from the determinism checks (rule actions are not analysed by sqlchain_exec). Accounts
+-- cannot make collations: the ones that behave the same on every machine already exist (C,
+-- POSIX, and the builtin provider's ucs_basic, pg_c_utf8 and pg_unicode_fast).
 CREATE FUNCTION sqlchain.ddl_guard_start() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
   IF sqlchain_exec.in_sandbox()
      AND tg_tag IN ('CREATE RULE', 'CREATE SCHEMA', 'ALTER SCHEMA', 'DROP SCHEMA',
                     'CREATE EXTENSION', 'ALTER EXTENSION', 'CREATE PUBLICATION',
-                    'ALTER PUBLICATION', 'CREATE SUBSCRIPTION') THEN
+                    'ALTER PUBLICATION', 'CREATE SUBSCRIPTION', 'CREATE COLLATION') THEN
     RAISE EXCEPTION '% is not allowed in transactions', tg_tag;
   END IF;
 END
@@ -136,7 +138,10 @@ $$;
 -- CACHE > 1 hand out numbers per session; both would make nodes diverge. So would columns that
 -- store object ids (oid, regclass, …) or transaction ids: the ids differ from node to node, and
 -- a regclass prints the name of the table it points to, which can change without its row
--- changing (sealing would not know that the row's account changed).
+-- changing (sealing would not know that the row's account changed). Columns, indexes, domains,
+-- ranges and partition keys must use collations that sort the same on every machine
+-- (sqlchain_exec.portable_collation): an ICU or C library locale sorts as the library installed
+-- on the machine does. Expressions in DDL are checked by sqlchain_exec itself, before they run.
 CREATE FUNCTION sqlchain.ddl_guard_end() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -172,6 +177,34 @@ BEGIN
    LIMIT 1;
   IF FOUND THEN
     RAISE EXCEPTION 'column %.% is of type %: its values would differ between nodes', r.relname, r.attname, r.typ;
+  END IF;
+  -- Collations of what the commands made or changed: columns of relations and of composite
+  -- types, the relations' indexes (EXCLUDE and key constraints add some), partition keys,
+  -- domains and ranges.
+  WITH cmd AS (SELECT classid, objid FROM pg_event_trigger_ddl_commands()),
+  rels AS (
+    SELECT objid AS rel FROM cmd WHERE classid = 'pg_class'::regclass
+    UNION SELECT t.typrelid FROM cmd JOIN pg_type t ON t.oid = cmd.objid
+     WHERE cmd.classid = 'pg_type'::regclass AND t.typrelid <> 0
+    UNION SELECT i.indexrelid FROM cmd JOIN pg_index i ON i.indrelid = cmd.objid
+     WHERE cmd.classid = 'pg_class'::regclass),
+  colls AS (
+    SELECT format('column %s.%s', a.attrelid::regclass, a.attname) AS what, a.attcollation AS coll
+      FROM rels JOIN pg_attribute a ON a.attrelid = rels.rel AND a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT format('the partition key of %s', p.partrelid::regclass), unnest(p.partcollation::oid[])
+      FROM rels JOIN pg_partitioned_table p ON p.partrelid = rels.rel
+    UNION ALL
+    SELECT format('type %s', t.oid::regtype), t.typcollation
+      FROM cmd JOIN pg_type t ON t.oid = cmd.objid WHERE cmd.classid = 'pg_type'::regclass
+    UNION ALL
+    SELECT format('range type %s', g.rngtypid::regtype), g.rngcollation
+      FROM cmd JOIN pg_range g ON g.rngtypid = cmd.objid WHERE cmd.classid = 'pg_type'::regclass)
+  SELECT what, coll::regcollation AS coll INTO r
+    FROM colls WHERE coll <> 0 AND NOT sqlchain_exec.portable_collation(coll)
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION '% uses collation %: its order and case rules depend on the machine', r.what, r.coll;
   END IF;
 END
 $$;

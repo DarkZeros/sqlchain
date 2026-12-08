@@ -284,7 +284,7 @@ def test_state_hash_tracks_contents(node, alice, bob):
 def test_state_hashes_follow_changes_made_by_other_accounts(node, alice, bob):
     """Sealing hashes only the accounts that changed (sqlchain.changed_accounts). Changes reach an
     account through other accounts too: through its dependencies (an enum label, a composite type,
-    a renamed table its view reads, an operator or a collation it uses), through functions and
+    a renamed table its view reads, an operator it uses), through functions and
     triggers that write its tables, through its sequences, and through drops that cascade. After
     every block, every account's stored state must be the one computed from scratch."""
     alice.transfer(CAROL, 10**7)
@@ -305,7 +305,6 @@ def test_state_hashes_follow_changes_made_by_other_accounts(node, alice, bob):
                 f"CREATE FUNCTION add(int) RETURNS void SECURITY DEFINER LANGUAGE sql AS 'INSERT INTO {a}.t VALUES ($1, null)';"
                 "CREATE FUNCTION eq(int, int) RETURNS bool IMMUTABLE LANGUAGE sql AS 'SELECT $1 = $2';"
                 "CREATE OPERATOR === (leftarg = int, rightarg = int, function = eq);"
-                "CREATE COLLATION c1 (provider = libc, locale = 'C');"
                 f"GRANT USAGE ON SCHEMA {a} TO PUBLIC; GRANT USAGE ON TYPE mood, pair TO PUBLIC;"
                 "GRANT SELECT, REFERENCES ON t TO PUBLIC; GRANT USAGE ON SEQUENCE s TO PUBLIC", {alice}),
         (bob, f"CREATE DOMAIN dmood AS {a}.mood; CREATE TYPE tagged AS (m {a}.mood);"
@@ -313,7 +312,7 @@ def test_state_hashes_follow_changes_made_by_other_accounts(node, alice, bob):
               f"CREATE TABLE u(p {a}.pair, ms {a}.mood[], ref int REFERENCES {a}.t(id));"
               f"INSERT INTO u VALUES ((1, 'ok'), '{{ok,meh}}', 1);"
               f"CREATE VIEW v AS SELECT x, {a}.twice(id) FROM {a}.t;"
-              f"CREATE VIEW ops AS SELECT id OPERATOR({a}.===) 1 AS one, x COLLATE {a}.c1 AS cx FROM {a}.t;"
+              f"CREATE VIEW ops AS SELECT id OPERATOR({a}.===) 1 AS one FROM {a}.t;"
               "CREATE TABLE log(what text); GRANT INSERT ON log TO PUBLIC", {bob}),
         (carol, f"CREATE TABLE w(t {b}.tagged); INSERT INTO w VALUES (ROW('ok'))", {carol}),
         (dave, f"CREATE TABLE w(d {b}.dmood); INSERT INTO w VALUES ('ok')", {dave}),
@@ -335,9 +334,8 @@ def test_state_hashes_follow_changes_made_by_other_accounts(node, alice, bob):
         (bob, "TRUNCATE log", {bob}),
         # Objects that leave a schema: moved to another one, or dropped with what depends on them.
         (bob, f"GRANT CREATE ON SCHEMA {b} TO {ra}", {bob}),
-        # Objects that no account hashes, but that Bob's view names.
+        # An object that no account hashes, but that Bob's view names.
         (alice, f"ALTER OPERATOR === (int, int) SET SCHEMA {b}", {bob}),
-        (alice, "ALTER COLLATION c1 RENAME TO c2", {bob}),
         (alice, "CREATE TABLE gift(n int)", {alice}),
         (alice, f"ALTER TABLE gift SET SCHEMA {b}", {alice, bob}),     # Alice keeps no trace of it
         (alice, "DROP TABLE items CASCADE", {alice, bob}),

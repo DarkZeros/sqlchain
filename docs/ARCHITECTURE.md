@@ -233,7 +233,26 @@ pgrx function that does the following:
   - OID, xid and LSN typed values, also inside domains, arrays, ranges and composite types
     (except the regclass constant in `nextval('seq')`);
   - whole-row references to catalogs;
-  - `session_user` and `current_catalog`.
+  - `session_user` and `current_catalog`;
+  - collations other than `C`, `POSIX` and the builtin provider's (`ucs_basic`, `pg_c_utf8`,
+    `pg_unicode_fast`). ICU collations and the C library's locales sort and change case the way
+    the library installed on the machine does, which differs between systems and versions;
+  - `EXPLAIN`: plans and costs follow each node's table statistics.
+
+  The same rules apply to the expressions inside DDL, which never pass through parse analysis:
+  - **Stored expressions:** column defaults, generated columns, CHECK constraints of tables and
+    domains, index expressions and predicates, policies, trigger `WHEN` conditions, function
+    parameter defaults and `BEGIN ATOMIC` bodies, domain defaults, statistics expressions. They
+    are checked by an object access hook, which Postgres calls once the catalog row is written
+    and before anything uses it. `ALTER TABLE` fills a new column, validates a constraint and
+    builds an index in the same command, so a check at the end of the command would come too
+    late: a node-local value could already have made the command fail with a different error on
+    some nodes, and SQL can catch errors and act on which one it got.
+  - **Evaluated but not stored:** `ALTER COLUMN … TYPE … USING` and partition bounds. A utility
+    hook analyses them before the statement runs, as Postgres will.
+  - **Partition key expressions:** checked when `CREATE TABLE` returns, before the table can hold
+    a row.
+  - `CALL` arguments.
 
 The caller runs `run()` inside a PL/pgSQL `BEGIN … EXCEPTION` block. An error therefore rolls back the
 SQL's changes and restores the identity, while the fee and the log entry stay.
@@ -245,13 +264,16 @@ Around it, in SQL (`db/90_permissions.sql`):
   - catalog views that differ between nodes: `pg_settings`, `pg_stat_*`, `pg_roles`, …;
   - the physical columns of `pg_class`.
 - **DDL guards (event triggers):**
-  - no `CREATE RULE`, schemas, extensions, publications or subscriptions from account SQL;
+  - no `CREATE RULE`, schemas, extensions, publications, subscriptions or collations from
+    account SQL;
   - no unlogged tables;
   - sequences must use `CACHE 1`;
   - no columns of tables or composite types that could hold such values (`oid`, `regclass`, `xid`,
     …, also through a domain, an array, a range or a composite type). A value can reach a column
     without a statement of that type (a column default, `ALTER … USING`, a PL/pgSQL assignment),
-    and a `regclass` prints the name of its table, which changes without its row changing.
+    and a `regclass` prints the name of its table, which changes without its row changing;
+  - columns (of tables and composite types), indexes, partition keys, domains and range types
+    may use only the collations allowed above.
 - **Public chain state for account SQL:** `chain_state`, `ledger` and the header columns of `blocks`.
   The log, the signatures and the miner fields are not included, because they can differ between
   nodes at the same log position (pruning, and the time a block is imported).
@@ -322,7 +344,7 @@ that may apply later.
      node to node);
    - definitions and privileges: the rows the block wrote to any catalog (their `xmin`), and the
      objects of other accounts that depend on them (`pg_depend`): a renamed table, column,
-     function, operator, collation or enum label changes what their definitions and rows print;
+     function, operator or enum label changes what their definitions and rows print;
    - objects dropped or moved away (per-schema object counts) and sequence positions, compared
      with the last seal's in `sqlchain.account_marks`, a node-side table.
 
@@ -466,7 +488,8 @@ Every node must compute exactly what the block's builder computed. Besides the s
 - **Same software and cluster settings on every node:**
   - the same PostgreSQL build and extension versions;
   - a cluster made with `initdb --no-locale -E UTF8` (collation and encoding change sort order and
-    hashes);
+    hashes). `sqlchain.apply_database_settings` refuses a database with another locale or
+    encoding, and account SQL may only use collations that do not depend on the machine (§5);
   - one chain database per cluster, named `sqlchain`, because account roles are cluster-wide.
 
   `sqlchain.py init` does all of this. `--join` refuses a node whose genesis gives a different `chain_id`.
