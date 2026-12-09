@@ -170,6 +170,65 @@ only extend its chain ([docs/NETWORK.md §5](docs/NETWORK.md#5-checkpoints-and-r
 The API listens on 127.0.0.1 unless `SQLCHAIN_API_HOST` says otherwise. It has no TLS or rate limits
 yet (see the limitations below), so prefer a reverse proxy with TLS in front of it.
 
+### Public networks: main and test
+
+| Network | Port | Genesis | Seed |
+|---|---|---|---|
+| main | 2009 | [`genesis/main.json`](genesis/main.json) | `sqlchain.darkzeros.mooo.com` |
+| test | 2010 | [`genesis/test.json`](genesis/test.json) | `sqlchain.darkzeros.mooo.com` |
+
+The ports come from the project's hidden message: "will" and "win" are words 2009 and 2010 of the
+BIP39 list (and 2009 is the year of Bitcoin's first block). Nodes and clients use only that one
+port, over HTTP.
+
+```bash
+./sqlchain.py init --network test          # its genesis, port and seed; the API on 0.0.0.0:2010
+./sqlchain.py start
+python -m sqlchaind miner --api http://127.0.0.1:2010 --key-file my-miner.key --cpu 50
+```
+
+`--public-url http://me.example.org:2010` sets the address the node announces. Without it, a
+node learns its address from the peers it greets. Nodes find each other from the seed, Kademlia
+style: each knows the nodes nearest its own id and some in every distance range, and asks its peers
+for more ([docs/NETWORK.md §6](docs/NETWORK.md#6-peer-discovery)). Open the port in the firewall.
+
+### Faucet
+
+A node can give credits to new accounts: the app's *Create account using faucet* and
+`wallet faucet` ask it.
+
+```bash
+./sqlchain.py start --faucet                              # a new key in run/node0/faucet.key
+./sqlchain.py start --faucet --faucet-amount 1000000000 --faucet-per-minute 10000000000
+./sqlchain.py start --no-faucet                           # stop running it
+python -m sqlchaind miner --api http://127.0.0.1:2010 --key-file run/node0/faucet.key   # fund it
+python -m sqlchaind wallet --api http://host:2010 --key-file me.key faucet               # ask it
+```
+
+Each request sends `--faucet-amount` credits (10^9 by default). The faucet sends at most
+`--faucet-per-minute` credits a minute over all requests (10 requests' worth by default), one request
+per key per hour, 20 per client IP address per hour, and nothing to a key that can already spend
+the amount. Its key needs credits: mine to it, as above, or transfer some. The options are kept in
+`run/nodeN/node.json`; `python -m sqlchaind node` takes `--faucet-key-file`, `--faucet-amount` and
+`--faucet-per-minute`.
+
+### Mining
+
+```bash
+python -m sqlchaind miner --api URL --key-file my.key                  # one core, full speed
+python -m sqlchaind miner --api URL --key-file my.key --cpu 25         # a quarter of one core
+python -m sqlchaind miner --api URL --key-file my.key --rate 500k      # at most 500,000 hashes/s
+python -m sqlchaind miner --api URL --key-file my.key --workers 4      # four cores
+python -m sqlchaind miner --benchmark                                  # this machine's hash rate
+```
+
+The miner hashes with a small C search (`sqlchaind/powsearch.c`, 8 SHA-256 lanes in vector
+registers), compiled on first use into `~/.cache/sqlchain` with the system's `cc`. On one core of a
+recent x86-64 machine it does about 20 million hashes a second, some 30 times the Python search.
+Without a C compiler, or with `--python` or `SQLCHAIN_NATIVE_MINER=0`, it hashes in Python.
+`--rate` and `--cpu` pause between chunks of work, so a miner can run in the background of a
+small machine.
+
 ## API
 
 | Endpoint | What |
@@ -184,7 +243,8 @@ yet (see the limitations below), so prefer a reverse proxy with TLS in front of 
 | `POST /read` | free read-only SQL, if the node allows it |
 | `GET /mempool` | the node's pool |
 | `GET /mining/template?miner_pub`, `POST /mining/submit` | for miners: a block built and signed by this node; its proof of work |
-| `POST /p2p/block`, `POST /p2p/tx`, `GET/POST /peers` | between nodes |
+| `POST /p2p/block`, `POST /p2p/tx`, `POST /p2p/hello`, `GET /p2p/nodes?target`, `GET/POST /peers` | between nodes: blocks, the pool, discovery |
+| `GET /faucet`, `POST /faucet {"pub"}` | the node's faucet, if it runs one: its budget; credits for a new key (202 `pending`) |
 
 Errors come back as `{"error": {"code", "message"}}`, with codes `SQ001`–`SQ014`
 ([docs/ARCHITECTURE.md §4.5](docs/ARCHITECTURE.md#45-errors)).
@@ -208,6 +268,9 @@ is not touched. The suites build on each other:
 | `test_06_messaging.py` | the messaging kit: inbox, contacts, limits, private tables, replay on another node |
 | `test_07_message_crypto.py` | the encrypted message format, its test vectors, a message end to end |
 | `test_08_client_vectors.py` | key derivation and signed-transaction vectors for other implementations |
+| `test_09_mining.py` | the compiled proof-of-work search against Python, its fallbacks, rate and CPU limits, the benchmark |
+| `test_10_discovery.py` | node ids and buckets, signed hellos, discovery across a line of nodes, own address, the table, lookups, networks |
+| `test_11_faucet.py` | the faucet: funding, nonces, budget per minute, per key and per address limits, bad requests, options |
 
 The Android app's core library is tested on the JVM against the same vectors, and optionally
 against a running network (`cd android && ./gradlew :core:test`, [docs/ANDROID.md](docs/ANDROID.md#2-build-and-run)).
@@ -229,7 +292,8 @@ sqlchaind/             Python: keys, tx encoding, API daemon, network daemon, fo
 apps/messaging/        inbox.sql: the messaging kit an account installs in its schema
 android/               the Android app (Kotlin, Compose) and its JVM-tested core library
 tests/                 pytest suites (above); vectors/: test vectors for other implementations
-genesis/               chain definitions (local.json: the development chain)
+genesis/               chain definitions (local.json: the development chain; main.json, test.json:
+                       the public networks, sqlchaind/networks.py)
 sqlchain.py            node manager: build, local, init, start, stop, status, psql, wipe, genesis, test
 crypto.py, miner.py    the original key helper and standalone miner (sqlchaind replaces both;
                        miner.py still hashes the older header)
@@ -246,8 +310,9 @@ The most important ones (the full list is in [TASKS.md](TASKS.md#known-limitatio
   blocks deep. Until then the answer is a dry run, and a transaction can still be dropped.
 - **Forks are costly.** With 10 s blocks, nodes often build competing blocks. Each reorganisation
   copies the database and replays blocks.
-- **No hardening for the internet yet.** There is no TLS, no rate limiting, and peer URLs are announced
-  without authentication. Local PostgreSQL connections use `trust` authentication.
+- **No hardening for the internet yet.** There is no TLS and no rate limiting (except the faucet's).
+  A peer proves its node key in a signed hello, but anyone can run many nodes, and node ids are not
+  costly to make. Local PostgreSQL connections use `trust` authentication.
 - Sealing hashes again only the accounts a block changed, and 1/1024 of the others in turn. A hand
   edit of a node's database is therefore found when a block changes that account or its turn comes,
   not at the next block. Each node replays every block twice (live database and checkpoint).

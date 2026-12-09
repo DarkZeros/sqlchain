@@ -94,7 +94,9 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T50 Import: replay entries, seal locally, verify hashes, PoW, the server's signature and every
   outcome; refuse the block on any difference.
 - [x] T51 Pool on every node, gossiped to all peers; blocks built from it.
-- [x] T52 Peer discovery: seed list, `/peers` exchange, self-announce.
+- [x] T52 Peer discovery: seed list, `/peers` exchange, self-announce. Then Kademlia: signed hellos
+  (`/p2p/hello`), node ids and XOR buckets that keep their longest-lived peers, lookups
+  (`/p2p/nodes`), the node's own address learnt from its peers (docs/NETWORK.md §6).
 - [x] T53 Query receipts pay the serving node in every node's ledger.
 - [x] T54 Open PoW between equal nodes (D4): signed templates on any node, block store, fork choice
   by chain work.
@@ -126,14 +128,22 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T71 Encryption spec (ECIES secp256k1 + AES-GCM), Python reference and test vectors.
 - [x] T72 App: keys, node setting, activation, send and receive, contacts (`android/`, docs/ANDROID.md).
 - [ ] T73 App: background delivery (WorkManager, then push via T44), Keystore user authentication,
-  QR scanning, several devices per account (docs/ANDROID.md §7). A message whose block the app
+  QR scanning, several devices per account (docs/ANDROID.md §8). A message whose block the app
   was waiting for when it was closed stays "sending…": resume waiting after a restart.
 
 ## M7: Public testnet
 
 - [ ] T80 Testnet genesis and config (block time, `confirmations` and difficulty for the internet);
-  operator guide (TLS, firewall, systemd units).
-- [ ] T81 Faucet.
+  operator guide (TLS, firewall, systemd units). Done: the main (port 2009) and test (2010) networks,
+  their genesis files and seed (`sqlchaind/networks.py`), `sqlchain.py init --network`. Still to do:
+  a longer block time for the internet (they use 10 s), the operator guide.
+- [x] T81 Faucet: a node option (`--faucet`, amount and budget per minute), `POST /faucet`,
+  `wallet faucet`, and the app's *Create account using faucet*.
+- [x] T82 Lighter, faster mining: a compiled 8-lane SHA-256 search (about 30× the Python one), and
+  `--rate`, `--cpu` and `--benchmark`.
+- [x] T83 App: main, test and custom networks with node discovery and failover, one store per
+  network; a messenger-style redesign (chats, contacts, network and account tabs, bubbles, dark
+  theme).
 
 ## Known limitations
 
