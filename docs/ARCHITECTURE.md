@@ -284,7 +284,11 @@ Around it, in SQL (`db/90_permissions.sql`):
     names their types' OIDs;
   - catalog views that differ between nodes: `pg_settings`, `pg_stat_*`, `pg_roles`, …;
   - the physical columns of `pg_class`, and `pg_attribute.attoptions`, where PostgreSQL keeps
-    each column's version, a WAL position.
+    each column's version, a WAL position;
+  - the versions of the machine's ICU and C libraries (`pg_collation_actual_version`,
+    `icu_unicode_version`, …). For the same reason the chain database keeps only the collations
+    above, and `unicode` (built in, unusable here) without a version: `initdb` adds one for each
+    locale of the machine's ICU and C library to `pg_collation`.
 - **DDL guards (event triggers):**
   - no `CREATE RULE`, schemas, extensions, publications, subscriptions or collations from
     account SQL;

@@ -84,6 +84,9 @@ BEGIN
              -- Stored sizes: PostgreSQL compresses large values, and the compressed size of a
              -- value that holds OIDs (an enum array, a row of an account's type) differs too.
              'pg_column_size', 'pg_column_compression',
+             -- The versions of the machine's ICU and C libraries.
+             'pg_collation_actual_version', 'pg_database_collation_actual_version',
+             'icu_unicode_version',
              'lowrite', 'loread'])
            OR p.proname LIKE 'pg\_advisory%' OR p.proname LIKE 'pg\_try\_advisory%'
            OR p.proname LIKE 'lo\_%' OR p.proname LIKE 'pg\_stat\_%'
@@ -153,6 +156,22 @@ BEGIN
      AND attname <> 'attoptions';
   REVOKE SELECT ON pg_catalog.pg_attribute FROM PUBLIC;
   EXECUTE format('GRANT SELECT (%s) ON pg_catalog.pg_attribute TO PUBLIC', cols);
+
+  -- pg_collation as on every machine. initdb adds a collation for each locale of the machine's
+  -- C library and of its ICU, and gives the built-in "unicode" (ICU, which cannot be dropped)
+  -- the ICU version: account SQL could read and store them. Accounts cannot use these
+  -- collations (sqlchain_exec.portable_collation); C, POSIX and the builtin provider's stay.
+  SELECT string_agg(oid::regcollation::text, ', ') INTO cols
+    FROM pg_collation
+   WHERE collprovider IN ('c', 'i') AND collname NOT IN ('C', 'POSIX', 'unicode')
+     AND collencoding IN (-1, pg_char_to_encoding(getdatabaseencoding()));
+  IF cols IS NOT NULL THEN
+    EXECUTE 'DROP COLLATION ' || cols;
+  END IF;
+  -- C library locales of other encodings (de_DE: LATIN1) cannot be named in this database.
+  -- initdb gives them no comment and no dependency: only their rows go.
+  DELETE FROM pg_catalog.pg_collation WHERE collprovider = 'c' AND collname NOT IN ('C', 'POSIX');
+  UPDATE pg_catalog.pg_collation SET collversion = NULL WHERE collname = 'unicode';
 END
 $$;
 

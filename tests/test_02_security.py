@@ -5,7 +5,7 @@ import json
 import psycopg
 import pytest
 
-from conftest import ALICE, MINER, ChainError
+from conftest import ALICE, MINER, ROOT, ChainError
 
 
 def fails(wallet, sql, match=None):
@@ -277,6 +277,7 @@ OID = "'t'::regclass::oid::bigint"
     ("SELECT count(*) FROM pg_database", "permission denied"),
     ("SELECT relpages FROM pg_class", "permission denied"),
     ("SELECT attoptions FROM pg_attribute", "permission denied"),   # column versions: WAL positions
+    ("SELECT icu_unicode_version()", "permission denied"),          # the machine's ICU
     ("SELECT adbin::text FROM pg_attrdef", "pg_node_tree"),        # stored expressions name OIDs
     ("SELECT relpartbound FROM pg_class", "pg_node_tree"),
     # Floating-point maths from the machine's maths library (numeric has exact versions).
@@ -391,11 +392,14 @@ def test_collations_must_sort_the_same_on_every_node(node, alice):
         assert alice.rows(f"SELECT upper('é' COLLATE \"{c}\"), 'a' < 'B' COLLATE \"{c}\"") in \
             ([["é", False]], [["É", False]]), c
     fails(alice, "CREATE COLLATION c1 (provider = libc, locale = 'C')", "CREATE COLLATION")
-    # One the machine provides (initdb imports them into pg_catalog).
-    coll = node.q1("SELECT quote_ident(collname) FROM pg_collation WHERE collprovider IN ('i', 'c') "
-                   "AND collname NOT IN ('C', 'POSIX') ORDER BY collprovider DESC, collname LIMIT 1")
-    if coll is None:
-        pytest.skip("this PostgreSQL has no ICU or C library collations")
+    # The built-in ICU collation, and a C library locale as initdb imports them (the node's
+    # schema drops those: test_collations_are_the_same_on_every_node).
+    node.su.execute("CREATE COLLATION pg_catalog.machine_locale (provider = libc, locale = 'C.UTF-8')")
+    for coll in ["unicode", "machine_locale"]:
+        machine_collation_is_refused(alice, coll)
+
+
+def machine_collation_is_refused(alice, coll):
     for sql in [
         f"SELECT 'a' < 'B' COLLATE {coll}",
         f"SELECT x FROM t ORDER BY x::text COLLATE {coll}",
@@ -413,6 +417,49 @@ def test_collations_must_sort_the_same_on_every_node(node, alice):
         f"CREATE TYPE r AS RANGE (subtype = text, collation = {coll})",
     ]:
         fails(alice, sql, "depend on the machine")
+
+
+# The collations every node has, as account SQL reads them in pg_collation: name, provider,
+# encoding, collate, ctype, locale, version.
+COLLATIONS = [
+    ["C", "c", -1, "C", "C", None, None],
+    ["POSIX", "c", -1, "POSIX", "POSIX", None, None],
+    ["default", "d", -1, None, None, None, None],
+    ["pg_c_utf8", "b", 6, None, None, "C.UTF-8", "1"],
+    ["pg_unicode_fast", "b", 6, None, None, "PG_UNICODE_FAST", "1"],
+    ["ucs_basic", "b", 6, None, None, "C", "1"],
+    ["unicode", "i", -1, None, None, "und", None],
+]
+COLLATION_COLUMNS = "collname, collprovider, collencoding, collcollate, collctype, colllocale, collversion"
+
+
+def test_collations_are_the_same_on_every_node(node, alice):
+    """initdb adds to pg_collation the locales of the machine's ICU and C library, and the ICU
+    version to "unicode": account SQL could store them. The schema removes them."""
+    assert alice.rows(f"SELECT {COLLATION_COLUMNS} FROM pg_collation ORDER BY collname") == COLLATIONS
+    # Their comments too (initdb describes each ICU locale), which pg_description shows.
+    assert node.q1("SELECT count(*) FROM pg_description WHERE classoid = 'pg_collation'::regclass") \
+        == len(COLLATIONS)
+    for f in ["pg_collation_actual_version(oid)", "pg_database_collation_actual_version(oid)",
+              "icu_unicode_version()"]:
+        assert not node.q1("SELECT has_function_privilege('anonymous', %s, 'EXECUTE')", f), f
+
+
+def test_collations_of_other_encodings_are_removed(node):
+    """initdb imports also the C library's locales of other encodings (de_DE is LATIN1), which
+    DROP COLLATION cannot name in a UTF8 database."""
+    with node.connect("root", "template1") as t:
+        t.execute("INSERT INTO pg_collation (oid, collname, collnamespace, collowner, collprovider, "
+                  "collisdeterministic, collencoding, collcollate, collctype) "
+                  "VALUES (16000, 'xx_TEST', 'pg_catalog'::regnamespace, 10, 'c', true, "
+                  "pg_char_to_encoding('LATIN1'), 'xx_TEST', 'xx_TEST')")
+    node.su.execute("CREATE DATABASE other")    # from template1, as sqlchaind/checkpoint.py does
+    with node.connect("root", "other") as c:
+        with c.transaction():
+            for f in sorted((ROOT / "db").glob("*.sql")):
+                c.execute(f.read_text())
+        rows = c.execute(f"SELECT {COLLATION_COLUMNS} FROM pg_collation ORDER BY collname").fetchall()
+    assert [list(r) for r in rows] == COLLATIONS
 
 
 def test_portable_maths_and_partitions_are_allowed(alice):
