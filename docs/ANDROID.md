@@ -19,9 +19,11 @@ android/
     Networks.kt   the main and test networks, their ports and seed; NodeFinder: discovery and ranking
     Wallet.kt     fees, nonces, exec / query / transfer (sqlchaind/client.py)
     Inbox.kt      the messaging kit: install, send, fetch + decrypt + check, delete, contacts
+    Vault.kt      the account's own encrypted records on the chain (contacts, notes), §5
   app/    the Android app: Jetpack Compose, one activity
-    Storage.kt       recovery words in the Android Keystore; per network: contacts, messages, cursors
+    Storage.kt       recovery words in the Android Keystore; per network: contacts, profile, messages, cursors
     AppViewModel.kt  state, chain calls (one at a time, for nonces), sync loop, node search, faucet
+    VaultSync.kt     how the phone's contacts and profile merge with their copy on the chain
     ui/              Theme (colours, light and dark), Icons, Common (avatars, wallpaper, formats),
                      KeyScreens (welcome, backup, import), HomeScreen (chats, contacts),
                      NetworkScreen, AccountScreen, ChatScreen
@@ -175,7 +177,16 @@ key is the same on every network: the same words give the same address, and a di
 ## 5. Using the app
 
 The app has four tabs (Chats, Contacts, Network, Account) under a top bar with the network, the
-block height, a status dot and the balance.
+block height, a status dot and the credits available.
+
+Amounts of credits are shown in the unit that keeps them short, with at most three significant
+digits, rounded down: `950 cr`, `1.5 kcr`, `12.3 Mcr`, `1 Gcr` (k, M, G, T, P, E: powers of 1000).
+Account shows the exact number below. **Available** is what a new transaction can use: the
+credits, less the rent due (`spendable`), less what the account's transactions waiting for a
+block will pay (fees and amounts; `GET /account` gives `pending` and `available`). The card also
+shows the storage rent a day and how long the available credits pay it, in the largest unit with
+one decimal (`1.5y`, `3.2mo`, `12.0d`, `5.5h`), at the chain's `block_rate_ms`. When the credits
+run out, the chain deletes the account and its data.
 
 1. **Activate.** A new key has no account. *Create account using faucet* (on the welcome screen,
    or in Chats and Account while the key has no account) creates the key, shows its words, then asks
@@ -188,14 +199,55 @@ block height, a status dot and the balance.
    key; from Chats, its conversation opens. The app looks the
    account up and warns if the contact has no inbox, or accepts contacts only. Each contact's menu:
    - *Allow* or *Block*: rows in the inbox's `contacts` table;
-   - *Rename*;
+   - *Name and notes* (also in a conversation's menu);
    - *Remove*.
 4. **Inbox mode.** *Anyone can write to me* switches the inbox between open and contacts-only
    (`inbox_config.open`).
-5. **Chat.** A message is encrypted to the recipient's ledger key and sent with
+5. **Your name and notes.** Tap the name in Account. Others do not see them.
+6. **Contacts and notes on the chain.** The contacts (number, key, name, notes) and your name and
+   notes are kept encrypted in a table of the account's own schema, so the recovery words bring
+   them back on another phone. *Contacts and notes* in Account shows the state; tapping it reads
+   the chain again. See below.
+7. **Chat.** A message is encrypted to the recipient's ledger key and sent with
    `SELECT schema_<id>.send(…)`. Its bubble shows a clock while sending, then two ticks and the
    block number (`#n`), or *not sent* with the reason: no inbox, not allowed, quota, or credits. Sent messages are kept on the phone in clear
    text, because only the recipient can decrypt them on the chain.
+
+### Contacts and notes on the chain
+
+`Vault.kt` (format `SQLCHAIN/vault/v1`) keeps records in `vault(id bytea PRIMARY KEY, body bytea)`,
+created in the account's schema by the first write:
+
+```text
+enc_key   = HKDF-SHA256(priv, salt = pub, info = "SQLCHAIN/vault/v1 enc", 32)
+id_key    = HKDF-SHA256(priv, salt = pub, info = "SQLCHAIN/vault/v1 id", 32)
+id        = HMAC-SHA256(id_key, name)[0..16]       name: "profile" or "contact:<account number>"
+body      = 0x01 || nonce (12) || AES-256-GCM(enc_key, nonce, plaintext, aad = 0x01 || id) (+16 tag)
+plaintext = uint16 length || content || zeros: bodies of 128, 256, … 16384 bytes
+content   = UTF-8 JSON with "record": name, and "updated" (ms)
+            profile:    "name", "notes"
+            contact:42: "acc", "pub", "name", "notes"
+```
+
+Only the key reads the records or tells them apart. Other accounts cannot read the table (it is in
+the account's schema); nodes, which hold the data, see how many records there are, their size
+buckets, and when they change. A body cannot be moved to another id (the id is authenticated), but a
+node can serve an older version or leave a record out.
+
+The phone keeps its copy (`Storage.kt`) and writes each change through, in its own `exec`, without
+holding up messages. It reads the records (a paid query) when it starts, after a restore, on
+*Refresh*, and tries again every few minutes while changes wait (`VaultSync.kt`):
+
+- the newer version of each record wins (`updated`), and the phone stores its newer ones;
+- records only on the chain are added; records only on the phone are stored: the phone does not
+  delete what a node leaves out (a node that is behind may not have them yet);
+- a contact removed on the phone is deleted from the chain, and not brought back by a later read.
+
+Whether a contact is allowed or blocked is not in its record: it is the inbox's `contacts` table.
+
+With `genesis/test.json`'s prices: storing a contact costs about 1,700 credits (its SQL is about
+730 bytes); the table and each record pay rent (10 credits per KiB per block): a contact's
+256-byte record, about 550 bytes as text, costs about 5 credits a block, 46 kcr a day.
 
 ## 6. Receiving
 
@@ -236,6 +288,8 @@ reads, and again only on *Refresh*.
 | A fetch | 100 plus the bytes of the SQL, about 300 |
 | Deleting downloaded rows | about 1030 |
 | Reading the log | free |
+| Storing a contact or your notes | about 1700 |
+| Reading the contacts and notes on the chain | about 140 |
 
 ## 7. Security notes
 
@@ -255,6 +309,8 @@ reads, and again only on *Refresh*.
   - or UnifiedPush.
 - Keystore protection with user authentication; biometric unlock.
 - Scanning QR codes (the app shows one but cannot read one yet); a checksummed address format (D6).
-- Several devices for one account. The `lastInboxId` cursor and deletion assume a single reader.
+- Several devices for one account. The `lastInboxId` cursor and deletion assume a single reader. The
+  contacts on the chain merge by time, but a contact removed on one phone comes back from another
+  phone that still has it.
 - Attachments and read receipts (message kinds other than text); groups; forward secrecy
   (MESSAGING.md §4).

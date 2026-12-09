@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -90,7 +91,7 @@ fun HomeScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
                 actions = {
                     vm.account?.let {
                         Pill(
-                            formatCredits(it.optLong("spendable")) + " cr", chat.onBar.copy(alpha = 0.16f), chat.onBar,
+                            formatCredits(vm.available ?: 0), chat.onBar.copy(alpha = 0.16f), chat.onBar,
                             Modifier.padding(end = 4.dp),
                         )
                     }
@@ -175,7 +176,7 @@ private fun NetworkLine(vm: AppViewModel) {
         )
         Spacer(Modifier.width(6.dp))
         Text(
-            vm.networkLabel + if (st != null) " · block ${formatCredits(st.optLong("height"))}" else " · connecting…",
+            vm.networkLabel + if (st != null) " · block ${formatCount(st.optLong("height"))}" else " · connecting…",
             style = MaterialTheme.typography.labelMedium, color = chat.onBar.copy(alpha = 0.8f),
         )
     }
@@ -299,7 +300,7 @@ private fun ContactsTab(vm: AppViewModel, add: () -> Unit) {
 @Composable
 private fun ContactRow(vm: AppViewModel, c: Contact) {
     var menu by remember { mutableStateOf(false) }
-    var renaming by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().clickable { vm.open(Route.Chat(c.accId)) }.padding(start = 16.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -320,13 +321,20 @@ private fun ContactRow(vm: AppViewModel, c: Contact) {
                 "#${c.accId} · ${short(c.pub)}", fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (c.notes.isNotEmpty()) {
+                Text(
+                    c.notes.lineSequence().first(), style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Box {
             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Message") }, leadingIcon = { Icon(AppIcons.Chat, null) },
                     onClick = { menu = false; vm.open(Route.Chat(c.accId)) })
-                DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
+                DropdownMenuItem(text = { Text("Name and notes") }, leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                    onClick = { menu = false; editing = true })
                 if (vm.hasInbox == true) {
                     DropdownMenuItem(text = { Text("Allow to write to me") }, leadingIcon = { Icon(Icons.Filled.Check, null) },
                         onClick = { menu = false; vm.setAllowed(c, true) })
@@ -341,17 +349,16 @@ private fun ContactRow(vm: AppViewModel, c: Contact) {
         }
     }
     HorizontalDivider(Modifier.padding(start = 76.dp), color = MaterialTheme.colorScheme.outlineVariant)
-    if (renaming) {
-        var name by remember { mutableStateOf(c.name) }
-        AlertDialog(
-            onDismissRequest = { renaming = false },
-            title = { Text("Rename") },
-            text = { OutlinedTextField(name, { name = it }, singleLine = true) },
-            confirmButton = { TextButton(onClick = { vm.renameContact(c, name); renaming = false }) { Text("Save") } },
-            dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
-        )
-    }
+    if (editing) ContactDetailsDialog(vm, c) { editing = false }
 }
+
+/** A contact's name and notes, kept encrypted on the chain. */
+@Composable
+fun ContactDetailsDialog(vm: AppViewModel, c: Contact, close: () -> Unit) =
+    EditDetailsDialog(
+        "Account #${c.accId}", c.name, c.notes, "Only you can read them, on this phone and on the chain.",
+        onSave = { name, notes -> vm.editContact(c, name, notes) }, close = close,
+    )
 
 @Composable
 private fun AddContactDialog(vm: AppViewModel, openChat: Boolean, close: () -> Unit) {

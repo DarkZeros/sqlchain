@@ -69,6 +69,8 @@ fun ChatScreen(vm: AppViewModel, peer: Long, snackbar: SnackbarHostState) {
     var draft by rememberSaveable { mutableStateOf("") }
     var deleting by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var details by remember { mutableStateOf(false) }
+    val contact = vm.contacts.firstOrNull { it.accId == peer }
     val items = remember(msgs) { chatItems(msgs) }
     // The list is laid out from the bottom, like a messenger: it stays on the newest message when
     // the keyboard opens, and a new message scrolls it back down (item 0 is the newest).
@@ -92,6 +94,9 @@ fun ChatScreen(vm: AppViewModel, peer: Long, snackbar: SnackbarHostState) {
                 actions = {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        if (contact != null) {
+                            DropdownMenuItem(text = { Text("Name and notes") }, onClick = { menu = false; details = true })
+                        }
                         DropdownMenuItem(text = { Text("Check for messages") }, onClick = { menu = false; vm.refresh(fetch = true) })
                         DropdownMenuItem(text = { Text("Delete conversation") }, onClick = { menu = false; deleting = true })
                     }
@@ -130,6 +135,7 @@ fun ChatScreen(vm: AppViewModel, peer: Long, snackbar: SnackbarHostState) {
             )
         }
     }
+    if (details && contact != null) ContactDetailsDialog(vm, contact) { details = false }
     if (deleting) {
         AlertDialog(
             onDismissRequest = { deleting = false },

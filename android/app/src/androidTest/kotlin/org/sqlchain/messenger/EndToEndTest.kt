@@ -34,8 +34,10 @@ import org.sqlchain.core.Bip39
 import org.sqlchain.core.Inbox
 import org.sqlchain.core.Key
 import org.sqlchain.core.Secp256k1
+import org.sqlchain.core.Vault
 import org.sqlchain.core.Wallet
 import org.sqlchain.core.toHex
+import org.json.JSONObject
 import org.sqlchain.messenger.ui.CUSTOM_NETWORK_TAG
 import java.security.SecureRandom
 import kotlin.test.assertEquals
@@ -49,7 +51,8 @@ import kotlin.test.assertTrue
  *
  * They run against the e2e build of the app (org.sqlchain.messenger.e2e), never an installed
  * messenger: each test starts by clearing the app's key and data, as a fresh install. Each makes
- * its own keys; the other side of a conversation is played by the core library, in the test. A
+ * its own keys; the other side of a conversation, or another phone, is played by the core
+ * library, in the test. A
  * run asks the faucet for three accounts (a faucet serves 20 requests an hour to one address).
  */
 @RunWith(AndroidJUnit4::class)
@@ -117,6 +120,12 @@ class EndToEndTest {
         waitFor(reply)
         ui.onNode(isSelectable() and hasText("Account")).performClick()
         waitFor("Account #${got.senderAcc}")
+
+        // The new contact is also on the chain, encrypted, for the recovery words to bring back.
+        val (words, index) = assertNotNull(SecretStore(ApplicationProvider.getApplicationContext()).load())
+        val mine = Vault(Wallet(Api(node), Key.fromMnemonic(words, index)))
+        val bobThere = poll("the app stores Bob on the chain") { mine.load().first["contact:$bobAcc"] }
+        assertEquals("Bob", bobThere.getString("name"))
     }
 
     /** "I have recovery words" brings an account back; credits go to any address the chain takes. */
@@ -126,20 +135,31 @@ class EndToEndTest {
         val me = funded(Key.fromMnemonic(words, 0))
         Inbox(me).install()
         val acc = assertNotNull(me.account()).getLong("id")
+        // What another phone stored for this key: its name and notes, and a contact.
+        Vault(me).write(mapOf(
+            "profile" to JSONObject().put("name", "Ana").put("notes", "notes from my old phone").put("updated", 1),
+            "contact:$acc" to JSONObject().put("acc", acc).put("pub", me.key.pub.toHex()).put("name", "Ana, elsewhere")
+                .put("notes", "a contact from my old phone").put("updated", 1),
+        ))
 
         connect()
         click("I have recovery words")
         ui.onNode(hasSetTextAction() and hasText("Recovery words")).performTextInput(words)
         click("Restore")
         ui.onNode(isSelectable() and hasText("Account")).performClick()
-        waitFor("Account #$acc")
+        waitFor("Ana")                                  // the profile, from the chain
+        waitFor("notes from my old phone")
         waitFor("Anyone can write to me")               // the inbox these words made
+        ui.onNode(isSelectable() and hasText("Contacts")).performClick()
+        waitFor("Ana, elsewhere")
+        waitFor("a contact from my old phone")
+        ui.onNode(isSelectable() and hasText("Account")).performClick()
 
         // A key that is not a point of the curve is still an address: only faucets refuse it.
         val offCurve = generateSequence { byteArrayOf(2) + ByteArray(32).also { SecureRandom().nextBytes(it) } }
             .first { !Secp256k1.isPublicKey(it) }.toHex()
         sendCredits(offCurve, 1000)
-        waitFor("Sent 1000 credits.")
+        waitFor("Sent 1 kcr.")
         val credits = assertNotNull(me.api.account(offCurve), "no account for $offCurve").getLong("credits")
         assertTrue(credits in 900L..1000L, "$credits credits")
         // A malformed key is not.

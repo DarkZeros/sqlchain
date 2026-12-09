@@ -85,11 +85,8 @@ fun NetworkTab(vm: AppViewModel) {
             Icon(Icons.Filled.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(8.dp))
             Text(
-                "Main network nodes listen on port ${Network.MAIN.port}, test network nodes on ${Network.TEST.port}: " +
-                    "\"will\" and \"win\" are words ${Network.MAIN.port} and ${Network.TEST.port} of the recovery-word " +
-                    "list, from the project's hidden message (\"…will win over abuse…\"), and 2009 is the year of " +
-                    "Bitcoin's first block. The app starts from ${Network.SEED_HOST}, learns the other nodes from it, " +
-                    "and moves to another node when the one it uses stops answering.",
+                "The app starts from ${Network.SEED_HOST}, learns the other nodes from it, and moves to another " +
+                    "node when the one it uses stops answering.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -171,10 +168,10 @@ private fun ConnectionCard(vm: AppViewModel) {
             vm.connectionError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             if (vm.nodeUrl.isNotEmpty()) Detail("Node", vm.nodeUrl, mono = true)
             if (st != null) {
-                Detail("Block", formatCredits(st.optLong("height")) + (vm.latencyMs?.let { " · answers in $it ms" } ?: ""))
+                Detail("Block", formatCount(st.optLong("height")) + (vm.latencyMs?.let { " · answers in $it ms" } ?: ""))
                 Detail("Peers", "${st.optInt("peers")} nodes")
                 Detail("Chain", short(st.optString("chain_id"), 8), mono = true)
-                Detail("Faucet", if (st.has("faucet")) "this node gives ${formatCredits(st.getJSONObject("faucet").optLong("amount"))} credits to new accounts"
+                Detail("Faucet", if (st.has("faucet")) "this node gives ${formatCredits(st.getJSONObject("faucet").optLong("amount"))} to new accounts"
                     else if (vm.nodes.any { it.faucet }) "on another node of this network" else "none found")
             }
         }
@@ -203,7 +200,7 @@ private fun NodeRow(n: NodeInfo, current: Boolean, use: () -> Unit) {
             Text(n.url.removePrefix("http://").removePrefix("https://"), style = MaterialTheme.typography.bodyLarge,
                 fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                "block ${formatCredits(n.height)} · ${n.latencyMs} ms · ${n.peers} peers" + if (n.faucet) " · faucet" else "",
+                "block ${formatCount(n.height)} · ${n.latencyMs} ms · ${n.peers} peers" + if (n.faucet) " · faucet" else "",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

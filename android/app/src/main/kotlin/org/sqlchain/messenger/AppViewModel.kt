@@ -25,6 +25,7 @@ import org.sqlchain.core.NodeFinder
 import org.sqlchain.core.NodeInfo
 import org.sqlchain.core.Secp256k1
 import org.sqlchain.core.TxFailed
+import org.sqlchain.core.Vault
 import org.sqlchain.core.Wallet
 import org.sqlchain.core.hexToBytes
 import org.sqlchain.core.isHex
@@ -32,6 +33,7 @@ import org.sqlchain.core.probeNode
 import org.sqlchain.core.rows
 import org.sqlchain.core.seedUrl
 import org.sqlchain.core.toHex
+import org.sqlchain.messenger.ui.formatCredits
 import java.time.OffsetDateTime
 import java.util.concurrent.Executors
 
@@ -74,6 +76,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var hasInbox: Boolean? by mutableStateOf(null); private set
     var inboxOpen: Boolean by mutableStateOf(true); private set
     var contacts: List<Contact> by mutableStateOf(store.loadContacts()); private set
+    var profile: Profile by mutableStateOf(store.profile); private set
+    /** Whether the contacts and profile were read from the chain since the app started (VaultSync.kt). */
+    var vaultLoaded: Boolean by mutableStateOf(false); private set
+    var vaultSyncing: Boolean by mutableStateOf(false); private set
+    /** Why the last read or write of the contacts on the chain failed. */
+    var vaultError: String? by mutableStateOf(null); private set
+    private var vaultRemoved: Set<String> by mutableStateOf(store.vaultRemoved)
     var messages: List<ChatMessage> by mutableStateOf(store.loadMessages()); private set
     var lastRead: Map<Long, Long> by mutableStateOf(store.lastRead); private set
     var deleteAfterFetch: Boolean by mutableStateOf(store.deleteAfterFetch); private set
@@ -90,6 +99,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var failures = 0
     private var lastSearch = 0L
     private var lastFullFetch = 0L
+    private var lastVaultSync = 0L
     /** A fetch is wanted (hint, refresh, timer) but not done yet. */
     private var pendingFetch = false
     /** The node must have this block before reading the inbox from it: a follower's state is up
@@ -110,6 +120,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Whether a node of this network runs a faucet (as far as the app knows). */
     val faucetAvailable: Boolean get() = status?.has("faucet") == true || nodes.any { it.faucet }
     val accId: Long? get() = account?.optLong("id")?.takeIf { account?.has("id") == true }
+    /** Credits a new transaction can use: spendable (credits less the rent due) less what the
+     *  account's transactions waiting for a block will pay. Older nodes give only spendable. */
+    val available: Long? get() = account?.let { it.optLong("available", it.optLong("spendable")) }
+    /** Credits promised to transactions waiting for a block. */
+    val pendingCredits: Long get() = account?.optLong("pending") ?: 0
+    /** The chain's target time between blocks. */
+    val blockRateMs: Long? get() = status?.optJSONObject("config")?.optLong("block_rate_ms")?.takeIf { it > 0 }
 
     // keys -------------------------------------------------------------------------------------
 
@@ -146,6 +163,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.clear()
         key = null
         contacts = emptyList()
+        profile = Profile()
+        vaultRemoved = emptySet()
         messages = emptyList()
         lastRead = emptyMap()
         networkId = store.networkId
@@ -164,6 +183,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         account = null
         hasInbox = null
         latencyMs = null
+        vaultLoaded = false
+        vaultError = null
+        lastVaultSync = 0
         store.lastInboxId = 0
         store.nextLogSeq = -1
     }
@@ -220,6 +242,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         hasInbox = null
         latencyMs = null
         contacts = store.loadContacts()
+        profile = store.profile
+        vaultRemoved = store.vaultRemoved
+        vaultLoaded = false
+        vaultError = null
+        lastVaultSync = 0
         messages = store.loadMessages()
         lastRead = store.lastRead
         nodes = store.nodes
@@ -309,9 +336,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { refreshNow(fetch) }
     }
 
-    /** Status and balance; the inbox if the log hints at new messages, if [fetch], or every few minutes. */
+    /** Status and balance; the inbox if the log hints at new messages, if [fetch], or every few
+     *  minutes; the contacts on the chain once, on [fetch], and while changes wait to be stored. */
     private suspend fun refreshNow(fetch: Boolean) {
         if (key == null || nodeUrl.isEmpty()) return
+        refreshChain(fetch)
+        // Not at every tick: a query that fails at the node is still paid for.
+        val since = System.currentTimeMillis() - lastVaultSync
+        val due = fetch || (!vaultLoaded && since > VAULT_RETRY_MS) || (vaultWaiting > 0 && since > FULL_FETCH_EVERY_MS)
+        if (accId != null && connectionError == null && due) syncVault()
+    }
+
+    private suspend fun refreshChain(fetch: Boolean) {
         try {
             withContext(chainThread) {
                 val w = wallet()
@@ -442,11 +478,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             "Messages cannot be encrypted for this key: it is not a point of the curve."
         }
         val acc = w.api.account(r) ?: throw IllegalArgumentException("There is no such account on this chain yet.")
-        val c = Contact(acc.getLong("id"), acc.getString("pub"), name.trim().ifEmpty { "Account #${acc.getLong("id")}" })
+        val id = acc.getLong("id")
+        val old = contacts.firstOrNull { it.accId == id }
+        val c = Contact(id, acc.getString("pub"), name.trim().ifEmpty { "Account #$id" }, old?.allowed, old?.notes ?: "",
+            System.currentTimeMillis())
         val info = Inbox(w).info(c.accId)
         withMain {
             contacts = contacts.filter { it.accId != c.accId } + c
             store.saveContacts(contacts)
+            setRemoved(vaultRemoved - c.recordName)
+            storeOnChain(mapOf(c.recordName to c.record()))
             if (openChat) open(Route.Chat(c.accId))
         }
         when {
@@ -456,9 +497,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun renameContact(c: Contact, name: String) {
-        contacts = contacts.map { if (it.accId == c.accId) it.copy(name = name.trim().ifEmpty { it.name }) else it }
+    /** A new name and notes for [c], here and (encrypted) on the chain. */
+    fun editContact(c: Contact, name: String, notes: String) {
+        val cur = contacts.firstOrNull { it.accId == c.accId } ?: return
+        val new = cur.copy(name = name.trim().ifEmpty { cur.name }, notes = notes.trim())
+        if (new.name == cur.name && new.notes == cur.notes) return
+        val updated = new.copy(updatedMs = System.currentTimeMillis(), onChain = false)
+        contacts = contacts.map { if (it.accId == c.accId) updated else it }
         store.saveContacts(contacts)
+        storeOnChain(mapOf(updated.recordName to updated.record()))
+    }
+
+    /** A name and notes for your own account, here and (encrypted) on the chain. */
+    fun editProfile(name: String, notes: String) {
+        if (name.trim() == profile.name && notes.trim() == profile.notes) return
+        profile = Profile(name.trim(), notes.trim(), System.currentTimeMillis())
+        store.profile = profile
+        storeOnChain(mapOf(PROFILE to profile.record()))
     }
 
     /** Allow (true) or block (false) this account in your inbox, or neither (null). */
@@ -478,6 +533,83 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun removeContact(c: Contact) {
         contacts = contacts.filter { it.accId != c.accId }
         store.saveContacts(contacts)
+        setRemoved(vaultRemoved + c.recordName)
+        storeOnChain(remove = setOf(c.recordName))
+    }
+
+    // contacts and profile on the chain (VaultSync.kt) -------------------------------------------
+
+    /** Changes on this phone that the chain does not have yet. */
+    val vaultWaiting: Int
+        get() = contacts.count { !it.onChain } + vaultRemoved.size + if (profile.updatedMs > 0 && !profile.onChain) 1 else 0
+
+    /** Read the chain's copy now and store what this phone has newer (Account → Contacts and notes). */
+    fun syncVaultNow() {
+        viewModelScope.launch { syncVault() }
+    }
+
+    private fun setRemoved(names: Set<String>) {
+        vaultRemoved = names
+        store.vaultRemoved = names
+    }
+
+    /** Read the records, merge them with the phone's, and store what the phone has newer. */
+    private suspend fun syncVault() {
+        if (vaultSyncing) return
+        vaultSyncing = true
+        lastVaultSync = System.currentTimeMillis()
+        try {
+            val (w, loaded) = withContext(chainThread) { wallet().let { it to Vault(it).load() } }
+            val records = loaded.first
+            val m = mergeVault(contacts, profile, vaultRemoved, records)
+            contacts = m.contacts
+            store.saveContacts(contacts)
+            profile = m.profile
+            store.profile = profile
+            setRemoved(vaultRemoved.filter { it in records }.toSet())
+            vaultLoaded = true
+            vaultError = if (loaded.second > 0) "${loaded.second} records on the chain could not be read" else null
+            store(w, m.put, m.remove)
+        } catch (e: Exception) {
+            vaultError = describe(e)
+        } finally {
+            vaultSyncing = false
+        }
+    }
+
+    /** Write [put] and [remove] through to the chain, if the account exists (otherwise the next
+     *  sync stores them). */
+    private fun storeOnChain(put: Map<String, JSONObject> = emptyMap(), remove: Set<String> = emptySet()) {
+        if (account == null) return
+        viewModelScope.launch {
+            try {
+                store(withContext(chainThread) { wallet() }, put, remove)
+                vaultError = null
+            } catch (e: Exception) {
+                vaultError = describe(e)
+                notice = "Saved on this phone, not on the chain yet: ${vaultError}"
+            }
+        }
+    }
+
+    private suspend fun store(w: Wallet, put: Map<String, JSONObject>, remove: Set<String>) {
+        if (put.isEmpty() && remove.isEmpty()) return
+        val pending = withContext(chainThread) { Vault(w).write(put, remove, wait = false) }
+        // Until a block includes them, without holding up the chain thread.
+        withContext(kotlinx.coroutines.Dispatchers.IO) {
+            pending.forEach { r ->
+                val e = w.waitFor(r.getString("tx_hash"))
+                if (e.optString("status") != "ok") throw TxFailed(e)
+            }
+        }
+        // Only the versions written: not a change made meanwhile.
+        contacts = contacts.map { c -> if (put[c.recordName]?.optLong("updated") == c.updatedMs) c.copy(onChain = true) else c }
+        store.saveContacts(contacts)
+        if (put[PROFILE]?.optLong("updated") == profile.updatedMs) {
+            profile = profile.copy(onChain = true)
+            store.profile = profile
+        }
+        setRemoved(vaultRemoved - remove)
     }
 
     // messages -----------------------------------------------------------------------------------
@@ -557,7 +689,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             withMain { busy = "Waiting for a block to include your credits" }
             val out = Wallet(api, w.key).waitFor(r.getString("tx_hash"))
             if (out.optString("status") != "ok") throw TxFailed(out)
-            return@act "${formatCredits(r.optLong("amount"))} credits received. Welcome!"
+            return@act "${formatCredits(r.optLong("amount"))} received. Welcome!"
         }
         throw when (val e = last) {
             is ApiException -> if (e.code == "no_faucet") IllegalArgumentException("No node of this network runs a faucet.") else e
@@ -577,7 +709,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         require(Secp256k1.isAddress(pub)) { "A public key starts with 02 or 03." }
         require(amount > 0) { "The amount must be positive." }
         w.transfer(pub, amount, wait = true).rows()
-        "Sent $amount credits."
+        "Sent ${formatCredits(amount)}."
     }
 
     // helpers ------------------------------------------------------------------------------------
@@ -599,8 +731,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun withMain(f: () -> Unit) = withContext(kotlinx.coroutines.Dispatchers.Main) { f() }
-
-    private fun formatCredits(c: Long): String = "%,d".format(c)
 
     private fun describe(e: Exception): String = when (e) {
         is TxFailed -> humanError(e.message ?: "")
@@ -635,5 +765,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         const val RESEARCH_EVERY_MS = 10 * 60_000L
         /** Paid fetches without a hint: catches messages the log hint cannot see. */
         const val FULL_FETCH_EVERY_MS = 5 * 60_000L
+        /** Read the contacts on the chain again after a failure. */
+        const val VAULT_RETRY_MS = 60_000L
     }
 }

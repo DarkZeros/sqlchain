@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -57,15 +58,34 @@ fun AccountTab(vm: AppViewModel) {
     val clipboard = LocalClipboardManager.current
     var showQr by remember { mutableStateOf(false) }
     var forget by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
     val acc = vm.account
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         // profile -------------------------------------------------------------------------------
         Column(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             val id = acc?.optLong("id")
-            Avatar(if (id != null) "Account #$id" else "Me", id ?: 0, 96.dp)
+            val name = vm.profile.name
+            Avatar(name.ifEmpty { if (id != null) "Account #$id" else "Me" }, id ?: 0, 96.dp)
             Spacer(Modifier.height(12.dp))
-            Text(if (id != null) "Account #$id" else "Not activated yet", style = MaterialTheme.typography.headlineSmall)
-            Text(vm.networkLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(
+                Modifier.clickable { editing = true }.padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(name.ifEmpty { if (id != null) "Account #$id" else "Not activated yet" }, style = MaterialTheme.typography.headlineSmall)
+                Spacer(Modifier.width(8.dp))
+                Icon(Icons.Filled.Edit, "Edit your name and notes", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(
+                listOfNotNull(if (name.isNotEmpty() && id != null) "Account #$id" else null, vm.networkLabel).joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (vm.profile.notes.isNotEmpty()) {
+                Text(
+                    vm.profile.notes, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center, maxLines = 4,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 32.dp, vertical = 6.dp).clickable { editing = true },
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton(onClick = { clipboard.setText(AnnotatedString(vm.address)); vm.notice = "Address copied" }) {
@@ -85,9 +105,9 @@ fun AccountTab(vm: AppViewModel) {
             shape = RoundedCornerShape(20.dp),
         ) {
             Column(Modifier.fillMaxWidth().background(Brush.linearGradient(listOf(Teal, Mint))).padding(20.dp)) {
-                Text("Balance", style = MaterialTheme.typography.labelLarge, color = Color.White.copy(alpha = 0.85f))
+                Text("Available", style = MaterialTheme.typography.labelLarge, color = Color.White.copy(alpha = 0.85f))
                 if (acc == null) {
-                    Text("0 credits", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+                    Text("0 cr", style = MaterialTheme.typography.headlineMedium, color = Color.White)
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "Your account is created when it first receives credits: from the network's faucet, or from " +
@@ -104,14 +124,29 @@ fun AccountTab(vm: AppViewModel) {
                         Icon(AppIcons.Drop, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Create account using faucet")
                     }
                 } else {
+                    val available = vm.available ?: 0
+                    val soft = Color.White.copy(alpha = 0.85f)
+                    Text(formatCredits(available), style = MaterialTheme.typography.headlineMedium, color = Color.White)
                     Text(
-                        formatCredits(acc.optLong("spendable")) + " credits",
-                        style = MaterialTheme.typography.headlineMedium, color = Color.White,
+                        "${formatCount(available)} credits" +
+                            if (vm.pendingCredits > 0) " · ${formatCredits(vm.pendingCredits)} waiting for a block" else "",
+                        style = MaterialTheme.typography.bodySmall, color = soft,
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(14.dp))
+                    val rent = rentOf(available, acc.optLong("rent_per_block"), vm.blockRateMs)
+                    Row(Modifier.fillMaxWidth()) {
+                        CardFigure(
+                            "Storage rent",
+                            rent.perDay?.let { "${formatCredits(it)} a day" } ?: "${formatCredits(rent.perBlock)} a block",
+                            Modifier.weight(1f),
+                        )
+                        CardFigure("Lasts", rent.lasts ?: "–", Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        "Storage rent: ${formatCredits(acc.optLong("rent_per_block"))} per block",
-                        style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.85f),
+                        "${formatCredits(rent.perBlock)} per block for ${formatBytes(acc.optLong("storage_bytes"))} stored, " +
+                            "until the credits run out: then the account and its data are deleted.",
+                        style = MaterialTheme.typography.bodySmall, color = soft,
                     )
                 }
             }
@@ -142,6 +177,24 @@ fun AccountTab(vm: AppViewModel) {
             SendCredits(vm)
         }
 
+        SectionTitle("Contacts and notes")
+        SettingRow(
+            AppIcons.Hub,
+            when {
+                vm.vaultSyncing -> "Reading from the chain…"
+                vm.vaultWaiting > 0 && acc != null ->
+                    "${vm.vaultWaiting} change" + (if (vm.vaultWaiting == 1) "" else "s") + " to store on the chain"
+                else -> "Kept on the chain, encrypted"
+            },
+            when {
+                acc == null -> "Stored once your account exists. Only your key can read them."
+                vm.vaultError != null -> "Not stored: ${vm.vaultError}. Tap to try again."
+                !vm.vaultLoaded -> "Only your key can read them. Tap to read them now."
+                else -> "Your contacts, your name and notes: your recovery words bring them back on another phone."
+            },
+            onClick = if (acc != null) vm::syncVaultNow else null,
+        )
+
         SectionTitle("Security")
         SettingRow(AppIcons.Key, "Recovery words", "Your key: the only way to restore this account", onClick = vm::showBackup)
         SettingRow(Icons.Filled.Lock, "Forget this key", "Delete the key, contacts and messages from this phone",
@@ -168,6 +221,13 @@ fun AccountTab(vm: AppViewModel) {
             dismissButton = { TextButton(onClick = { showQr = false }) { Text("Close") } },
         )
     }
+    if (editing) {
+        EditDetailsDialog(
+            "About you", vm.profile.name, vm.profile.notes,
+            "Your name here, and notes for yourself. Others do not see them.",
+            onSave = vm::editProfile, close = { editing = false },
+        )
+    }
     if (forget) {
         AlertDialog(
             onDismissRequest = { forget = false },
@@ -176,6 +236,14 @@ fun AccountTab(vm: AppViewModel) {
             confirmButton = { TextButton(onClick = { forget = false; vm.forgetKey() }) { Text("Forget") } },
             dismissButton = { TextButton(onClick = { forget = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun CardFigure(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = 0.85f))
+        Text(value, style = MaterialTheme.typography.titleMedium, color = Color.White)
     }
 }
 
@@ -218,6 +286,9 @@ private fun SendCredits(vm: AppViewModel) {
             OutlinedTextField(
                 amount, { amount = it.filter(Char::isDigit).take(18) }, label = { Text("Credits") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f),
+                supportingText = {
+                    Text(amount.toLongOrNull()?.let { formatCredits(it) } ?: "${formatCredits(vm.available ?: 0)} available")
+                },
             )
             Spacer(Modifier.width(12.dp))
             Button(

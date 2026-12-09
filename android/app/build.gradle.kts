@@ -12,8 +12,8 @@ android {
         applicationId = "org.sqlchain.messenger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
         // The app starts on the main network (org.sqlchain.core.Network, seed sqlchain.darkzeros.mooo.com).
         // This is the address the "Custom" network offers first: the emulator reaches the development
         // machine at 10.0.2.2, where node 1 of `./sqlchain.py local` listens.
@@ -72,6 +72,7 @@ dependencies {
 
     // JVM tests of the app's own logic (./gradlew :app:testDebugUnitTest); the core has its own.
     testImplementation(kotlin("test"))
+    testImplementation("org.json:json:20240303")               // the real one: android.jar's is a stub
 
     // End-to-end tests on a device or emulator (android/e2e.sh). Espresso 3.6 fails on API 37.
     androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))

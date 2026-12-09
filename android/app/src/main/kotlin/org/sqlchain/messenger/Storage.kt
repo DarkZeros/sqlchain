@@ -70,16 +70,34 @@ class SecretStore(context: Context) {
     }
 }
 
-/** A known account. [allowed]: what this account's inbox says about it (null: not listed). */
-data class Contact(val accId: Long, val pub: String, val name: String, val allowed: Boolean? = null) {
+/**
+ * A known account. [allowed]: what this account's inbox says about it (null: not listed). The
+ * name and notes are also kept encrypted on the chain (VaultSync.kt): [updatedMs] is when they
+ * last changed, [onChain] whether the chain has that version.
+ */
+data class Contact(
+    val accId: Long, val pub: String, val name: String, val allowed: Boolean? = null,
+    val notes: String = "", val updatedMs: Long = 0, val onChain: Boolean = false,
+) {
     fun toJson(): JSONObject = JSONObject().put("acc_id", accId).put("pub", pub).put("name", name)
-        .put("allowed", allowed ?: JSONObject.NULL)
+        .put("allowed", allowed ?: JSONObject.NULL).put("notes", notes).put("updated_ms", updatedMs).put("on_chain", onChain)
 
     companion object {
         fun fromJson(o: JSONObject) = Contact(
             o.getLong("acc_id"), o.getString("pub"), o.getString("name"),
             if (o.isNull("allowed")) null else o.getBoolean("allowed"),
+            o.optString("notes"), o.optLong("updated_ms"), o.optBoolean("on_chain"),
         )
+    }
+}
+
+/** What the owner says about their own account: a name and notes, kept like a contact's. */
+data class Profile(val name: String = "", val notes: String = "", val updatedMs: Long = 0, val onChain: Boolean = false) {
+    fun toJson(): JSONObject = JSONObject().put("name", name).put("notes", notes).put("updated_ms", updatedMs)
+        .put("on_chain", onChain)
+
+    companion object {
+        fun fromJson(o: JSONObject) = Profile(o.optString("name"), o.optString("notes"), o.optLong("updated_ms"), o.optBoolean("on_chain"))
     }
 }
 
@@ -179,6 +197,18 @@ class LocalStore(context: Context) {
             o.keys().asSequence().associate { it.toLong() to o.getLong(it) }
         } ?: emptyMap()
         set(v) = prefs.edit().putString("last_read@$space", JSONObject(v.mapKeys { it.key.toString() }).toString()).apply()
+
+    var profile: Profile
+        get() = prefs.getString("profile@$space", null)?.let { Profile.fromJson(JSONObject(it)) } ?: Profile()
+        set(v) = prefs.edit().putString("profile@$space", v.toJson().toString()).apply()
+
+    /** Records removed on this phone that the chain may still have (VaultSync.kt). */
+    var vaultRemoved: Set<String>
+        get() = prefs.getString("vault_removed@$space", null)?.let { s ->
+            val a = JSONArray(s)
+            List(a.length()) { a.getString(it) }.toSet()
+        } ?: emptySet()
+        set(v) = prefs.edit().putString("vault_removed@$space", JSONArray(v.toList()).toString()).apply()
 
     fun loadContacts(): List<Contact> = readArray(file("contacts")).map { Contact.fromJson(it) }
     fun saveContacts(cs: List<Contact>) = writeArray(file("contacts"), cs.map { it.toJson() })

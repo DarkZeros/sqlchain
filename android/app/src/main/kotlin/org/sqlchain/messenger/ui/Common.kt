@@ -8,15 +8,23 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,7 +94,57 @@ private fun daysBetween(ms: Long, now: Long): Int {
     return ((b.timeInMillis - a.timeInMillis) / DateUtils.DAY_IN_MILLIS).toInt()
 }
 
-fun formatCredits(c: Long): String = "%,d".format(c)
+/** A count: block heights, exact numbers of credits ("1,234,567"). */
+fun formatCount(n: Long): String = "%,d".format(n)
+
+private val PREFIXES = listOf("", "k", "M", "G", "T", "P", "E")
+
+/**
+ * Credits in the unit that keeps them short, with at most three significant digits: "950 cr",
+ * "1.5 kcr", "12.3 Mcr", "999 Mcr", "1 Gcr". Rounded down, so a balance never shows more than
+ * there is.
+ */
+fun formatCredits(c: Long): String {
+    if (c < 0) return "-" + formatCredits(if (c == Long.MIN_VALUE) Long.MAX_VALUE else -c)
+    var k = 0
+    while (k < PREFIXES.size - 1 && c / pow1000(k + 1) > 0) k++
+    if (k == 0) return "$c cr"
+    val whole = c / pow1000(k)
+    val decimals = when { whole >= 100 -> 0; whole >= 10 -> 1; else -> 2 }
+    val v = java.math.BigDecimal.valueOf(c).movePointLeft(3 * k).setScale(decimals, java.math.RoundingMode.DOWN)
+    return v.stripTrailingZeros().toPlainString() + " ${PREFIXES[k]}cr"
+}
+
+private fun pow1000(k: Int): Long = (1..k).fold(1L) { a, _ -> a * 1000 }
+
+/** "512 B", "2.3 KiB", "1.5 MiB". */
+fun formatBytes(n: Long): String = when {
+    n < 1024 -> "$n B"
+    n < 1024 * 1024 -> "%.1f KiB".format(Locale.ROOT, n / 1024.0)
+    else -> "%.1f MiB".format(Locale.ROOT, n / (1024.0 * 1024))
+}
+
+private const val DAY_MS = 86_400_000.0
+private val DURATION_UNITS = listOf("y" to 365.25 * DAY_MS, "mo" to 365.25 / 12 * DAY_MS, "d" to DAY_MS,
+    "h" to DAY_MS / 24, "min" to DAY_MS / 1440)
+
+/** A time span in its largest unit, with one decimal, rounded down: "1.5y", "3.2mo", "12.0d",
+ *  "5.5h", "40.0min" ("mo": months of 30.4 days; "y": 365.25 days). */
+fun formatDuration(ms: Double): String {
+    val (unit, len) = DURATION_UNITS.firstOrNull { ms >= it.second } ?: DURATION_UNITS.last()
+    val v = java.math.BigDecimal(ms / len).setScale(1, java.math.RoundingMode.DOWN)
+    return "%,.1f%s".format(java.util.Locale.ROOT, v, unit)
+}
+
+/** What the storage rent costs and how long [available] credits pay it, at [blockRateMs] per
+ *  block (null: not known yet). */
+data class Rent(val perBlock: Long, val perDay: Long?, val lasts: String?)
+
+fun rentOf(available: Long, rentPerBlock: Long, blockRateMs: Long?): Rent {
+    if (rentPerBlock <= 0 || blockRateMs == null || blockRateMs <= 0) return Rent(rentPerBlock, null, null)
+    val perDay = (rentPerBlock.toDouble() * DAY_MS / blockRateMs).toLong()
+    return Rent(rentPerBlock, perDay, formatDuration((available / rentPerBlock).toDouble() * blockRateMs))
+}
 
 /** "Ana Lopez" → "AL"; "Account #42" → "42". */
 fun initials(name: String): String {
@@ -188,4 +246,32 @@ fun Pill(text: String, color: Color, onColor: Color, modifier: Modifier = Modifi
     ) {
         Text(text, color = onColor, style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
+}
+
+/** Longest notes kept for a contact or for yourself: they fit in one record (Vault.MAX_CONTENT). */
+const val MAX_NOTES = 4000
+
+/** A name and notes: a contact's, or your own. They are kept on the chain, encrypted. */
+@Composable
+fun EditDetailsDialog(
+    title: String, name: String, notes: String, help: String,
+    onSave: (name: String, notes: String) -> Unit, close: () -> Unit,
+) {
+    var n by remember { mutableStateOf(name) }
+    var o by remember { mutableStateOf(notes) }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(n, { n = it.take(100) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    o, { o = it.take(MAX_NOTES) }, label = { Text("Notes") }, minLines = 3, maxLines = 8,
+                    modifier = Modifier.fillMaxWidth(), supportingText = { Text(help) },
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(n, o); close() }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
+    )
 }

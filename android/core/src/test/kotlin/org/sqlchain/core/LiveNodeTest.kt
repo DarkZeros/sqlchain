@@ -77,6 +77,36 @@ class LiveNodeTest {
         assertNotNull(Inbox(fresh).info(acc.getLong("id")))
     }
 
+    /** The app's contacts and notes, encrypted in the account's own schema: a new account has
+     *  none; what one phone writes, another with the same key reads; a removed record is gone. */
+    @Test
+    fun vaultRecordsLiveInTheAccount() {
+        assumeTrue("set SQLCHAIN_API to run against a node", !url.isNullOrEmpty())
+        val api = Api(url!!)
+        val fresh = Wallet(api, Key.random())
+        val bob = Wallet(api, Key.fromMnemonic(dev, 2))
+        assertEquals("ok", bob.transfer(fresh.key.pub, 1_000_000, wait = true).getString("status"))
+        assertEquals(emptyMap<String, Any>() to 0, Vault(fresh).load().let { (m, bad) -> m.mapValues { it.value.toString() } to bad })
+
+        Vault(fresh).write(mapOf(
+            "profile" to org.json.JSONObject().put("name", "Me").put("notes", "my test account"),
+            "contact:7" to org.json.JSONObject().put("acc", 7).put("name", "Seven"),
+        ))
+        val otherPhone = Vault(Wallet(api, Key(fresh.key.priv)))
+        val (records, bad) = otherPhone.load()
+        assertEquals(0, bad)
+        assertEquals(setOf("profile", "contact:7"), records.keys)
+        assertEquals("my test account", records.getValue("profile").getString("notes"))
+
+        otherPhone.write(mapOf("contact:7" to org.json.JSONObject().put("acc", 7).put("name", "Seven ✓")), remove = listOf("profile"))
+        val after = Vault(fresh).load().first
+        assertEquals(setOf("contact:7"), after.keys)
+        assertEquals("Seven ✓", after.getValue("contact:7").getString("name"))
+        // Others cannot even list the rows: the table is in the account's own schema.
+        val e = assertFailsWith<TxFailed> { bob.query("SELECT count(*) FROM schema_${fresh.account()!!.getLong("id")}.vault").rows() }
+        assertTrue("permission denied" in (e.message ?: ""), e.message)
+    }
+
     /** Credits go to any address the chain takes, even a key off the curve; faucets refuse it. */
     @Test
     fun creditsToAKeyOffTheCurve() {
