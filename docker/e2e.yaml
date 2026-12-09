@@ -1,0 +1,23 @@
+# docker/e2e.sh's changes to compose.yaml: the same container, on this machine, with its own
+# volumes, no published port, the code from a copy of this checkout, and quick retries.
+services:
+  sqlchain:
+    container_name: sqlchain-e2e
+    ports: !reset []
+    volumes: !override
+      - sqlchain-e2e-data:/data
+      - sqlchain-e2e-src:/src:ro
+      - ${E2E_ROOT:?}:/host:ro             # the submodules' git directories
+    cpuset: ${E2E_CPUSET:-0}
+    cpus: ${E2E_CPUS:-0.5}
+    environment:
+      REPO_URL: file:///src/repo
+      REPO_BRANCH: e2e
+      MINER_RATE: ${E2E_MINER_RATE:-10%}
+      BUILD_JOBS: ${E2E_JOBS:-1}
+      RETRY_SECONDS: "5"
+volumes:
+  sqlchain-e2e-data:
+    external: true
+  sqlchain-e2e-src:
+    external: true

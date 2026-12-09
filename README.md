@@ -230,6 +230,39 @@ Without a C compiler, or with `--python` or `SQLCHAIN_NATIVE_MINER=0`, it hashes
 `--rate` and `--cpu` pause between chunks of work, so a miner can run in the background of a
 small machine.
 
+### Docker (e.g. on a Synology NAS)
+
+[`docker/compose.yaml`](docker/compose.yaml) runs a node of the test network and a miner in one
+container, from a plain Debian image. On a Synology NAS: Container Manager → Project → Create, path
+`/docker/sqlchain`, and paste the file. At each start, [`docker/node.sh`](docker/node.sh) pulls the
+latest code of a branch, builds what changed, creates the node the first time, and runs it with a
+miner that uses a tenth of one core. The container restarts itself, and stops when the node daemon
+stops, so that Docker starts it again.
+
+| Setting (`environment`) | Default | |
+|---|---|---|
+| `REPO_URL`, `REPO_BRANCH` | this repository, `v1-chain` | the code to run |
+| `NETWORK` | `test` | `test` or `main`; publish its port (2010 or 2009) |
+| `MINER_RATE` | `10%` | a share of what one core does at full speed, on any CPU (`miner --cpu`); or hashes per second, e.g. `2M` (`--rate`); `0`: no miner |
+| `FAUCET` | `1` | the node runs a faucet, and the miner mines to its key |
+| `PUBLIC_URL` | (none) | the URL peers reach the node at |
+| `BUILD_JOBS` | `1` | parallel build jobs |
+
+The container may use half of one core (`cpuset: "0"`, `cpus: 0.5`). Many Synology kernels
+cannot cap CPU time: if the project does not start ("NanoCPUs can not be set"), delete the `cpus`
+line. The first start installs Rust and builds cargo-pgrx, PostgreSQL and the extensions within
+that limit, which takes hours on a NAS; later starts build only what changed. Everything is kept in
+the volume, `/volume1/docker/sqlchain`, and belongs to the container's user `sqlchain` (uid 1000),
+since PostgreSQL does not run as root:
+
+| Path | What |
+|---|---|
+| `sqlchain/` | the code and its build; `postgres_data/`: the node's database; `run/node0/`: its keys (`node.key`, `faucet.key`, `miner.key`) and logs |
+| `toolchain/`, `home/` | Rust and cargo-pgrx; pgrx's configuration and the miner's compiled search |
+
+To start over with a new node, stop the project and delete `sqlchain/postgres_data` and
+`sqlchain/run` (with the node's keys).
+
 ## API
 
 | Endpoint | What |
@@ -277,6 +310,9 @@ The Android app's core library is tested on the JVM against the same vectors, an
 against a running network (`cd android && ./gradlew :core:test`, [docs/ANDROID.md](docs/ANDROID.md#2-build-and-run)).
 `android/e2e.sh` tests the app end to end on an emulator or phone: it starts a throwaway network
 (`tests/live_network.py`) and drives the app's screens against it.
+`docker/e2e.sh` tests the Docker container on this machine: a throwaway node that mines, stops
+and starts cleanly without building again, comes back when its daemon dies, and keeps within its
+CPU limit.
 
 ## Repository layout
 
@@ -294,6 +330,8 @@ sqlchaind/             Python: keys, tx encoding, API daemon, network daemon, fo
                        message encryption (messaging.py)
 apps/messaging/        inbox.sql: the messaging kit an account installs in its schema
 android/               the Android app (Kotlin, Compose) and its JVM-tested core library
+docker/                a node and a miner in a container: compose.yaml (e.g. for a Synology NAS),
+                       node.sh (update, build, run), e2e.sh (its test on this machine)
 tests/                 pytest suites (above); vectors/: test vectors for other implementations
 genesis/               chain definitions (local.json: the development chain; main.json, test.json:
                        the public networks, sqlchaind/networks.py)

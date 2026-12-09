@@ -30,6 +30,7 @@ apps/messaging/      the messaging kit (SQL an account installs in its schema)
 tests/               pytest: throwaway clusters, step-by-step server, security, blocks, consensus,
                      daemons and a three-node network, messaging; vectors/ for other implementations
 android/             Android app (Kotlin, Compose)
+docker/              a node and a miner in a container (e.g. on a NAS), and its end-to-end test
 sqlchain.py          local tool: build, create nodes, run daemons
 ```
 
@@ -147,6 +148,10 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T84 End-to-end tests of the app on a device against a throwaway network (`android/e2e.sh`,
   `tests/live_network.py`, ANDROID.md §2). Keys off the curve are addresses everywhere but in
   faucets (ARCHITECTURE.md §3).
+- [x] T85 A node and its miner in one container, e.g. on a Synology NAS (`docker/compose.yaml`,
+  `docker/node.sh`): each start pulls the latest code of a branch and builds what changed; a
+  test-network node with a faucet, a miner at a share of one core (or a fixed hash rate), at most half of one core.
+  Tested end to end on this machine (`docker/e2e.sh`).
 
 ## Known limitations
 

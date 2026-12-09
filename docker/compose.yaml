@@ -1,0 +1,47 @@
+# A SQLChain node and its miner on a Synology NAS.
+#
+# Container Manager → Project → Create: path /docker/sqlchain, "Create docker-compose.yml", paste
+# this file. Its data goes to /volume1/docker/sqlchain (change volume1 if the docker shared folder
+# is on another volume).
+#
+# Each start pulls the latest code of REPO_BRANCH and builds what changed (docker/node.sh). The
+# first start also builds Rust's cargo-pgrx, PostgreSQL and the extensions within the CPU limit
+# below, which takes hours on a NAS: follow it in the container's log. Later starts take a minute
+# or two.
+services:
+  sqlchain:
+    image: debian:trixie-slim
+    container_name: sqlchain
+    restart: always
+    stop_grace_period: 2m         # time for PostgreSQL to shut down cleanly
+    # At most half of one core. Many Synology kernels cannot cap CPU time: if the project does not
+    # start ("NanoCPUs can not be set"), delete the `cpus` line. The container then still keeps to
+    # one core (cpuset), and the miner to MINER_RATE.
+    cpuset: "0"
+    cpus: 0.5
+    ports:
+      - "2010:2010"               # the test network's port (the main network's is 2009)
+    volumes:
+      - /volume1/docker/sqlchain:/data
+    environment:
+      REPO_URL: https://github.com/DarkZeros/sqlchain.git
+      REPO_BRANCH: v1-chain
+      NETWORK: test               # test or main
+      MINER_RATE: 10%             # a share of what one core does at full speed, on any CPU;
+                                  # or hashes per second (e.g. 500k, 2M); 0 runs no miner
+      FAUCET: "1"                 # give credits to new accounts (the app's faucet); the miner funds it
+      PUBLIC_URL: ""              # the URL peers reach this node at, e.g. http://my.host:2010;
+                                  # empty: the address its peers see it at
+      BUILD_JOBS: "1"             # parallel build jobs
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        if ! command -v git >/dev/null; then
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+        fi
+        if [ ! -d /data/sqlchain/.git ]; then
+          git clone -q --depth 1 --branch "$$REPO_BRANCH" "$$REPO_URL" /data/sqlchain
+        fi
+        exec bash /data/sqlchain/docker/node.sh
