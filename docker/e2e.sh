@@ -7,9 +7,8 @@
 #
 # The container runs this checkout's HEAD with the working tree's docker/ on top, and takes the
 # postgres submodule from its local copy (its commit need not be pushed). The first run installs
-# Rust and builds cargo-pgrx, PostgreSQL and the extensions on every core, some 15 minutes on 8;
-# later runs keep them in the volume sqlchain-e2e-data, unless their sources changed. Each run
-# makes a new node.
+# Rust and builds PostgreSQL and the extension on every core; later runs keep them in the volume
+# sqlchain-e2e-data, unless their sources changed. Each run makes a new node.
 #
 # It checks that the node starts, mines and runs a faucet; that `docker stop` shuts PostgreSQL
 # down cleanly; that the next start builds nothing and keeps the chain; that a node daemon that

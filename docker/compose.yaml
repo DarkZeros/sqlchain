@@ -5,7 +5,7 @@
 # is on another volume).
 #
 # Each start pulls the latest code of REPO_BRANCH and builds what changed (docker/node.sh). The
-# first start also builds Rust's cargo-pgrx, PostgreSQL and the extensions within the CPU limit
+# first start also installs Rust and builds PostgreSQL and the extension within the CPU limit
 # below, which takes hours on a NAS: follow it in the container's log. Later starts take a minute
 # or two.
 services:

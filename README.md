@@ -76,7 +76,6 @@ but a node's URL.
 sudo apt install build-essential bison flex pkg-config libssl-dev zlib1g-dev libreadline-dev \
                  python3-dev python3-venv libclang-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh     # Rust
-cargo install --locked cargo-pgrx --version 0.16.1                  # the extension uses pgrx 0.16
 ```
 
 ### Build
@@ -86,6 +85,10 @@ git clone --recursive git@github.com:DarkZeros/sqlchain.git && cd sqlchain
 python3 -m venv venv && . venv/bin/activate && pip install -r requirements.txt
 ./sqlchain.py build        # PostgreSQL 18 into postgres_build/, then the extension (takes a while)
 ```
+
+The extension is built with a plain `cargo build`; its SQL is in `ext/sqlchain_exec/sqlchain_exec.sql`.
+To change its Rust code, also install cargo-pgrx (`cargo install --locked cargo-pgrx --version
+0.16.1`): `./sqlchain.py build` then writes that file again, to commit with the code.
 
 In an older clone, the folder `pg_ecdsa_verify/` can be deleted: `sqlchain_exec` verifies the
 signatures now.
@@ -250,15 +253,15 @@ stops, so that Docker starts it again.
 
 The container may use half of one core (`cpuset: "0"`, `cpus: 0.5`). Many Synology kernels
 cannot cap CPU time: if the project does not start ("NanoCPUs can not be set"), delete the `cpus`
-line. The first start installs Rust and builds cargo-pgrx, PostgreSQL and the extensions within
-that limit, which takes hours on a NAS; later starts build only what changed. Everything is kept in
+line. The first start installs Rust and builds PostgreSQL and the extension within that limit,
+which takes hours on a NAS; later starts build only what changed. Everything is kept in
 the volume, `/volume1/docker/sqlchain`, and belongs to the container's user `sqlchain` (uid 1000),
 since PostgreSQL does not run as root:
 
 | Path | What |
 |---|---|
 | `sqlchain/` | the code and its build; `postgres_data/`: the node's database; `run/node0/`: its keys (`node.key`, `faucet.key`, `miner.key`) and logs |
-| `toolchain/`, `home/` | Rust and cargo-pgrx; pgrx's configuration and the miner's compiled search |
+| `toolchain/`, `home/` | Rust; the miner's compiled search |
 
 To start over with a new node, stop the project and delete `sqlchain/postgres_data` and
 `sqlchain/run` (with the node's keys).

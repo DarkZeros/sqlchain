@@ -51,7 +51,7 @@ BUILD = ROOT / "postgres_build"
 BIN = BUILD / "bin"
 RUN = ROOT / "run"
 GENESIS_DIR = ROOT / "genesis"
-EXTENSIONS = [ROOT / "ext" / "sqlchain_exec"]
+EXTENSION = ROOT / "ext" / "sqlchain_exec"
 DB_NAME = "sqlchain"
 PG_PORT = int(os.environ.get("SQLCHAIN_PG_PORT_BASE", 5400))
 API_PORT = int(os.environ.get("SQLCHAIN_API_PORT_BASE", 8400))
@@ -261,24 +261,94 @@ def cmd_build(args) -> None:
             run([POSTGRES_SRC / "configure", *flags], cwd=BUILD)
         run(["make", f"-j{args.jobs}"], cwd=BUILD)
         run(["make", "install"], cwd=BUILD)
-    pg_config = BIN / "pg_config"
     if shutil.which("cargo") is None:
-        sys.exit("cargo not found: install Rust, then `cargo install cargo-pgrx --version 0.16.1 --locked`")
-    pgrx_home = Path.home() / ".pgrx"
-    pgrx_config = pgrx_home / "config.toml"
-    if str(pg_config) not in (pgrx_config.read_text() if pgrx_config.exists() else ""):
-        # `cargo pgrx init` also makes a cluster for `cargo pgrx run`, unless there is one, with
-        # initdb's own mkdir: make it first, the same but in a folder given its mode (see initdb).
-        if not (pgrx_home / "data-18").exists():
-            initdb(pgrx_home / "data-18", "--locale=C.UTF-8")
-        run(["cargo", "pgrx", "init", "--pg18", pg_config])
-    for ext in EXTENSIONS:
-        if not (ext / "Cargo.toml").exists():
-            sys.exit(f"{ext.relative_to(ROOT)} is missing (git submodule update --init?)")
-        if stale:   # pgrx makes its bindings again only when the path of pg_config changes
-            run(["cargo", "clean", "--release", "-p", "pgrx-pg-sys"], cwd=ext)
-        run(["cargo", "pgrx", "install", "--release", "-c", pg_config], cwd=ext)
+        sys.exit("cargo not found: install Rust (https://rustup.rs)")
+    pg_config = BIN / "pg_config"
+    env = cargo_env(pg_config)
+    if stale:   # pgrx makes its bindings again only when the path of pg_config changes
+        run(["cargo", "clean", "-p", "pgrx-pg-sys"], cwd=EXTENSION, env=env)
+    if not args.no_schema and cargo_pgrx():
+        sql = extension_sql(EXTENSION, pg_config)
+        if sql != extension_sql_file(EXTENSION).read_text():
+            extension_sql_file(EXTENSION).write_text(sql)
+            log(f"{extension_sql_file(EXTENSION).relative_to(ROOT)} changed: commit it with the Rust code")
+    run(["cargo", "build", "--release", "--lib"], cwd=EXTENSION, env=env)
+    install_extension(EXTENSION, pg_config)
     log("build complete", "OK")
+
+
+# The extension -------------------------------------------------------------------------------
+# A plain `cargo build` makes the library; its SQL (the CREATE FUNCTION statements of its
+# #[pg_extern] functions) is in the repository, so that nodes need no cargo-pgrx, which takes
+# long to build and builds the extension a second time to write the SQL. Where cargo-pgrx is
+# installed, `build` writes that file again from the Rust code (tests/test_12_manager.py checks
+# that it is current).
+
+def cargo_env(pg_config: Path) -> dict:
+    """pgrx finds PostgreSQL through PGRX_PG_CONFIG_PATH, without `cargo pgrx init`."""
+    return {**os.environ, "PGRX_PG_CONFIG_PATH": str(pg_config)}
+
+
+def cargo_field(path: Path, pattern: str) -> str:
+    m = re.search(pattern, path.read_text(), re.M)
+    if not m:
+        sys.exit(f"{path}: no {pattern}")
+    return m.group(1)
+
+
+def pgrx_version(ext: Path) -> str:
+    return cargo_field(ext / "Cargo.lock", r'^name = "pgrx"\nversion = "([^"]+)"')
+
+
+def cargo_pgrx(ext: Path = EXTENSION) -> bool:
+    """Is the cargo-pgrx of the extension's pgrx installed? Another release writes other SQL."""
+    want = f"cargo-pgrx {pgrx_version(ext)}"
+    r = subprocess.run(["cargo", "pgrx", "--version"], capture_output=True, text=True)
+    if r.returncode:
+        return False
+    if r.stdout.strip() != want:
+        log(f"{r.stdout.strip()} is installed, not {want}: keeping the extension's SQL as it is", "WARN")
+        return False
+    return True
+
+
+def extension_sql_file(ext: Path) -> Path:
+    return ext / f"{ext.name}.sql"
+
+
+def extension_sql(ext: Path, pg_config: Path) -> str:
+    """The extension's SQL as cargo-pgrx writes it from the Rust code, without the comments that
+    name where each item is in the source, which change whenever lines move."""
+    out = ext / "target" / "schema.sql" if "CARGO_TARGET_DIR" not in os.environ else \
+        Path(os.environ["CARGO_TARGET_DIR"]) / "schema.sql"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    run(["cargo", "pgrx", "schema", "-c", pg_config, "-o", out], cwd=ext, env=cargo_env(pg_config))
+    lines = [l for l in out.read_text().splitlines() if not l.startswith("--")]
+    return (f"-- {ext.name}'s functions: written by `./sqlchain.py build` with `cargo pgrx schema`, from\n"
+            f"-- the Rust code. Do not edit.\n\n" + re.sub(r"\n{3,}", "\n\n", "\n".join(lines).strip()) + "\n")
+
+
+def install_extension(ext: Path, pg_config: Path) -> None:
+    """Install the library, control file and SQL as `cargo pgrx install` does. Each file is
+    written beside its destination and renamed over it, so that running PostgreSQL processes
+    keep the library they loaded and new ones see a whole file."""
+    def config(opt):
+        return Path(run([pg_config, opt], capture=True, quiet=True).stdout.strip())
+    name, version = ext.name, cargo_field(ext / "Cargo.toml", r'^version = "([^"]+)"')
+    meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=ext,
+                          capture=True, quiet=True).stdout)
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    library = Path(meta["target_directory"]) / "release" / f"lib{name}{suffix}"
+    control = (ext / f"{name}.control").read_text().replace("@CARGO_VERSION@", version)
+    share = config("--sharedir") / "extension"
+    for dst, data in [(config("--pkglibdir") / f"{name}{suffix}", library.read_bytes()),
+                      (share / f"{name}--{version}.sql", extension_sql_file(ext).read_bytes()),
+                      (share / f"{name}.control", control.encode())]:
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}")
+        tmp.write_bytes(data)
+        tmp.chmod(0o755 if dst.suffix == suffix else 0o644)
+        os.replace(tmp, dst)
+        log(f"installed {dst}")
 
 
 def load_genesis(args) -> dict:
@@ -576,6 +646,8 @@ def main() -> None:
     p.add_argument("--reconfigure", action="store_true")
     p.add_argument("--no-readline", action="store_true", help="if libreadline-dev is missing")
     p.add_argument("--with-python", action="store_true", help="also build PL/Python")
+    p.add_argument("--no-schema", action="store_true",
+                   help="do not write the extension's SQL again with cargo-pgrx, if installed")
 
     def init_args(p, single=True):
         if single:

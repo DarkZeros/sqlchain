@@ -2,7 +2,7 @@
 # A SQLChain node and its miner in one container (docker/compose.yaml, e.g. on a Synology NAS).
 #
 # On every start: pull the latest code of $REPO_BRANCH, install what the build needs, build
-# PostgreSQL and the extensions when their sources changed, create the node the first time
+# PostgreSQL and the extension when their sources changed, create the node the first time
 # (`sqlchain.py init --network $NETWORK`), then run the node and a miner as hard as $MINER_RATE
 # says. It watches both: if the node stops, the container exits and Docker starts it again.
 # Root only updates the code and installs packages; the rest runs as the user sqlchain ($NODE_UID,
@@ -11,8 +11,8 @@
 # Everything is kept under $DATA (the volume):
 #   sqlchain/            the code, its build (postgres_build/), the node's database (postgres_data/)
 #                        and keys and logs (run/node0/: node.key, faucet.key, miner.key, *.log)
-#   toolchain/           Rust and cargo-pgrx
-#   home/                $HOME: pgrx's config, the miner's compiled search
+#   toolchain/           Rust
+#   home/                $HOME: the miner's compiled search
 #
 # Settings (environment), with their defaults:
 #   REPO_BRANCH=v1-chain   the branch to run
@@ -106,23 +106,20 @@ if [[ ! -x venv/bin/python || "$(cat venv/.installed 2>/dev/null)" != "$stamp" ]
 fi
 PY=$SRC/venv/bin/python
 
-# 3. Rust, cargo-pgrx, PostgreSQL and the extensions -------------------------------------------
+# 3. Rust, PostgreSQL and the extension -------------------------------------------------------
 if ! command -v cargo >/dev/null; then
     log "installing Rust"
     bg sh -c "curl -sSf --proto '=https' --tlsv1.2 https://sh.rustup.rs \
         | sh -s -- -y -q --profile minimal --no-modify-path" || fail "cannot install Rust"
 fi
-pgrx=$(awk '$0 == "name = \"pgrx\"" { getline; gsub(/[^0-9.]/, ""); print; exit }' ext/sqlchain_exec/Cargo.lock)
-if [[ "$(cargo pgrx --version 2>/dev/null)" != "cargo-pgrx $pgrx" ]]; then
-    log "building cargo-pgrx $pgrx (once; slow on a small CPU)"
-    bg nice -n 19 cargo install -q --locked cargo-pgrx --version "$pgrx" || fail "cannot build cargo-pgrx $pgrx"
-fi
 # Build again only when what goes into the build changed: the PostgreSQL commit, ext/, the build
 # steps (sqlchain.py) or the machine.
-stamp="$(git rev-parse HEAD:postgres HEAD:ext HEAD:sqlchain.py) $(uname -m) $pgrx"
+stamp="$(git rev-parse HEAD:postgres HEAD:ext HEAD:sqlchain.py) $(uname -m)"
 if [[ ! -x postgres_build/bin/pg_ctl || "$(cat postgres_build/.built 2>/dev/null)" != "$stamp" ]]; then
-    log "building PostgreSQL and the extensions with $BUILD_JOBS job(s): the first time takes long"
-    bg nice -n 19 "$PY" sqlchain.py build -j "$BUILD_JOBS" || fail "the build failed"
+    log "building PostgreSQL and the extension with $BUILD_JOBS job(s): the first time takes long"
+    # --no-schema: the extension's SQL is in ext/ (cargo-pgrx, if an older start installed it,
+    # would build the extension a second time only to write that file again).
+    bg nice -n 19 "$PY" sqlchain.py build -j "$BUILD_JOBS" --no-schema || fail "the build failed"
     echo "$stamp" > postgres_build/.built
 fi
 
