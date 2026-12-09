@@ -1,0 +1,50 @@
+"""sqlchain.py, which builds, creates and runs the nodes."""
+from pathlib import Path
+
+import pytest
+
+import sqlchain
+from conftest import PG_BIN, free_port
+
+
+def test_data_folder_mode(tmp_path, monkeypatch):
+    """PostgreSQL refuses a data folder that others can open. On a Synology shared folder a new
+    folder takes its access from the share's ACL, shown as mode 777, whatever mode mkdir asks for
+    (initdb's mkdir too), and chmod replaces the ACL with the mode it sets. So sqlchain.py makes the
+    folder and sets its mode before initdb, and sets it again before PostgreSQL starts if it is wrong
+    (DSM can give the share's permissions to all its folders again)."""
+    if not (PG_BIN / "initdb").exists():
+        pytest.skip(f"PostgreSQL binaries not found in {PG_BIN}")
+    monkeypatch.setattr(sqlchain, "BIN", PG_BIN)
+    monkeypatch.setattr(sqlchain, "ROOT", tmp_path)
+    monkeypatch.setattr(sqlchain, "RUN", tmp_path / "run")
+    mkdir = Path.mkdir
+
+    def share_mkdir(self, mode=0o777, parents=False, exist_ok=False):
+        mkdir(self, mode, parents, exist_ok)
+        self.chmod(0o777)                       # what a folder in the share shows
+    monkeypatch.setattr(Path, "mkdir", share_mkdir)
+    found = []                                  # the mode of the folder initdb is given, None if none
+    run = sqlchain.run
+
+    def watch_run(cmd, *args, **kwargs):
+        if Path(cmd[0]).name == "initdb":
+            data = Path(cmd[cmd.index("-D") + 1])
+            found.append(oct(data.stat().st_mode & 0o777) if data.exists() else None)
+        return run(cmd, *args, **kwargs)
+    monkeypatch.setattr(sqlchain, "run", watch_run)
+
+    nd = sqlchain.NodeDir(1)
+    sqlchain.initdb(nd.data, "-U", "root", "--no-locale", "-A", "trust")
+    assert found == ["0o700"]                   # initdb does not make the folder itself
+    with open(nd.data / "postgresql.conf", "a") as f:
+        f.write(f"port = {free_port()}\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\n")
+    try:
+        sqlchain.pg_start(nd)
+        assert nd.pg_running()
+        sqlchain.pg_stop(nd)
+        nd.data.chmod(0o777)                    # the share's permissions given to its folders again
+        sqlchain.pg_start(nd)
+        assert nd.pg_running() and oct(nd.data.stat().st_mode & 0o777) == "0o700"
+    finally:
+        sqlchain.pg_stop(nd)

@@ -149,9 +149,23 @@ def is_chain_node(nd: NodeDir) -> bool:
         return False
 
 
+def initdb(data: Path, *options) -> None:
+    """A new PostgreSQL cluster in data. PostgreSQL refuses a data folder that others can open, and
+    initdb would make the folder with mkdir, whose mode a Synology shared folder ignores: a new folder
+    there takes its access from the share's ACL (shown as mode 777). chmod replaces that ACL with the
+    mode it sets, and initdb takes the empty folder it finds."""
+    data.mkdir(parents=True)
+    data.chmod(0o700)
+    r = run([BIN / "initdb", *options, "-D", data], check=False, capture=True)
+    if r.returncode:
+        sys.exit(f"initdb failed:\n{r.stdout}{r.stderr}")
+
+
 def pg_start(nd: NodeDir) -> None:
     if nd.pg_running():
         return
+    if nd.data.is_dir() and nd.data.stat().st_mode & 0o027:  # PostgreSQL would refuse it (see initdb):
+        nd.data.chmod(0o700)              # e.g. DSM gave the share's permissions to its folders again
     nd.run.mkdir(parents=True, exist_ok=True)
     run([BIN / "pg_ctl", "-D", nd.data, "-l", nd.run / "postgres.log", "-w", "start"])
 
@@ -250,8 +264,13 @@ def cmd_build(args) -> None:
     pg_config = BIN / "pg_config"
     if shutil.which("cargo") is None:
         sys.exit("cargo not found: install Rust, then `cargo install cargo-pgrx --version 0.16.1 --locked`")
-    pgrx_config = Path.home() / ".pgrx" / "config.toml"
+    pgrx_home = Path.home() / ".pgrx"
+    pgrx_config = pgrx_home / "config.toml"
     if str(pg_config) not in (pgrx_config.read_text() if pgrx_config.exists() else ""):
+        # `cargo pgrx init` also makes a cluster for `cargo pgrx run`, unless there is one, with
+        # initdb's own mkdir: make it first, the same but in a folder given its mode (see initdb).
+        if not (pgrx_home / "data-18").exists():
+            initdb(pgrx_home / "data-18", "--locale=C.UTF-8")
         run(["cargo", "pgrx", "init", "--pg18", pg_config])
     for ext in EXTENSIONS:
         if not (ext / "Cargo.toml").exists():
@@ -320,7 +339,7 @@ def cmd_init(args, n: int | None = None) -> NodeDir:
     nd.save_options(options)
     nd = NodeDir(nd.n)
 
-    run([BIN / "initdb", "-D", nd.data, "-U", "root", "--no-locale", "-E", "UTF8", "-A", "trust"], capture=True)
+    initdb(nd.data, "-U", "root", "--no-locale", "-E", "UTF8", "-A", "trust")
     with open(nd.data / "postgresql.conf", "a") as f:
         f.write(f"\n# SQLChain node {nd.n}\nport = {nd.pg_port}\nlisten_addresses = '127.0.0.1'\n"
                 f"unix_socket_directories = ''\n")

@@ -84,6 +84,15 @@ if ((EUID == 0)); then
 fi
 
 # 2. As sqlchain: the submodules and Python packages ---------------------------------------------
+# PostgreSQL wants its data folder (sqlchain/postgres_data) closed to others, mode 700, and
+# sqlchain.py sets that with chmod (in a Synology shared folder a new folder takes the share's ACL,
+# which chmod replaces): see that it does here before hours of building.
+probe=$SRC/.mode-check
+rm -rf "$probe"
+mode=$(mkdir "$probe" && chmod 700 "$probe" && stat -c %a "$probe") || mode="? (the error above)"
+rm -rf "$probe"
+[[ $mode == 700 ]] || fail "chmod 700 on a folder in $SRC leaves it at mode $mode, so PostgreSQL cannot" \
+    "keep its data there (mount a folder whose permissions chmod can set)"
 git submodule sync -q --recursive
 bg git submodule update --init --depth 1 --recursive || {
     [[ -f postgres/configure && -f pg_ecdsa_verify/Cargo.toml ]] || fail "cannot fetch the submodules"

@@ -263,6 +263,11 @@ since PostgreSQL does not run as root:
 To start over with a new node, stop the project and delete `sqlchain/postgres_data` and
 `sqlchain/run` (with the node's keys).
 
+PostgreSQL refuses a data folder that others can open. In a Synology shared folder a new folder
+takes the share's ACL whatever mode it is made with, so `sqlchain.py` makes PostgreSQL's folders
+itself and sets their mode with chmod, which puts plain permissions in place of the ACL. The
+container checks at each start that chmod works in `sqlchain/`, and stops with an error if it does not.
+
 ## API
 
 | Endpoint | What |
