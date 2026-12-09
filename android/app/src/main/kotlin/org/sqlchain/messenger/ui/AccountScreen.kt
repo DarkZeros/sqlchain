@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
@@ -31,6 +32,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,6 +53,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import org.sqlchain.messenger.AppViewModel
+import org.sqlchain.messenger.CHECK_INTERVALS
+import org.sqlchain.messenger.DEFAULT_CHECK_EVERY_MS
+import org.sqlchain.messenger.DEFAULT_DELETE_AFTER_MS
+import org.sqlchain.messenger.DELETE_AT_PER_SENDER
+import org.sqlchain.messenger.DELETE_DELAYS
+import org.sqlchain.messenger.checkIntervalLabel
+import org.sqlchain.messenger.deleteDelayLabel
 
 /** Who you are on the chain: your address, your credits, your inbox, and your key. */
 @Composable
@@ -59,6 +68,8 @@ fun AccountTab(vm: AppViewModel) {
     var showQr by remember { mutableStateOf(false) }
     var forget by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
+    var choosingDelay by remember { mutableStateOf(false) }
+    var choosingCheck by remember { mutableStateOf(false) }
     val acc = vm.account
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         // profile -------------------------------------------------------------------------------
@@ -168,9 +179,16 @@ fun AccountTab(vm: AppViewModel) {
                         if (vm.inboxOpen) "Except accounts you block" else "Only contacts you allow",
                     ) { Switch(checked = vm.inboxOpen, onCheckedChange = vm::changeInboxOpen, enabled = vm.busy == null) }
                     SettingRow(
-                        Icons.Filled.Delete, "Delete from the chain after download",
-                        "Stops the storage rent; costs one transaction",
-                    ) { Switch(checked = vm.deleteAfterFetch, onCheckedChange = vm::changeDeleteAfterFetch) }
+                        Icons.Filled.Refresh, "Check for new messages",
+                        checkIntervalLabel(vm.checkEveryMs) + ", free; then a paid download when there are some",
+                        onClick = { choosingCheck = true },
+                    )
+                    SettingRow(
+                        Icons.Filled.Delete, "Delete downloaded messages from the chain",
+                        deleteDelayLabel(vm.deleteAfterMs) +
+                            if (vm.deleteAfterMs == 0L) "" else ". Until then your recovery words bring them back on another phone.",
+                        onClick = { choosingDelay = true },
+                    )
                 }
             }
             SectionTitle("Send credits")
@@ -221,6 +239,26 @@ fun AccountTab(vm: AppViewModel) {
             dismissButton = { TextButton(onClick = { showQr = false }) { Text("Close") } },
         )
     }
+    if (choosingCheck) {
+        ChoiceDialog(
+            "Check for new messages",
+            "How often the app asks its node for the latest block, and reads its log for messages to you: free. " +
+                "It downloads them when there are some, and every 5 minutes anyway (a paid query). " +
+                "Only while the app is open.",
+            CHECK_INTERVALS, vm.checkEveryMs, { checkIntervalLabel(it) + if (it == DEFAULT_CHECK_EVERY_MS) " (default)" else "" },
+            vm::changeCheckEvery,
+        ) { choosingCheck = false }
+    }
+    if (choosingDelay) {
+        ChoiceDialog(
+            "Delete downloaded messages",
+            "Messages stay in your inbox on the chain, paying storage rent, until the app deletes them: " +
+                "one transaction for all those due. It deletes sooner when $DELETE_AT_PER_SENDER messages " +
+                "from one sender are stored, so that the inbox still takes theirs.",
+            DELETE_DELAYS, vm.deleteAfterMs, { deleteDelayLabel(it) + if (it == DEFAULT_DELETE_AFTER_MS) " (default)" else "" },
+            vm::changeDeleteAfter,
+        ) { choosingDelay = false }
+    }
     if (editing) {
         EditDetailsDialog(
             "About you", vm.profile.name, vm.profile.notes,
@@ -245,6 +283,32 @@ private fun CardFigure(label: String, value: String, modifier: Modifier = Modifi
         Text(label, style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = 0.85f))
         Text(value, style = MaterialTheme.typography.titleMedium, color = Color.White)
     }
+}
+
+/** One of [options], with radio buttons: choosing closes it. */
+@Composable
+private fun <T> ChoiceDialog(title: String, help: String, options: List<T>, selected: T, label: (T) -> String,
+                             choose: (T) -> Unit, close: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(title) },
+        text = {
+            Column {
+                Text(help, style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(8.dp))
+                options.forEach { o ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { choose(o); close() }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = o == selected, onClick = { choose(o); close() })
+                        Text(label(o))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text("Close") } },
+    )
 }
 
 @Composable

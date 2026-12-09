@@ -176,8 +176,10 @@ key is the same on every network: the same words give the same address, and a di
 
 ## 5. Using the app
 
-The app has four tabs (Chats, Contacts, Network, Account) under a top bar with the network, the
-block height, a status dot and the credits available.
+The app has four tabs (Chats, Contacts, Network, Account) under a top bar with the network, a
+status dot, the connection and the credits available. The connection reads *online* while the
+node answers; when a check fails, or one is more than 10 s late, it reads *last connected 25 s
+ago* (whole seconds, minutes, hours or days). The Network tab shows each node's block height.
 
 Amounts of credits are shown in the unit that keeps them short, with at most three significant
 digits, rounded down: `950 cr`, `1.5 kcr`, `12.3 Mcr`, `1 Gcr` (k, M, G, T, P, E: powers of 1000).
@@ -251,7 +253,8 @@ With `genesis/test.json`'s prices: storing a contact costs about 1,700 credits (
 
 ## 6. Receiving
 
-While the app is on screen, every 10 seconds it:
+While the app is on screen, every 10 seconds (Account → Inbox → *Check for new messages*: 5 s,
+10 s, 30 s, 1 minute or 5 minutes) it:
 
 1. reads `/status` and its account (balance, rent);
 2. reads the log since the last position (`GET /log?from_seq=…&kind=exec`, free) and looks for
@@ -262,16 +265,37 @@ While the app is on screen, every 10 seconds it:
    downloaded id, with each sender's ledger key;
 4. decrypts every body. It shows a message only if the key inside matches the sending account
    (MESSAGING.md §2, check 3). Otherwise the message is marked *unreadable*, with the reason;
-5. deletes the downloaded rows from the chain (*Delete from the chain after download*, on by
-   default). One `exec` stops the storage rent. This is cheaper than keeping a message for more
-   than a few minutes with the local genesis's prices.
+5. saves the messages on the phone, and only then moves its cursor (`lastInboxId`) past them: if
+   the app stops in between, the next fetch downloads the rows again, and the app leaves out those
+   it has (each message keeps its inbox id);
+6. deletes the downloaded rows from the chain later, in the background, with one `exec`
+   (`DELETE … WHERE id <= n`) for all those due: after the delay chosen in Account → Inbox →
+   *Delete downloaded messages from the chain* (right after download, 1 hour, 1 day (the default),
+   7 or 30 days, or never). Until then the rows pay storage rent, and restoring the recovery words
+   on another phone downloads them again. The app deletes sooner when 40 rows from one sender are
+   stored: the inbox refuses a sender with `max_pending` (50) stored messages.
+
+Version 0.3.0 deleted the rows as soon as it downloaded them, moved its cursor first, and showed
+the messages only once a block included the delete. With blocks minutes apart, a message
+downloaded by an app closed meanwhile was lost.
 
 **Writes wait for a block.** The node pools an `exec` or `transfer` and answers at once with a dry
 run (`{"status": "pending", "tx_hash", "dry_run"}`). The transaction takes effect when a block
 includes it, built by any node of the network. `Wallet.waitFor(txHash)` polls `GET /tx/{hash}`
-until then:
-- a message shows *sending…* until its block arrives, and the chain thread stays free meanwhile;
-- creating the inbox, deleting, the inbox mode, contacts and transfers return once included.
+until then. A node keeps a pooled write until a block includes it or it becomes invalid
+(`waitFor` then reports it *dropped*), so `waitFor` waits up to 30 minutes: blocks can be
+minutes apart.
+
+Every call to the node goes through one thread (`ChainThread`), so transactions take their
+nonces in order. A write is signed and pooled there, and waits for its block elsewhere
+(`ChainThread.included`), so the refresh goes on meanwhile. Version 0.3.0 waited on that thread
+for creating the inbox, the inbox mode, allowing and blocking, transfers, deleting downloaded rows
+and storing contacts: the refresh stopped, and with it the top bar and new messages, until the
+block came.
+- a message shows *sending…* until its block arrives;
+- deleting downloaded rows and storing contacts and notes run in the background;
+- creating the inbox, the inbox mode, allowing and blocking accounts, and transfers show a busy
+  bar until included.
 
 A node's log and its inbox rows change together, when it imports a block, so the hint and the
 fetch agree. After creating the inbox, the app reads it only once its node has that block.
@@ -286,7 +310,8 @@ reads, and again only on *Refresh*.
 |---|---|
 | Sending a 256-byte body | 1000 plus the bytes of the SQL, about 1600 |
 | A fetch | 100 plus the bytes of the SQL, about 300 |
-| Deleting downloaded rows | about 1030 |
+| Deleting downloaded rows (all those due) | about 1030 |
+| Keeping a 256-byte message on the chain | about 5 a block, 46 kcr a day |
 | Reading the log | free |
 | Storing a contact or your notes | about 1700 |
 | Reading the contacts and notes on the chain | about 140 |

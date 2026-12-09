@@ -7,7 +7,6 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -23,6 +22,7 @@ import org.sqlchain.core.MessageV1
 import org.sqlchain.core.Network
 import org.sqlchain.core.NodeFinder
 import org.sqlchain.core.NodeInfo
+import org.sqlchain.core.Received
 import org.sqlchain.core.Secp256k1
 import org.sqlchain.core.TxFailed
 import org.sqlchain.core.Vault
@@ -34,8 +34,6 @@ import org.sqlchain.core.rows
 import org.sqlchain.core.seedUrl
 import org.sqlchain.core.toHex
 import org.sqlchain.messenger.ui.formatCredits
-import java.time.OffsetDateTime
-import java.util.concurrent.Executors
 
 sealed interface Route {
     data object Welcome : Route
@@ -56,7 +54,7 @@ data class Conversation(val peerAcc: Long, val title: String, val last: ChatMess
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val secrets = SecretStore(app)
     private val store = LocalStore(app)
-    private val chainThread = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val chainThread = ChainThread()
 
     var route: Route by mutableStateOf(Route.Welcome); private set
     var key: Key? by mutableStateOf(null); private set
@@ -85,7 +83,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var vaultRemoved: Set<String> by mutableStateOf(store.vaultRemoved)
     var messages: List<ChatMessage> by mutableStateOf(store.loadMessages()); private set
     var lastRead: Map<Long, Long> by mutableStateOf(store.lastRead); private set
-    var deleteAfterFetch: Boolean by mutableStateOf(store.deleteAfterFetch); private set
+    /** How often to check the node (InboxSync.kt), and when it last answered. */
+    var checkEveryMs: Long by mutableStateOf(store.checkEveryMs); private set
+    var lastOkMs: Long? by mutableStateOf(null); private set
+    /** How long downloaded messages stay on the chain (InboxSync.kt). */
+    var deleteAfterMs: Long by mutableStateOf(store.deleteAfterMs); private set
     var connectionError: String? by mutableStateOf(null); private set
     var busy: String? by mutableStateOf(null); private set
     /** A one-off message for the snackbar. */
@@ -100,6 +102,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var lastSearch = 0L
     private var lastFullFetch = 0L
     private var lastVaultSync = 0L
+    private var vaultJob: Job? = null
+    private var deleteJob: Job? = null
     /** A fetch is wanted (hint, refresh, timer) but not done yet. */
     private var pendingFetch = false
     /** The node must have this block before reading the inbox from it: a follower's state is up
@@ -188,6 +192,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         lastVaultSync = 0
         store.lastInboxId = 0
         store.nextLogSeq = -1
+        store.downloaded = emptyList()
+        lastOkMs = null
     }
 
     // navigation -------------------------------------------------------------------------------
@@ -305,9 +311,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refresh(fetch = false)
     }
 
-    fun changeDeleteAfterFetch(on: Boolean) {
-        store.deleteAfterFetch = on
-        deleteAfterFetch = on
+    fun changeCheckEvery(ms: Long) {
+        store.checkEveryMs = ms
+        checkEveryMs = ms
+        // Not after the rest of a longer wait.
+        if (syncJob?.isActive == true) {
+            stopSync()
+            startSync()
+        }
+    }
+
+    fun changeDeleteAfter(ms: Long) {
+        store.deleteAfterMs = ms
+        deleteAfterMs = ms
+        refresh(fetch = false)
     }
 
     private fun wallet(): Wallet {
@@ -322,7 +339,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         syncJob = viewModelScope.launch {
             while (isActive) {
                 refreshNow(fetch = false)
-                delay(SYNC_EVERY_MS)
+                delay(checkEveryMs)
             }
         }
     }
@@ -341,15 +358,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun refreshNow(fetch: Boolean) {
         if (key == null || nodeUrl.isEmpty()) return
         refreshChain(fetch)
+        if (accId == null || connectionError != null) return
+        // Their own coroutines: what they write waits for a block, which can take minutes, and
+        // must not hold up the next refresh.
         // Not at every tick: a query that fails at the node is still paid for.
         val since = System.currentTimeMillis() - lastVaultSync
         val due = fetch || (!vaultLoaded && since > VAULT_RETRY_MS) || (vaultWaiting > 0 && since > FULL_FETCH_EVERY_MS)
-        if (accId != null && connectionError == null && due) syncVault()
+        if (due && vaultJob?.isActive != true) vaultJob = viewModelScope.launch { syncVault() }
+        if (hasInbox == true && deleteJob?.isActive != true) {
+            deletionDue(store.downloaded, deleteAfterMs, System.currentTimeMillis())?.let { upTo ->
+                deleteJob = viewModelScope.launch { deleteDownloaded(upTo) }
+            }
+        }
     }
 
     private suspend fun refreshChain(fetch: Boolean) {
         try {
-            withContext(chainThread) {
+            chainThread.run {
                 val w = wallet()
                 val t0 = System.nanoTime()
                 val st = w.status()
@@ -369,7 +394,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     known = info != null
                     open = info?.open ?: true
                 }
-                var newMessages = emptyList<ChatMessage>()
+                var got = emptyList<Received>()
                 if (id != null && known == true) {
                     val inbox = Inbox(w)
                     var due = fetch || System.currentTimeMillis() - lastFullFetch > FULL_FETCH_EVERY_MS
@@ -384,19 +409,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     pendingFetch = pendingFetch || due
                     val caughtUp = st.optLong("height", -1) >= readAfterHeight
                     if (pendingFetch && caughtUp) {
-                        newMessages = fetchNew(inbox)
+                        got = inbox.fetch(store.lastInboxId)
+                        lastFullFetch = System.currentTimeMillis()
                         pendingFetch = false
+                        // Remember the senders' keys, so a reply needs no lookup.
+                        got.filter { it.ok }.forEach { r -> rememberKey(r.senderAcc, r.senderPub!!.toHex()) }
                     }
                 }
                 withContext(kotlinx.coroutines.Dispatchers.Main) {
                     status = st
                     latencyMs = ms
+                    lastOkMs = System.currentTimeMillis()
                     failures = 0
                     account = acc
                     hasInbox = if (id == null) null else known
                     inboxOpen = open
                     connectionError = null
-                    if (newMessages.isNotEmpty()) addMessages(newMessages)
+                    if (got.isNotEmpty()) received(got)
                 }
             }
         } catch (e: Exception) {
@@ -410,29 +439,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Download, decrypt and check new inbox rows; then delete them from the chain (rent). */
-    private fun fetchNew(inbox: Inbox): List<ChatMessage> {
-        val got = inbox.fetch(store.lastInboxId)
-        lastFullFetch = System.currentTimeMillis()
-        if (got.isEmpty()) return emptyList()
-        var nextId = System.currentTimeMillis() * 1000
-        val out = got.map { r ->
-            val time = r.message?.sentMs?.takeIf { r.ok }
-                ?: runCatching { OffsetDateTime.parse(r.sentAt.replace(' ', 'T')).toInstant().toEpochMilli() }
-                    .getOrDefault(System.currentTimeMillis())
-            ChatMessage(
-                localId = nextId++, peerAcc = r.senderAcc, outgoing = false,
-                text = if (r.ok) r.message!!.text else "",
-                timeMs = time, state = if (r.ok) MsgState.RECEIVED else MsgState.UNREADABLE,
-                height = r.height, error = r.problem,
-            )
+    /** Downloaded inbox rows (decrypted and checked): saved as messages first, then the cursor
+     *  moves past them. A download cut short is repeated, not lost; they are deleted from the
+     *  chain later ([deleteDownloaded]). */
+    private fun received(got: List<Received>) {
+        val now = System.currentTimeMillis()
+        val new = receivedMessages(got, messages, now * 1000, now)
+        if (new.isNotEmpty()) addMessages(new)
+        store.lastInboxId = maxOf(store.lastInboxId, got.maxOf { it.id })
+        val known = store.downloaded.map { it.id }.toSet()
+        store.downloaded = store.downloaded + got.filter { it.id !in known }.map { Downloaded(it.id, it.senderAcc, now) }
+    }
+
+    /** Delete downloaded rows up to [upTo] from the chain (their rent stops). Tried again at a
+     *  later refresh if it fails. */
+    private suspend fun deleteDownloaded(upTo: Long) {
+        val space = store.space
+        try {
+            val (w, pending) = chainThread.run { wallet().let { it to Inbox(it).delete(upTo, wait = false) } }
+            chainThread.included(w, pending)
+            // Unless another network was chosen meanwhile: its rows are not these.
+            if (store.space == space) store.downloaded = store.downloaded.filter { it.id > upTo }
+        } catch (e: Exception) {
+            // The next refresh tries again.
         }
-        val maxId = got.maxOf { it.id }
-        store.lastInboxId = maxId
-        if (store.deleteAfterFetch) runCatching { inbox.delete(maxId) }
-        // Remember the senders' keys, so a reply needs no lookup.
-        got.filter { it.ok }.forEach { r -> rememberKey(r.senderAcc, r.senderPub!!.toHex()) }
-        return out
     }
 
     private val knownKeys = mutableMapOf<Long, String>()
@@ -456,13 +486,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // inbox --------------------------------------------------------------------------------------
 
     fun installInbox() = act("Creating your inbox") { w ->
-        readAfterHeight = Inbox(w).install().optLong("height")
+        readAfterHeight = chainThread.included(w, Inbox(w).install(wait = false)).optLong("height")
         withMain { hasInbox = true; inboxOpen = true }
         "Your inbox is ready: others can write to account #${accId}."
     }
 
     fun changeInboxOpen(open: Boolean) = act(if (open) "Opening your inbox" else "Limiting your inbox to contacts") { w ->
-        Inbox(w).setOpen(open)
+        chainThread.included(w, Inbox(w).setOpen(open, wait = false))
         withMain { inboxOpen = open }
         if (open) "Anyone with credits can write to you." else "Only contacts you allow can write to you."
     }
@@ -518,7 +548,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Allow (true) or block (false) this account in your inbox, or neither (null). */
     fun setAllowed(c: Contact, allowed: Boolean?) = act("Updating your inbox") { w ->
-        Inbox(w).setContact(c.accId, allowed)
+        chainThread.included(w, Inbox(w).setContact(c.accId, allowed, wait = false))
         withMain {
             contacts = contacts.map { if (it.accId == c.accId) it.copy(allowed = allowed) else it }
             store.saveContacts(contacts)
@@ -545,7 +575,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Read the chain's copy now and store what this phone has newer (Account → Contacts and notes). */
     fun syncVaultNow() {
-        viewModelScope.launch { syncVault() }
+        if (vaultJob?.isActive != true) vaultJob = viewModelScope.launch { syncVault() }
     }
 
     private fun setRemoved(names: Set<String>) {
@@ -559,7 +589,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         vaultSyncing = true
         lastVaultSync = System.currentTimeMillis()
         try {
-            val (w, loaded) = withContext(chainThread) { wallet().let { it to Vault(it).load() } }
+            val (w, loaded) = try {
+                chainThread.run { wallet().let { it to Vault(it).load() } }
+            } finally {
+                vaultSyncing = false
+            }
             val records = loaded.first
             val m = mergeVault(contacts, profile, vaultRemoved, records)
             contacts = m.contacts
@@ -572,8 +606,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             store(w, m.put, m.remove)
         } catch (e: Exception) {
             vaultError = describe(e)
-        } finally {
-            vaultSyncing = false
         }
     }
 
@@ -583,7 +615,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (account == null) return
         viewModelScope.launch {
             try {
-                store(withContext(chainThread) { wallet() }, put, remove)
+                store(chainThread.run { wallet() }, put, remove)
                 vaultError = null
             } catch (e: Exception) {
                 vaultError = describe(e)
@@ -594,14 +626,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun store(w: Wallet, put: Map<String, JSONObject>, remove: Set<String>) {
         if (put.isEmpty() && remove.isEmpty()) return
-        val pending = withContext(chainThread) { Vault(w).write(put, remove, wait = false) }
-        // Until a block includes them, without holding up the chain thread.
-        withContext(kotlinx.coroutines.Dispatchers.IO) {
-            pending.forEach { r ->
-                val e = w.waitFor(r.getString("tx_hash"))
-                if (e.optString("status") != "ok") throw TxFailed(e)
-            }
-        }
+        val pending = chainThread.run { Vault(w).write(put, remove, wait = false) }
+        pending.forEach { chainThread.included(w, it) }
         // Only the versions written: not a change made meanwhile.
         contacts = contacts.map { c -> if (put[c.recordName]?.optLong("updated") == c.updatedMs) c.copy(onChain = true) else c }
         store.saveContacts(contacts)
@@ -629,7 +655,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 // Signed and pooled on the chain thread (nonces in order) …
-                val (w, pending) = withContext(chainThread) {
+                val (w, pending) = chainThread.run {
                     val w = wallet()
                     val pub = contacts.firstOrNull { it.accId == peer }?.pub ?: knownKeys[peer]
                         ?: w.api.account(peer.toString())?.getString("pub")?.also { rememberKey(peer, it) }
@@ -687,8 +713,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             }
             withMain { busy = "Waiting for a block to include your credits" }
-            val out = Wallet(api, w.key).waitFor(r.getString("tx_hash"))
-            if (out.optString("status") != "ok") throw TxFailed(out)
+            chainThread.included { Wallet(api, w.key).waitFor(r.getString("tx_hash")) }
             return@act "${formatCredits(r.optLong("amount"))} received. Welcome!"
         }
         throw when (val e = last) {
@@ -708,19 +733,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         require(Secp256k1.isAddress(pub)) { "A public key starts with 02 or 03." }
         require(amount > 0) { "The amount must be positive." }
-        w.transfer(pub, amount, wait = true).rows()
+        chainThread.included(w, w.transfer(pub, amount))
         "Sent ${formatCredits(amount)}."
     }
 
     // helpers ------------------------------------------------------------------------------------
 
     /** Run [f] on the chain thread with a busy indicator; show its result or error as a notice. */
+    /** A busy action: on the chain thread, except while it waits for a block
+     *  ([ChainThread.included]). */
     private fun act(what: String, f: suspend (Wallet) -> String) {
         if (busy != null) return
         busy = what
         viewModelScope.launch {
             notice = try {
-                withContext(chainThread) { f(wallet()) }
+                chainThread.run { f(wallet()) }
             } catch (e: Exception) {
                 describe(e)
             } finally {
@@ -760,7 +787,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
-        const val SYNC_EVERY_MS = 10_000L
         /** Look for (better) nodes again when the app comes back after this long. */
         const val RESEARCH_EVERY_MS = 10 * 60_000L
         /** Paid fetches without a hint: catches messages the log hint cannot see. */

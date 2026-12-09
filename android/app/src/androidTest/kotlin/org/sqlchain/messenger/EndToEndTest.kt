@@ -94,6 +94,9 @@ class EndToEndTest {
         ui.onNode(isSelectable() and hasText("Chats")).assertIsSelected()
         click("Create my inbox", seconds = 120)
         waitFor("No messages yet")
+        // The top line says whether the node answers, not the block it last reported.
+        assertTrue(ui.onAllNodes(hasText(" · online", substring = true)).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(ui.onAllNodes(hasText(" · block ", substring = true)).fetchSemanticsNodes().isEmpty())
 
         ui.onNode(hasContentDescription("New chat") and hasClickAction()).performClick()
         ui.onNode(hasSetTextAction() and hasText("Name")).performTextInput("Bob")
@@ -123,9 +126,11 @@ class EndToEndTest {
 
         // The new contact is also on the chain, encrypted, for the recovery words to bring back.
         val (words, index) = assertNotNull(SecretStore(ApplicationProvider.getApplicationContext()).load())
-        val mine = Vault(Wallet(Api(node), Key.fromMnemonic(words, index)))
-        val bobThere = poll("the app stores Bob on the chain") { mine.load().first["contact:$bobAcc"] }
+        val me = Wallet(Api(node), Key.fromMnemonic(words, index))
+        val bobThere = poll("the app stores Bob on the chain") { Vault(me).load().first["contact:$bobAcc"] }
         assertEquals("Bob", bobThere.getString("name"))
+        // The reply was shown without deleting it from the chain: that waits a day by default.
+        assertEquals(listOf(reply), Inbox(me).fetch(0).map { it.message?.text })
     }
 
     /** "I have recovery words" brings an account back; credits go to any address the chain takes. */
@@ -135,6 +140,9 @@ class EndToEndTest {
         val me = funded(Key.fromMnemonic(words, 0))
         Inbox(me).install()
         val acc = assertNotNull(me.account()).getLong("id")
+        // A message the old phone downloaded, but did not delete yet: it comes back too.
+        val kept = "kept on the chain at ${System.currentTimeMillis()}"
+        assertEquals("ok", me.waitFor(Inbox(me).send(acc, me.key.pub, kept).getString("tx_hash")).getString("status"))
         // What another phone stored for this key: its name and notes, and a contact.
         Vault(me).write(mapOf(
             "profile" to JSONObject().put("name", "Ana").put("notes", "notes from my old phone").put("updated", 1),
@@ -153,6 +161,8 @@ class EndToEndTest {
         ui.onNode(isSelectable() and hasText("Contacts")).performClick()
         waitFor("Ana, elsewhere")
         waitFor("a contact from my old phone")
+        ui.onNode(isSelectable() and hasText("Chats")).performClick()
+        waitFor(kept)
         ui.onNode(isSelectable() and hasText("Account")).performClick()
 
         // A key that is not a point of the curve is still an address: only faucets refuse it.

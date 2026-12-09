@@ -114,10 +114,13 @@ data class ChatMessage(
     val state: MsgState,
     val height: Long? = null,
     val error: String? = null,
+    /** A received message's row in the inbox. */
+    val inboxId: Long? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("local_id", localId).put("peer", peerAcc).put("out", outgoing)
         .put("text", text).put("time", timeMs).put("state", state.name)
         .put("height", height ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
+        .put("inbox_id", inboxId ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject) = ChatMessage(
@@ -125,6 +128,7 @@ data class ChatMessage(
             MsgState.valueOf(o.getString("state")),
             if (o.isNull("height")) null else o.getLong("height"),
             if (o.isNull("error")) null else o.getString("error"),
+            if (o.isNull("inbox_id")) null else o.getLong("inbox_id"),
         )
     }
 }
@@ -177,7 +181,7 @@ class LocalStore(context: Context) {
         } ?: emptyList()
         set(v) = prefs.edit().putString("nodes@$space", JSONArray(v.map(::nodeToJson)).toString()).apply()
 
-    /** The highest inbox id downloaded (and deleted from the chain, if [deleteAfterFetch]). */
+    /** The highest inbox id downloaded and saved in the messages. */
     var lastInboxId: Long
         get() = prefs.getLong("last_inbox_id@$space", 0)
         set(v) = prefs.edit().putLong("last_inbox_id@$space", v).apply()
@@ -187,9 +191,27 @@ class LocalStore(context: Context) {
         get() = prefs.getLong("next_log_seq@$space", -1)
         set(v) = prefs.edit().putLong("next_log_seq@$space", v).apply()
 
-    var deleteAfterFetch: Boolean
-        get() = prefs.getBoolean("delete_after_fetch", true)
-        set(v) = prefs.edit().putBoolean("delete_after_fetch", v).apply()
+    /** How long downloaded messages stay on the chain ([NEVER]: kept). It replaced a switch,
+     *  "delete after download": on became the default delay. */
+    var deleteAfterMs: Long
+        get() = when {
+            prefs.contains("delete_after_ms") -> prefs.getLong("delete_after_ms", DEFAULT_DELETE_AFTER_MS)
+            prefs.getBoolean("delete_after_fetch", true) -> DEFAULT_DELETE_AFTER_MS
+            else -> NEVER
+        }
+        set(v) = prefs.edit().putLong("delete_after_ms", v).apply()
+
+    var checkEveryMs: Long
+        get() = prefs.getLong("check_every_ms", DEFAULT_CHECK_EVERY_MS)
+        set(v) = prefs.edit().putLong("check_every_ms", v).apply()
+
+    /** Inbox rows downloaded and saved here that are still on the chain. */
+    var downloaded: List<Downloaded>
+        get() = prefs.getString("downloaded@$space", null)?.let { s ->
+            val a = JSONArray(s)
+            List(a.length()) { a.getJSONArray(it).let { r -> Downloaded(r.getLong(0), r.getLong(1), r.getLong(2)) } }
+        } ?: emptyList()
+        set(v) = prefs.edit().putString("downloaded@$space", JSONArray(v.map { JSONArray(listOf(it.id, it.sender, it.atMs)) }).toString()).apply()
 
     var lastRead: Map<Long, Long>
         get() = prefs.getString("last_read@$space", null)?.let { s ->

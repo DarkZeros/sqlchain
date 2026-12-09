@@ -46,8 +46,9 @@ class Inbox(val wallet: Wallet) {
         return InboxInfo(r.getInt(0), r.getBoolean(1), r.getInt(2))
     }
 
-    /** Create this account's inbox (once). Returns when a block includes it. */
-    fun install(): JSONObject = wallet.exec(INSTALL_SQL, wait = true).also { it.rows() }
+    /** Create this account's inbox (once). With [wait], returns when a block includes it;
+     *  otherwise the node's answer (as for every write here, see [Wallet.send]). */
+    fun install(wait: Boolean = true): JSONObject = wallet.exec(INSTALL_SQL, wait).also { if (wait) it.rows() }
 
     /** Encrypt [text] to [toPub] and deliver it to account [toAcc]'s inbox. Returns the node's
      *  answer: {"status": "pending", "tx_hash", "dry_run"}, or with [wait] the result once a block
@@ -73,19 +74,20 @@ class Inbox(val wallet: Wallet) {
             Received(r.getLong(0), r.getLong(1), senderPub, r.getLong(3), r.getString(4), msg, problem)
         }
 
-    /** Delete messages up to [upToId] (stops their rent). Returns when a block includes it. */
-    fun delete(upToId: Long): JSONObject =
-        wallet.exec("DELETE FROM inbox WHERE id <= $upToId", wait = true).also { it.rows() }
+    /** Delete messages up to [upToId] (stops their rent). With [wait], returns when a block
+     *  includes it; otherwise the node's answer (see [Wallet.send]). */
+    fun delete(upToId: Long, wait: Boolean = true): JSONObject =
+        wallet.exec("DELETE FROM inbox WHERE id <= $upToId", wait).also { if (wait) it.rows() }
 
-    fun setOpen(open: Boolean): JSONObject =
-        wallet.exec("UPDATE inbox_config SET open = $open", wait = true).also { it.rows() }
+    fun setOpen(open: Boolean, wait: Boolean = true): JSONObject =
+        wallet.exec("UPDATE inbox_config SET open = $open", wait).also { if (wait) it.rows() }
 
     /** Allow (true) or block (false) account [accId]; null removes it from the list. */
-    fun setContact(accId: Long, allowed: Boolean?): JSONObject = wallet.exec(
+    fun setContact(accId: Long, allowed: Boolean?, wait: Boolean = true): JSONObject = wallet.exec(
         if (allowed == null) "DELETE FROM contacts WHERE acc_id = $accId"
         else "INSERT INTO contacts VALUES ($accId, $allowed) ON CONFLICT (acc_id) DO UPDATE SET allowed = $allowed",
-        wait = true,
-    ).also { it.rows() }
+        wait,
+    ).also { if (wait) it.rows() }
 
     /**
      * A free hint that new messages may be waiting: successful log entries from [fromSeq] on that

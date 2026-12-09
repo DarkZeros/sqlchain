@@ -53,6 +53,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -65,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.sqlchain.messenger.AppViewModel
 import org.sqlchain.messenger.Contact
 import org.sqlchain.messenger.Conversation
@@ -161,22 +164,29 @@ private fun Tab.icon(): ImageVector = when (this) {
     Tab.ACCOUNT -> Icons.Filled.AccountCircle
 }
 
-/** "● Test network · block 1,234" under the title. */
+/** "● Test network · online" under the title, or "… · last connected 25 s ago". */
 @Composable
 private fun NetworkLine(vm: AppViewModel) {
     val chat = LocalChatColors.current
-    val st = vm.status
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1_000)
+        }
+    }
+    val failed = vm.connectionError != null
     Row(verticalAlignment = Alignment.CenterVertically) {
         StatusDot(
             when {
-                vm.connectionError != null -> StatusKind.DOWN
-                st == null -> StatusKind.SEARCHING
-                else -> StatusKind.UP
+                failed -> StatusKind.DOWN
+                isOnline(vm.lastOkMs, false, vm.checkEveryMs, now) -> StatusKind.UP
+                else -> StatusKind.SEARCHING
             },
         )
         Spacer(Modifier.width(6.dp))
         Text(
-            vm.networkLabel + if (st != null) " · block ${formatCount(st.optLong("height"))}" else " · connecting…",
+            vm.networkLabel + " · " + connectionLabel(vm.lastOkMs, failed, vm.checkEveryMs, now),
             style = MaterialTheme.typography.labelMedium, color = chat.onBar.copy(alpha = 0.8f),
         )
     }

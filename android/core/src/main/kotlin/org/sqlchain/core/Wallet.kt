@@ -7,6 +7,11 @@ import java.security.SecureRandom
 /** A transaction that ran and failed: {"status": "error"}. The fee was still paid. */
 class TxFailed(val result: JSONObject) : Exception(result.optString("error", "transaction failed"))
 
+/** How long [Wallet.waitFor] waits for a block by default. A node keeps a pooled exec or
+ *  transfer until a block includes it or it becomes invalid ("dropped"), and blocks can be
+ *  minutes apart: a shorter wait reported writes as failed that a block included later. */
+const val WAIT_FOR_BLOCK_MS = 30 * 60_000L
+
 /** The rows of an `ok` result (a query, or an exec sent with wait = true); throws [TxFailed]
  *  for an `error` result. */
 fun JSONObject.rows(): List<JSONArray> {
@@ -64,7 +69,7 @@ class Wallet(val api: Api, val key: Key) {
     /** Send [tx]. With [wait], an exec or transfer returns once a block includes it:
      *  {"status", "error", "height", "seq", "tx_hash", "result"}, where "result" is the dry run's
      *  (the rows as the node computed them when it was sent). */
-    fun send(tx: Tx, wait: Boolean = false, timeoutMs: Long = 120_000): JSONObject {
+    fun send(tx: Tx, wait: Boolean = false, timeoutMs: Long = WAIT_FOR_BLOCK_MS): JSONObject {
         val r = api.submit(tx)
         if (tx.kind == TxKind.QUERY) return r
         nextNonce = maxOf(nextNonce, tx.nonce + 1)
@@ -80,7 +85,7 @@ class Wallet(val api: Api, val key: Key) {
     /** The log entry of transaction [txHash] once a block includes it. Throws [ApiException] with
      *  code "dropped" if the node no longer has it (it timed out where a block was built, or
      *  became invalid), or "timeout". Blocking: call it off the main thread. */
-    fun waitFor(txHash: String, timeoutMs: Long = 120_000, pollMs: Long = 1_000): JSONObject {
+    fun waitFor(txHash: String, timeoutMs: Long = WAIT_FOR_BLOCK_MS, pollMs: Long = 1_000): JSONObject {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
             val st = try {

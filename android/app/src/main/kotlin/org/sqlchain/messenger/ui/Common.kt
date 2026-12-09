@@ -275,3 +275,28 @@ fun EditDetailsDialog(
         dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
     )
 }
+
+/** How much later than a check is due the node may answer before the top line says so. */
+const val LATE_MS = 10_000L
+
+/** Online: the last check of the node succeeded, and a newer one is not over [LATE_MS] late. */
+fun isOnline(lastOkMs: Long?, failed: Boolean, checkEveryMs: Long, now: Long): Boolean =
+    lastOkMs != null && !failed && now - lastOkMs <= checkEveryMs + LATE_MS
+
+/** The top line's word on the connection: "online", or when the node last answered. */
+fun connectionLabel(lastOkMs: Long?, failed: Boolean, checkEveryMs: Long, now: Long): String = when {
+    isOnline(lastOkMs, failed, checkEveryMs, now) -> "online"
+    lastOkMs == null -> if (failed) "not connected" else "connecting…"
+    else -> "last connected ${formatAgo(now - lastOkMs)}"
+}
+
+/** "25 s ago", "3 min ago", "2 h ago", "4 d ago": whole units, rounded down. */
+fun formatAgo(ms: Long): String {
+    val s = maxOf(0L, ms / 1000)
+    return when {
+        s < 60 -> "$s s ago"
+        s < 3600 -> "${s / 60} min ago"
+        s < 86_400 -> "${s / 3600} h ago"
+        else -> "${s / 86_400} d ago"
+    }
+}
