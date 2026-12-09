@@ -253,6 +253,111 @@ def test_storage_is_measured_at_seal(node, alice):
     assert after["rent_paid_height"] == 1
 
 
+# Rows of enum arrays, as an account writes them: 1,200 elements, stored compressed.
+ENUM_ARRAYS = ("SELECT g, (SELECT array_agg((ARRAY['a', 'b', 'c', 'd']::{e}[])[1 + (g * j * 7919) % 4]) "
+               "FROM generate_series(1, 1200) j) FROM generate_series(1, 20) g")
+
+
+def test_storage_counts_values_uncompressed(node, alice):
+    """Rent is charged on the rows with nothing in them compressed (sqlchain_exec.row_bytes).
+    PostgreSQL stores a large value compressed, and the compressed size of one that holds OIDs
+    differs from node to node, so storage_bytes, in the ledger hash, would too. Each of these
+    rows is stored in about 120 bytes, and pays for its 4,852."""
+    before = node.account(ALICE)
+    r = alice.exec("CREATE TYPE e AS ENUM ('a', 'b', 'c', 'd'); CREATE TABLE big(id int, x e[]); "
+                   "INSERT INTO big " + ENUM_ARRAYS.format(e="e"), fee=10**5)
+    assert r["status"] == "ok", r
+    after = node.account(ALICE)
+    big = f"schema_{alice.acc_id}.big"
+    assert node.q1(f"SELECT sum(pg_column_size(t.*)) FROM {big} t") < 20 * 200
+    assert node.q1(f"SELECT sum(sqlchain_exec.row_bytes(t.*)) FROM {big} t") == 20 * (24 + 4 + 4824)
+    assert after["storage_bytes"] - before["storage_bytes"] >= 20 * (24 + 4 + 4824)
+
+
+def test_row_bytes_does_not_depend_on_oids(node):
+    """The same rows under 40 enum types, whose OIDs differ, are stored in sizes that differ
+    (the problem) and measure the same (the fix)."""
+    node.su.execute("CREATE SCHEMA rb")
+    for i in range(40):
+        node.su.execute(f"CREATE TYPE rb.e{i} AS ENUM ('a', 'b', 'c', 'd'); CREATE TABLE rb.t{i}(id int, x rb.e{i}[]); "
+               f"INSERT INTO rb.t{i} " + ENUM_ARRAYS.format(e=f"rb.e{i}"))
+    sizes = [node.q(f"SELECT sum(pg_column_size(t.*)), sum(sqlchain_exec.row_bytes(t.*)) FROM rb.t{i} t")[0]
+             for i in range(40)]
+    assert len({stored for stored, _ in sizes}) > 1
+    assert {raw for _, raw in sizes} == {20 * (24 + 4 + 4824)}
+
+
+def test_row_bytes_is_the_uncompressed_size(node):
+    """sqlchain_exec.row_bytes(t.*) is pg_column_size(t.*) of the same row with nothing in it
+    compressed. A value of a composite type keeps the fields it was made from compressed, also
+    inside an array, a range or a multirange: those are measured uncompressed too."""
+    node.su.execute("""
+        CREATE SCHEMA rb;
+        SET search_path = rb;
+        CREATE TYPE e AS ENUM ('a', 'b', 'c', 'd');
+        CREATE TYPE c AS (k text, v e[]);
+        CREATE TYPE cr AS RANGE (subtype = c);
+        CREATE FUNCTION gen() RETURNS TABLE(id int, x e[], t text) LANGUAGE sql AS $$
+          SELECT g, (SELECT array_agg((ARRAY['a', 'b', 'c', 'd']::e[])[1 + (g * j * 7919) % 4])
+                       FROM generate_series(1, 1200) j), repeat(md5(g::text), 100)
+            FROM generate_series(1, 10) g $$;
+        CREATE FUNCTION nested(id int, x e[], t text) RETURNS TABLE(id int, r c, rs c[], q cr, m cr_multirange)
+          LANGUAGE sql AS $$
+          SELECT id, ROW(t, x)::c, ARRAY[ROW(t, x)::c, NULL], cr(ROW(t, x)::c, ROW(t || 'z', x)::c),
+                 cr_multirange(cr(ROW(t, x)::c, ROW(t || 'z', x)::c), cr(ROW(t || 'zz', x)::c, NULL)) $$;
+        -- Stored compressed, and values of c made from those compressed fields.
+        CREATE TABLE src AS SELECT * FROM gen();
+        CREATE TABLE nest AS SELECT n.* FROM src, nested(src.id, src.x, src.t) n;
+        -- The same values never compressed: made afresh, and stored out of line as they are.
+        CREATE TABLE src_plain (LIKE src);
+        ALTER TABLE src_plain ALTER x SET STORAGE EXTERNAL, ALTER t SET STORAGE EXTERNAL;
+        INSERT INTO src_plain SELECT * FROM gen();
+        CREATE TABLE nest_plain (LIKE nest);
+        ALTER TABLE nest_plain ALTER r SET STORAGE EXTERNAL, ALTER rs SET STORAGE EXTERNAL,
+                               ALTER q SET STORAGE EXTERNAL, ALTER m SET STORAGE EXTERNAL;
+        INSERT INTO nest_plain SELECT n.* FROM gen() g, nested(g.id, g.x, g.t) n;
+    """)
+    for t in ("src", "nest"):
+        stored, raw, plain = node.q(
+            f"SELECT sum(pg_column_size(s.*)), sum(sqlchain_exec.row_bytes(s.*)), sum(pg_column_size(p.*)) "
+            f"FROM rb.{t} s JOIN rb.{t}_plain p USING (id) "
+            f"WHERE sqlchain_exec.row_bytes(s.*) = pg_column_size(p.*) "
+            f"  AND sqlchain_exec.row_bytes(p.*) = pg_column_size(p.*)")[0]
+        assert stored < plain / 10, t                   # stored compressed
+        assert raw == plain and node.q1(f"SELECT count(*) FROM rb.{t}") == 10, t
+    for col in ("r", "rs", "q", "m"):                   # one column at a time, as anonymous records
+        assert node.q(f"SELECT count(*) FROM rb.nest s JOIN rb.nest_plain p USING (id) "
+                      f"WHERE sqlchain_exec.row_bytes(ROW(s.{col})) = pg_column_size(ROW(p.{col}))") == [(10,)], col
+
+    # Rows with nothing compressed: exactly pg_column_size, with NULLs, short values (up to 127
+    # bytes with their header), a dropped column, and columns added later.
+    node.su.execute("""
+        SET search_path = rb;
+        CREATE TABLE mix(a int2, b text, c int8, d numeric, e bool, f text, g float8, h bytea, i jsonb,
+                         j timestamptz, k e, l c, m int4range, n char(3), o text COLLATE "C");
+        INSERT INTO mix VALUES
+          (1, 'x', 2, 3.5, true, repeat('y', 200), 1.5, decode('00ff', 'hex'), '{"a": [1, 2]}', '2026-01-01', 'b',
+           ROW('k', '{a,b}'), '[1,5)', 'ab', NULL),
+          (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+          (-7, repeat('z', 126), 9, -1e30, false, repeat('w', 127), -0.0, decode(repeat('ab', 300), 'hex'),
+           '[]', NULL, 'd', ROW(NULL, NULL), 'empty', NULL, 'q');
+        ALTER TABLE mix DROP COLUMN c;
+        INSERT INTO mix (a, b) VALUES (3, 'after the drop');
+        ALTER TABLE mix ADD COLUMN p text DEFAULT 'missing', ADD COLUMN q int8 DEFAULT 5;
+        INSERT INTO mix (a, p) VALUES (4, 'set');
+        CREATE TABLE nocols();
+        INSERT INTO nocols DEFAULT VALUES;
+    """)
+    sizes = node.q("SELECT sqlchain_exec.row_bytes(m.*), pg_column_size(m.*) FROM rb.mix m")
+    assert len(sizes) == 5 and all(a == b for a, b in sizes), sizes
+    assert node.q("SELECT sqlchain_exec.row_bytes(n.*), pg_column_size(n.*) FROM rb.nocols n") == [(24, 24)]
+    # Not how the plan passes the row on: an aggregate copies its first row, and gives a row
+    # value of up to 127 bytes a 1-byte header (pg_column_size then counts 3 bytes less).
+    assert node.q1("SELECT sum(sqlchain_exec.row_bytes(m.*)) FROM rb.mix m") == sum(a for a, _ in sizes)
+    assert node.q1("SELECT sum(sqlchain_exec.row_bytes(n.*)) FROM rb.nocols n") == 24
+    assert node.q1("SELECT sum(pg_column_size(n.*)) FROM rb.nocols n") == 21
+
+
 def test_state_hash_tracks_contents(node, alice, bob):
     """The ledger hash (in every header) covers the accounts' contents: rows, definitions,
     privileges and sequence positions."""

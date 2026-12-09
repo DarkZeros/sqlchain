@@ -45,6 +45,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 mod ddl;
+mod row_bytes;
 mod set_hash;
 
 ::pgrx::pg_module_magic!();
@@ -227,7 +228,7 @@ unsafe fn hashes_node_local(t: pg_sys::Oid) -> bool {
 /// Does a value of type `t` hold a value of a type for which `kind` is true: is `t` such a type,
 /// or does one hide in it, as the base type of a domain, the element of an array, the subtype of
 /// a range or multirange, or an attribute of a composite type?
-unsafe fn type_holds(t: pg_sys::Oid, kind: unsafe fn(pg_sys::Oid) -> bool, depth: u32) -> bool {
+pub(crate) unsafe fn type_holds(t: pg_sys::Oid, kind: unsafe fn(pg_sys::Oid) -> bool, depth: u32) -> bool {
     if t == pg_sys::InvalidOid {
         return false;
     }

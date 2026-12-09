@@ -265,7 +265,7 @@ Around it, in SQL (`db/90_permissions.sql`):
     locks, large objects, `current_setting()`, `txid_current()`, relation sizes, statistics, …;
   - stored column sizes (`pg_column_size()`): a large value is stored compressed, and the
     compressed size of one that holds OIDs (an enum array, a row of an account's type)
-    differs between nodes;
+    differs between nodes (rent is charged on uncompressed sizes, §8);
   - floating-point maths from the machine's maths library, whose last bits differ between
     libraries, their versions and CPUs: `exp`, `ln`, `log`, `power` and `^`, `cbrt`,
     trigonometry, `erf`, `gamma`, and `ts_rank` and `polygon(circle)`, which use it. `numeric`
@@ -474,11 +474,19 @@ vacuum timing.
 
 ```text
 storage_bytes  = account_overhead_bytes
-               + Σ over relations (object_overhead_bytes + Σ pg_column_size(row))
+               + Σ over relations (object_overhead_bytes + Σ row_bytes(row))
                + Σ over functions (object_overhead_bytes + length(source))
 rent_per_block = ceil(storage_bytes × rent_per_kib_block / 1024)
 expires_at     = rent_paid_height + credits / rent_per_block      (generated, indexed)
 ```
+
+`sqlchain_exec.row_bytes(row)` is the row's size with nothing in it compressed: what
+`pg_column_size(row)` gives for the same row stored uncompressed (tuple header, null bitmap,
+alignment and values, with PostgreSQL's 64-bit layout). It reads each value's uncompressed size
+from its header, without decompressing it. PostgreSQL compresses large values, and the compressed
+size of a value that holds OIDs (an enum array, a value of a composite type, a range) differs
+between nodes, whose OIDs differ. A value of a composite type can keep compressed fields inside
+it, also in an array, range or multirange: `row_bytes` measures those uncompressed as well.
 
 Rent is **lazy**: `credits` is the balance at `rent_paid_height`. The rent owed since then is
 settled whenever the account sends a transaction, or when its size changes at a seal. A transaction

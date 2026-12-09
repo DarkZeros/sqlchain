@@ -194,7 +194,8 @@ $$;
 -- from the same contents: each table's rows are hashed in their text form, with fixed output
 -- settings, as a set (the SHA-256 of their sorted SHA-256 digests); with them the definitions
 -- that change what later transactions do (privileges, views, indexes, constraints, triggers,
--- sequence positions, functions, types). Physical sizes are not included.
+-- sequence positions, functions, types). Physical sizes are not included: the size is that of the
+-- rows uncompressed, which every node computes alike.
 CREATE FUNCTION sqlchain.account_state(p_id bigint, OUT bytes bigint, OUT hash bytea)
 LANGUAGE plpgsql STABLE
 SET search_path = pg_catalog
@@ -244,9 +245,11 @@ BEGIN
       SELECT string_agg(quote_ident(attname) || ' ' || format_type(atttypid, atttypmod)
                         || CASE WHEN attnotnull THEN ' not null' ELSE '' END, ', ' ORDER BY attnum)
         INTO cols FROM pg_attribute WHERE attrelid = r.oid AND attnum > 0 AND NOT attisdropped;
-      -- The rows, in any order (sqlchain_exec.set_hash). ONLY: a child table's rows are its own.
+      -- The rows, in any order (sqlchain_exec.set_hash), and their size with nothing compressed
+      -- (sqlchain_exec.row_bytes): compressed sizes differ between nodes. ONLY: a child table's
+      -- rows are its own.
       EXECUTE format(
-        'SELECT coalesce(sum(pg_column_size(t.*)), 0)::bigint,
+        'SELECT coalesce(sum(sqlchain_exec.row_bytes(t.*)), 0)::bigint,
                 sqlchain_exec.set_hash((t.*)::text)
            FROM ONLY %I.%I t', sch, r.relname) INTO rb, rh;
       bytes := bytes + rb;
