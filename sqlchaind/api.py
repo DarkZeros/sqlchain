@@ -218,9 +218,11 @@ def create_app(node: Node) -> FastAPI:
 
     @app.get("/account/{ref}")
     def account(ref: str):
-        """An account by id or public key (hex), with what it can spend now and the next nonce
-        to use (counting transactions waiting in this node's pool). An id has at most 19 digits
-        (bigint); a key's 66 hex digits can all be decimal ones."""
+        """An account by id or public key (hex), with what it can spend and the next nonce to use.
+        `spendable`: credits less the rent due; `pending`: credits promised to its transactions
+        waiting in this node's pool (fees and amounts); `available`: spendable less pending, what
+        a new transaction can use here. An id has at most 19 digits (bigint); a key's 66 hex
+        digits can all be decimal ones."""
         if ref.isdigit() and len(ref) <= 19:
             rows = chain.rows("SELECT * FROM sqlchain.ledger WHERE id = %s", int(ref))
         else:
@@ -229,10 +231,14 @@ def create_app(node: Node) -> FastAPI:
             raise ChainError("SQ003", f"no account {ref}")
         a = rows[0]
         h = chain.value("SELECT open_height FROM sqlchain.chain_state")
-        pooled = chain.value("SELECT max(nonce) FROM node.mempool WHERE acc_id = %s AND kind <> 'query'",
-                             a["id"]) or 0
+        # As serve_query counts what pooled transactions will pay (db/30_tx.sql).
+        pool = chain.rows("SELECT max(nonce) FILTER (WHERE kind <> 'query') AS nonce, "
+                          "coalesce(sum((tx ->> 'fee')::numeric + coalesce((tx ->> 'amount')::numeric, 0)), 0) "
+                          "AS promised FROM node.mempool WHERE acc_id = %s", a["id"])[0]
         a["spendable"] = max(0, a["credits"] - max(0, h - 1 - a["rent_paid_height"]) * a["rent_per_block"])
-        a["next_nonce"] = max(a["nonce"], pooled) + 1
+        a["pending"] = int(pool["promised"])
+        a["available"] = max(0, a["spendable"] - a["pending"])
+        a["next_nonce"] = max(a["nonce"], pool["nonce"] or 0) + 1
         return to_json(a)
 
     @app.post("/tx")

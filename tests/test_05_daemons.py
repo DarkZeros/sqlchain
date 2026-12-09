@@ -89,6 +89,11 @@ def test_transactions_wait_in_the_pool_for_a_block(api):
     # The dry run of the next one runs after the pooled one.
     r2 = alice.exec("SELECT count(*) FROM t")
     assert r2["dry_run"]["result"]["rows"] == [[2]]
+    # What the pooled transactions will pay is not available to new ones (the app shows this).
+    acc = alice.account()
+    fees = alice.min_fee("exec", "CREATE TABLE t(x int); INSERT INTO t VALUES (1), (2) RETURNING x") \
+        + alice.min_fee("exec", "SELECT count(*) FROM t")
+    assert acc["pending"] == fees and acc["available"] == acc["spendable"] - fees
 
     api.mine()
     st = alice.tx_status(r["tx_hash"])
@@ -108,6 +113,18 @@ def test_transactions_wait_in_the_pool_for_a_block(api):
     assert alice.account(CAROL.pub)["credits"] == 1500
     assert sorted(e["kind"] for e in alice.log(acc_id=acc["id"])) == ["exec", "exec", "exec", "query", "transfer"]
     assert alice.tx_status(r["tx_hash"])["confirmations"] == Client(api.url).status()["height"]
+
+
+def test_available_credits_leave_out_pooled_transfers(api):
+    """GET /account: a transfer waiting in the pool has promised its amount and its fee, so they are
+    not `available` (the app shows that figure: credits it shows can be spent)."""
+    alice = Client(api.url, ALICE)
+    before = alice.account()
+    assert before["pending"] == 0 and before["available"] == before["spendable"]
+    assert alice.transfer(CAROL.pub, 500)["status"] == "pending"
+    acc = alice.account()
+    assert acc["spendable"] == before["spendable"] and acc["pending"] == 500 + alice.min_fee("transfer")
+    assert acc["available"] == acc["spendable"] - acc["pending"]
 
 
 def test_accounts_by_id_or_key(api):

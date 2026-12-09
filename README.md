@@ -276,7 +276,7 @@ container checks at each start that chmod works in `sqlchain/`, and stops with a
 | `GET /genesis` | the genesis document (for joining) |
 | `GET /headers?from&limit`, `GET /blocks/{h}`, `GET /blocks/hash/{pow_hash}` | headers, or a block with its entries (410 if pruned) |
 | `GET /log?from_seq&limit&acc_id&kind&height` | log entries |
-| `GET /account/{id or pub}` | ledger row, `spendable`, `next_nonce` (counting the pool) |
+| `GET /account/{id or pub}` | ledger row, `spendable`, `pending` and `available` (less what pooled transactions will pay), `next_nonce` (counting the pool) |
 | `POST /tx` | a signed transaction. A query (with `fee_to` = this node) is answered at once. An exec or transfer is pooled and dry-run: 202 `pending`. |
 | `GET /tx/{hash}` | where a transaction is: in a block (confirmations, `final`), in the pool, or unknown (never seen, or dropped) |
 | `POST /read` | free read-only SQL, if the node allows it |
