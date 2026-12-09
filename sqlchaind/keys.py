@@ -49,6 +49,21 @@ class Key:
         return sig.r.to_bytes(32, "big") + sig.s.to_bytes(32, "big")
 
 
+_P = 2**256 - 2**32 - 977      # the field of secp256k1: y^2 = x^3 + 7 (mod _P)
+
+
+def valid_pub(pub: bytes) -> bool:
+    """Whether `pub` is a compressed secp256k1 public key: 02 or 03, then the x of a point on
+    the curve (eth_keys does not check that x is on it)."""
+    if not isinstance(pub, (bytes, bytearray)) or len(pub) != 33 or pub[0] not in (2, 3):
+        return False
+    x = int.from_bytes(pub[1:], "big")
+    if x >= _P:
+        return False
+    rhs = (pow(x, 3, _P) + 7) % _P
+    return pow(rhs, (_P - 1) // 2, _P) in (0, 1)     # Euler's criterion: rhs has a square root
+
+
 def verify(pub: bytes, message: bytes, signature: bytes) -> bool:
     try:
         pk = keys.PublicKey.from_compressed_bytes(pub)

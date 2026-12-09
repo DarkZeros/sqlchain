@@ -1,0 +1,27 @@
+{
+  "timestamp": 1796774400000,
+  "config": {
+    "network": "test",
+    "block_reward": 1000000000000,
+    "server_fee_share_bp": 5000,
+    "confirmations": 3,
+    "block_rate_ms": 10000,
+    "initial_difficulty": 33554432,
+    "min_difficulty": 65536,
+    "max_difficulty": 2305843009213693952,
+    "retarget_blocks": 60,
+    "max_future_ms": 60000,
+    "min_fee_exec": 1000,
+    "min_fee_query": 100,
+    "min_fee_transfer": 100,
+    "fee_per_byte": 1,
+    "rent_per_kib_block": 10,
+    "account_overhead_bytes": 256,
+    "object_overhead_bytes": 256,
+    "tx_timeout_ms": 2000,
+    "max_payload_bytes": 65536,
+    "max_result_rows": 1000,
+    "query_window": 100
+  },
+  "allocations": []
+}

@@ -21,6 +21,8 @@ from psycopg.types.json import Jsonb
 from . import __version__
 from .consensus import Consensus
 from .db import Chain, ChainError
+from .discovery import distance, hello_message, url_at, valid_url
+from .faucet import Faucet
 from .keys import Key
 from .tx import pow_hash, seal_message
 
@@ -60,8 +62,8 @@ class Node:
 
     TEMPLATE_MAX_AGE = 30.0          # seconds; a template is rebuilt sooner when the tip or the pool changes
 
-    def __init__(self, chain: Chain, key: Key | None = None, on_block=None):
-        self.chain, self.key, self.on_block = chain, key, on_block
+    def __init__(self, chain: Chain, key: Key | None = None, on_block=None, faucet: Faucet | None = None):
+        self.chain, self.key, self.on_block, self.faucet = chain, key, on_block, faucet
         self.consensus = Consensus(chain)
         self._settings: dict[str, str] = {}
         self._settings_at = 0.0
@@ -138,11 +140,16 @@ def create_app(node: Node) -> FastAPI:
     @app.get("/status")
     def status():
         s = chain.status()
+        settings = node.settings()
         s["version"] = __version__
         s["signing"] = node.key is not None
+        s["network"] = s["config"].get("network") or settings.get("network")
+        s["public_url"] = settings.get("public_url") or settings.get("detected_url")
         s["peers"] = chain.value("SELECT count(*) FROM node.peers WHERE failures < 3 AND chain_id IS NOT NULL")
-        if node.settings().get("sync_error"):
-            s["sync_error"] = node.settings()["sync_error"]
+        if node.faucet is not None:
+            s["faucet"] = node.faucet.info()
+        if settings.get("sync_error"):
+            s["sync_error"] = settings["sync_error"]
         return s
 
     @app.get("/genesis")
@@ -312,6 +319,65 @@ def create_app(node: Node) -> FastAPI:
                 out.append(e.to_json())
         return out
 
+    @app.post("/p2p/hello")
+    def hello(request: Request, body: dict = Body(...)):
+        """A node greets this one (sqlchaind/discovery.py). The answer signs the caller's challenge
+        with this node's key, so the caller knows which node it reached, and says at which
+        address the caller is seen. The caller's own URL (`url`, or `port` at that address) is a
+        candidate peer here, listed once this node's daemon has greeted it back."""
+        challenge = unhex(str(body.get("challenge", "")), "challenge", 32)
+        st = chain.status()
+        settings = node.settings()
+        ip = request.client.host if request.client else None
+        out = {"chain_id": st["chain_id"], "node_pub": st.get("node_pub"), "height": st["height"],
+               "chain_work": st["chain_work"], "tip_hash": st["tip_hash"], "version": __version__,
+               "url": settings.get("public_url") or settings.get("detected_url"), "your_ip": ip}
+        if node.key is not None:
+            out["sig"] = node.key.sign(hello_message(bytes.fromhex(st["chain_id"]), challenge)).hex()
+        url, port = body.get("url"), body.get("port")
+        cand = None
+        if valid_url(url):
+            cand = url.rstrip("/")
+        elif isinstance(port, int) and 0 < port < 65536 and ip:
+            cand = url_at(ip, port)
+        if cand and chain.value("SELECT count(*) FROM node.peers WHERE chain_id IS NULL") < 100:
+            chain.execute("INSERT INTO node.peers (url, source) VALUES (%s, 'hello') ON CONFLICT DO NOTHING", cand)
+        return out
+
+    @app.get("/p2p/nodes")
+    def p2p_nodes(target: str | None = None, limit: int = Query(16, ge=1, le=32)):
+        """Kademlia's FIND_NODE: the verified peers closest to `target` (a 32-byte node id, hex:
+        sha256 of a node_pub) by XOR distance; without a target, those seen last."""
+        rows = chain.rows(
+            "SELECT url, node_pub, node_id, height, chain_work, last_seen FROM node.peers "
+            "WHERE failures < 3 AND chain_id IS NOT NULL AND node_pub IS NOT NULL "
+            "ORDER BY last_seen DESC NULLS LAST LIMIT 1000")
+        if target is not None:
+            t = unhex(target, "target", 32)
+            rows.sort(key=lambda r: distance(t, bytes(r["node_id"])))
+        return to_json([{k: r[k] for k in ("url", "node_pub", "height", "chain_work", "last_seen")}
+                        for r in rows[:limit]])
+
+    # faucet ----------------------------------------------------------------------------------
+
+    @app.get("/faucet")
+    def faucet_info():
+        """The faucet of this node, if it runs one: its key, how much it sends per request, its
+        budget per minute and what is left of it now."""
+        if node.faucet is None:
+            raise ChainError("no_faucet", "this node runs no faucet")
+        return node.faucet.info()
+
+    @app.post("/faucet")
+    def faucet(request: Request, body: dict = Body(...)):
+        """Credits for a new account: {"pub": "<hex>"} → 202 {"status": "pending", "tx_hash",
+        "amount"} (sqlchaind/faucet.py)."""
+        if node.faucet is None:
+            raise ChainError("no_faucet", "this node runs no faucet")
+        pub = unhex(str(body.get("pub", "")), "pub", 33)
+        r = node.faucet.fund(pub, request.client.host if request.client else "?")
+        return JSONResponse(r, status_code=202)
+
     @app.get("/peers")
     def peers(limit: int = Query(50, ge=1, le=200)):
         return to_json(chain.rows(
@@ -320,15 +386,15 @@ def create_app(node: Node) -> FastAPI:
 
     @app.post("/peers")
     def announce(body: dict = Body(...)):
-        """A node announces its public URL. It is listed once the network daemon has reached it
-        and found the same chain."""
+        """A node announces its public URL (POST /p2p/hello does this too). It is listed once the
+        network daemon has greeted it and found the same chain."""
         url = str(body.get("url", "")).rstrip("/")
-        if not re.match(r"^https?://[A-Za-z0-9.\-\[\]:]+(:\d+)?(/[\w\-./]*)?$", url) or len(url) > 200:
+        if not valid_url(url):
             raise ChainError("SQ001", "url must be an http(s) URL")
         unverified = chain.value("SELECT count(*) FROM node.peers WHERE chain_id IS NULL")
         if unverified >= 100:
             raise ChainError("SQ008", "too many unverified peers; try later")
-        chain.execute("INSERT INTO node.peers (url) VALUES (%s) ON CONFLICT DO NOTHING", url)
+        chain.execute("INSERT INTO node.peers (url, source) VALUES (%s, 'announce') ON CONFLICT DO NOTHING", url)
         return {"accepted": True}
 
     return app

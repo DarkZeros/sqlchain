@@ -179,6 +179,12 @@ class Client:
         to_pub = unhex(to) if isinstance(to, str) else to
         return self.send(self.build("transfer", to_pub=to_pub, amount=amount, **kw), wait, timeout)
 
+    def faucet(self, to: bytes | str | None = None, wait: bool = False, timeout: float = 120.0) -> dict:
+        """Ask the node's faucet for credits for `to` (default: this client's key)."""
+        to_pub = unhex(to) if isinstance(to, str) else (to or self.key.pub)
+        r = self.post("/faucet", {"pub": to_pub.hex()})
+        return self.wait(r["tx_hash"], timeout) if wait else r
+
     # mining ----------------------------------------------------------------------------------
 
     def template(self, miner_pub: bytes) -> dict:

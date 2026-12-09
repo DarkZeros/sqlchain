@@ -103,8 +103,8 @@ CREATE TABLE sqlchain.account_marks (
 -- Node-local ------------------------------------------------------------------------------------
 
 -- node_pub: hex key that signs this node's blocks and receives its fees; free_reads: on | off;
--- free_read_timeout_ms; replay_timeout_ms; public_url; seeds; keep_blocks; final_height (written
--- by the network daemon).
+-- free_read_timeout_ms; replay_timeout_ms; public_url; seeds; keep_blocks; network (main, test,
+-- or none); final_height, sync_error, detected_url (written by the network daemon).
 CREATE TABLE node.settings (
   key   text PRIMARY KEY,
   value text NOT NULL
@@ -124,17 +124,28 @@ CREATE TABLE node.mempool (
 );
 CREATE INDEX mempool_acc ON node.mempool (acc_id, nonce);
 
+-- Peers this node knows of (sqlchaind/net.py, docs/NETWORK.md §6). A URL is a candidate until a
+-- signed hello proves the key it answers for (node_pub) and that it is on this chain (chain_id);
+-- it is then placed by its id, sha256(node_pub), in a bucket by XOR distance from this node's id.
+-- Each bucket uses the K peers that have been alive the longest (verified_since).
 CREATE TABLE node.peers (
-  url        text PRIMARY KEY,
-  node_pub   bytea,
-  chain_id   bytea,
-  height     bigint,
-  chain_work numeric,
-  tip_hash   bytea,
-  last_seen  timestamptz,
-  failures   int NOT NULL DEFAULT 0,
-  added_at   timestamptz NOT NULL DEFAULT now()
+  url            text PRIMARY KEY,
+  node_pub       bytea,
+  node_id        bytea,                   -- sha256(node_pub)
+  bucket         int,                     -- 0 (nearest) to 255 (farthest half of all ids)
+  chain_id       bytea,
+  height         bigint,
+  chain_work     numeric,
+  tip_hash       bytea,
+  last_seen      timestamptz,             -- last answer of any kind
+  verified_at    timestamptz,             -- last signed hello
+  verified_since timestamptz,             -- alive since (reset when it stops answering)
+  tried_at       timestamptz,             -- last hello sent
+  failures       int NOT NULL DEFAULT 0,  -- in a row; 99: another chain, or bad blocks
+  source         text,                    -- seed, hello, announce, or the URL of the peer that named it
+  added_at       timestamptz NOT NULL DEFAULT now()
 );
+CREATE UNIQUE INDEX peers_node ON node.peers (node_pub);   -- one URL per node
 
 -- Blocks this node received, mined or imported, on any branch: what fork choice picks from and
 -- what a checkpoint restore replays (sqlchaind/consensus.py). Headers are checked before a

@@ -221,17 +221,64 @@ block and re-pools its transaction.
 
 ## 6. Peer discovery
 
-Every 30 s the network daemon:
+Nodes find each other the way Kademlia does (`sqlchaind/discovery.py`, `net.py`), over the same
+HTTP port as the API.
 
-1. adds the `seeds` to `node.peers`;
-2. for up to 50 known peers: `GET /status`. A peer on another chain is marked bad. Otherwise its
-   `node_pub`, height, `chain_work` and tip are stored;
-3. learns up to 50 URLs from each peer's `GET /peers` (at most 500 peers in total);
-4. announces its own `public_url` with `POST /peers`. The receiver lists it only after its own
-   daemon has checked it, and holds at most 100 unchecked announcements.
+**Networks and seeds.** `sqlchaind/networks.py` names the public networks:
 
-Pull, push and gossip use the 8 peers with the most work that are on the same chain and have
-failed fewer than 3 times in a row. Peers that keep failing are deleted after a day.
+| Network | Port | Genesis | Seed |
+|---|---|---|---|
+| main | 2009 | `genesis/main.json` | `sqlchain.darkzeros.mooo.com` |
+| test | 2010 | `genesis/test.json` | `sqlchain.darkzeros.mooo.com` |
+
+"will" and "win", from the project's hidden message (the development mnemonic in `keys.py`), are
+words 2009 and 2010 of the BIP39 list; 2009 is also the year of Bitcoin's first block. Each genesis
+names its network, so the two chains have different `chain_id`s. `sqlchain.py init --network main`
+uses the network's genesis, port and seeds. A seed without a port gets the network's.
+
+**Node ids.** A node's id is `sha256(node_pub)`. The distance between two nodes is the XOR of their
+ids, and a peer belongs in bucket `bit_length(XOR) − 1` (0–255) of this node's table.
+
+**Hello.** A node greets a URL with `POST /p2p/hello {"challenge": 32 random bytes, "url" or
+"port"}`. The answer holds the peer's `chain_id`, `node_pub`, height, `chain_work`, tip, version,
+the URL it announces, the caller's IP as the peer sees it (`your_ip`), and the signature of
+`"SQLCHAIN/hello/v1" ‖ chain_id ‖ challenge` with the peer's node key. The caller checks it:
+- another `chain_id`, no signature (a node without a key), or a bad signature: the URL is marked
+  bad (failures = 99) and never used;
+- its own `node_pub`: the URL is this node under another name, forgotten and not tried again;
+- a `node_pub` already known under another URL: one URL is kept, a seed's first, then the one
+  the peer announces, then the one known first. The other is not tried again for an hour.
+
+A greeted peer is *verified*: it gets its id, bucket, height and work, and `verified_since` (kept
+while it keeps answering, reset after 3 failures in a row). The greeted node, in turn, takes the
+caller's `url` (or `port` at the caller's IP) as a candidate, and greets it back before listing it.
+At most 100 unverified candidates wait at a time.
+
+**Every round** (every 30 s, every 5 s while the node has fewer than two peers), the daemon:
+1. adds the seeds;
+2. greets, at most 32 per round: the candidates never greeted, the peers last verified more than
+   10 minutes ago, and the peers that failed, after 15 s × 2^failures (at most an hour);
+3. looks up an id: its own id one round, a random id the next. A lookup asks the 3 closest known
+   peers for the nodes closest to the id (`GET /p2p/nodes?target=<id>`, Kademlia's FIND_NODE), then
+   the 3 closest it has not asked yet among those, for 3 rounds. Its own id finds the nodes near
+   it; random ids fill the far buckets;
+4. greets what the lookup found.
+
+At most 500 URLs are kept. Peers that fail 10 times in a row, and unverified URLs that fail 3 times,
+are deleted after a day.
+
+**The table.** A bucket holds at most 8 peers (K = 8): the ones verified the longest
+(`verified_since`), as Kademlia prefers old contacts, so a flood of new nodes cannot push out peers
+that have been answering for hours. Pull, push and gossip use 8 peers of the table: the longest-lived
+of each bucket first (near and far ones), then the next of each, the most work first within a rank.
+
+**Its own address.** With `public_url` set, a node announces it. Without one, a node that listens
+on a public interface announces only its port; the peers it greets tell it its IP, and the address
+most peers see becomes its `detected_url`. A node that listens on 127.0.0.1 announces nothing.
+
+`GET /peers` lists the peers known (for people and the old protocol), and `POST /peers {"url"}`
+still adds a candidate. Clients such as the app use `GET /p2p/nodes` to find more nodes
+(docs/ANDROID.md §4).
 
 ## 7. Pruning (D8)
 
@@ -254,8 +301,10 @@ needs at least one unpruned source to sync from genesis.
 | Setting | Meaning |
 |---|---|
 | `node_pub` | this node's key: signs the blocks it builds, receives its fee share and the query fees. The daemon refuses to start with another key. |
+| `network` | `main` or `test` (`init --network`): the default port of its seeds, shown in `/status` |
 | `public_url` | the URL other nodes reach it at (announced) |
-| `seeds` | comma-separated peer URLs to start from (`--seeds`, or the `--join` URL) |
+| `detected_url` | without a `public_url`: the address its peers see it at (§6), written by the network daemon |
+| `seeds` | comma-separated peer URLs or host names to start from (`--seeds`, the `--join` URL, or the network's) |
 | `free_reads` | `on` / `off` (D3) |
 | `keep_blocks` | pruning (§7) |
 | `dry_run_max_pending` | the most earlier pooled transactions of an account a dry run replays (16); past it the dry run is skipped |
@@ -295,6 +344,9 @@ On another machine: `./sqlchain.py init --join http://host:8400 --public-url htt
   `tx_hash` and `block_hash` do not cover the signature.
 
 **Network**
+- **Node ids cost nothing.** Anyone can make many keys, and so many node ids near a target. Buckets
+  keep the peers that have answered longest, so new nodes cannot push out old ones, but a node
+  that starts with only attackers' seeds sees only them. Ids are not tied to IP addresses or to work.
 - A pushed block names its sender only as `push:<IP>`, which is not a peer URL, so a peer that
   pushes bad blocks is not marked bad. Only pulls can mark a peer bad. The in-memory set of
   refused blocks grows until the daemon restarts.

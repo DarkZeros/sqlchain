@@ -28,6 +28,9 @@ HTTP_STATUS = {
     "SQ013": 422,  # ran out of time where the block was built: not included
     "SQ014": 422,  # block dated too far ahead of this node's clock: not stored, send it later
     "not_found": 404,
+    "no_faucet": 404,      # this node runs no faucet
+    "rate_limited": 429,   # the faucet's budget per minute, or per key or address, is spent
+    "faucet_empty": 503,   # the faucet's key has too few credits
 }
 
 

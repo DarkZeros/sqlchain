@@ -7,45 +7,79 @@ Every round it
   arrived whose parent is missing);
 - pushes its new tip to its peers (who pull what they miss);
 - sends its pool's new transactions, and the receipts of the queries it served, to its peers;
-- every `discover_every` seconds: checks the seed and known peer URLs (same chain_id?), learns
-  their peers, and announces its own public URL;
+- every `discover_every` seconds (every few seconds while it has fewer than two peers): greets the
+  seeds and new or due peers with a signed hello (discovery.py), which also tells them this
+  node's URL, and looks up its own id or a random one among the peers' peers, Kademlia-style;
 - prunes the pool, old block store entries, and old transaction bodies if `keep_blocks` is set.
 
+Peers are kept in buckets by XOR distance between node ids (discovery.py). Push, gossip and
+pull use up to MAX_PEERS of them, spread over the buckets, so that blocks and transactions
+reach the whole network in a few hops.
+
 Run with `python -m sqlchaind net` (or `node`). Settings come from the node's `node.settings`
-(written by `sqlchain.py init`): public_url, seeds (comma separated), keep_blocks.
+(written by `sqlchain.py init`): public_url, seeds (comma separated), network, keep_blocks. A node
+without a public_url is announced at the address its peers see it at, on `announce_port` (the
+API's port when it listens on a public address).
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
+from collections import Counter
 
 import httpx
 
+from . import networks
 from .checkpoint import Databases
 from .consensus import Consensus
 from .db import Chain, ChainError
+from .discovery import ALPHA, K, bucket, check_hello, distance, node_id, url_at, valid_url
 
 log = logging.getLogger("sqlchaind.net")
 
 BAD_PEER = 99          # failures recorded for a peer on another chain or serving bad blocks
 MAX_PEERS = 8          # peers a node pulls from, pushes to and gossips with
+MAX_KNOWN = 500        # peer URLs a node keeps, verified or not
+REVERIFY = 600         # seconds between hellos to a peer that answers
+HELLOS_PER_ROUND = 32
+LOOKUP_ROUNDS = 3
+ALIAS_MEMORY = 3600    # seconds a URL found to be another URL of a known node is not tried again
+
+def retry_after(failures: int) -> float:
+    """Seconds before greeting again a peer that failed `failures` times in a row."""
+    return min(3600.0, 15.0 * 2 ** min(failures, 8))
+
+
+# The routing table: verified peers on this chain that answer, the K longest-lived of each bucket.
+TABLE = """
+    SELECT url, node_pub, node_id, bucket, height, chain_work, tip_hash, last_seen,
+           row_number() OVER (PARTITION BY bucket ORDER BY verified_since, url) AS rank
+    FROM node.peers
+    WHERE failures < 3 AND chain_id IS NOT NULL AND node_pub IS NOT NULL AND verified_since IS NOT NULL"""
 
 
 class NetDaemon:
     def __init__(self, chain: Chain, dbs: Databases | None = None, http: httpx.Client | None = None,
                  interval: float = 0.5, discover_every: float = 30.0, pull_every: float = 5.0,
-                 wake: threading.Event | None = None, batch: int = 100):
+                 wake: threading.Event | None = None, batch: int = 100, announce_port: int | None = None):
         self.chain = chain
         self.http = http or httpx.Client(timeout=10)
         self.consensus = Consensus(chain, dbs, fetch=self.fetch, batch=batch)
         self.interval, self.discover_every, self.pull_every = interval, discover_every, pull_every
         self.wake = wake or threading.Event()
         self.batch = batch
+        self.announce_port = announce_port
         self._last = {"discover": float("-inf"), "pull": float("-inf"), "prune": time.monotonic()}
         self._pushed: bytes | None = None
         self._refused: set[bytes] = set()
+        self._self_urls: set[str] = set()                  # URLs that turned out to be this node
+        self._aliases: dict[str, float] = {}               # other URLs of known nodes → when found
+        self._seen_as: Counter[str] = Counter()            # addresses peers saw this node at
+        self._lookups = 0
+        self._table_id: bytes | None = None                # the id the stored buckets are relative to
 
     # settings --------------------------------------------------------------------------------
 
@@ -59,11 +93,12 @@ class NetDaemon:
             self.chain.execute("INSERT INTO node.settings (key, value) VALUES (%s, %s) "
                                "ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, value)
 
-    def peers(self) -> list[dict]:
-        """Peers on this chain that answer, most work first."""
+    def peers(self, limit: int = MAX_PEERS) -> list[dict]:
+        """Peers to push to, gossip with and pull from: the longest-lived peer of each bucket
+        first (near and far), then the next of each, and so on; most work first within a rank."""
         return self.chain.rows(
-            "SELECT url, chain_work, height, tip_hash FROM node.peers WHERE failures < 3 AND chain_id IS NOT NULL "
-            "ORDER BY chain_work DESC NULLS LAST, last_seen DESC LIMIT %s", MAX_PEERS)
+            f"SELECT url, chain_work, height, tip_hash FROM ({TABLE}) t WHERE rank <= %s "
+            "ORDER BY rank, chain_work DESC NULLS LAST, url LIMIT %s", K, limit)
 
     # one round -------------------------------------------------------------------------------
 
@@ -71,7 +106,9 @@ class NetDaemon:
         s = self.settings()
         out: dict = {}
         now = time.monotonic()
-        if now - self._last["discover"] >= self.discover_every:
+        # While it has fewer than two peers, a node looks for more every few seconds.
+        every = self.discover_every if self.live_peers() >= 2 else min(self.discover_every, 5.0)
+        if now - self._last["discover"] >= every:
             self._last["discover"] = now
             out["peers"] = self.discover(s)
         self._consensus(out)
@@ -147,9 +184,14 @@ class NetDaemon:
             "(SELECT max(chain_work) FROM node.block_store WHERE invalid IS NULL))"))
 
     def pull(self) -> int:
-        """Ask the peers where they are; fetch blocks from those with more work."""
+        """Ask the peers where they are; fetch blocks from those with more work (the peers in use,
+        and the two with the most work the node has heard of)."""
         n = 0
-        for p in self.peers():
+        best = self.chain.rows(
+            f"SELECT url, chain_work, height, tip_hash FROM ({TABLE}) t "
+            "ORDER BY chain_work DESC NULLS LAST LIMIT 2")
+        chosen = self.peers()
+        for p in chosen + [b for b in best if b["url"] not in {c["url"] for c in chosen}]:
             try:
                 st = self.http.get(f"{p['url']}/status", timeout=5).json()
                 work, height, tip = int(st["chain_work"]), int(st["height"]), str(st["tip_hash"])
@@ -264,51 +306,178 @@ class NetDaemon:
 
     # peers -----------------------------------------------------------------------------------
 
+    def live_peers(self) -> int:
+        return self.chain.value(
+            "SELECT count(*) FROM node.peers WHERE failures < 3 AND chain_id IS NOT NULL AND node_pub IS NOT NULL")
+
     def discover(self, s: dict[str, str]) -> int:
-        """Check seeds and known peers, learn their peers, announce ourselves. Returns the
-        number of peers on this chain that answered."""
-        my_chain = self.chain.value("SELECT encode(chain_id, 'hex') FROM sqlchain.chain_state")
-        mine = s.get("public_url", "").rstrip("/")
-        seeds = [u.strip().rstrip("/") for u in s.get("seeds", "").split(",") if u.strip()]
+        """Greet the seeds and the peers that are new or due, look up an id, greet what the lookup
+        found. Returns the number of peers on this chain that answer."""
+        my_chain = bytes.fromhex(self.chain.value("SELECT encode(chain_id, 'hex') FROM sqlchain.chain_state"))
+        my_pub = bytes.fromhex(s["node_pub"]) if s.get("node_pub") else None
+        my_id = node_id(my_pub) if my_pub else None
+        if my_id is not None and my_id != self._table_id:
+            self.rebucket(my_id)
+        mine = self.my_url(s)
+        if mine:
+            self._self_urls.add(mine)
+        net = networks.NETWORKS.get(s.get("network", ""))
+        port = net.port if net else (self.announce_port or networks.MAIN.port)
+        seeds = [networks.seed_url(u, port) for u in s.get("seeds", "").split(",") if u.strip()]
         for u in seeds:
-            if u != mine:
-                self.chain.execute("INSERT INTO node.peers (url) VALUES (%s) ON CONFLICT DO NOTHING", u)
-        self.chain.execute("DELETE FROM node.peers WHERE failures >= 10 AND added_at < now() - interval '1 day'")
-        urls = [r["url"] for r in self.chain.rows(
-            "SELECT url FROM node.peers WHERE failures < 10 ORDER BY last_seen DESC NULLS FIRST LIMIT 50")]
-        good = 0
-        for url in urls:
-            if url == mine:
-                self.chain.execute("DELETE FROM node.peers WHERE url = %s", url)
-                continue
-            try:
-                st = self.http.get(f"{url}/status", timeout=5).json()
-            except (httpx.HTTPError, ValueError):
-                self.peer_failed(url)
-                continue
-            if not isinstance(st, dict) or st.get("chain_id") != my_chain:
-                self.chain.execute("UPDATE node.peers SET failures = %s, chain_id = NULL WHERE url = %s",
-                                   BAD_PEER, url)
-                continue
-            good += 1
-            self.chain.execute(
-                "UPDATE node.peers SET node_pub = decode(nullif(%s, ''), 'hex'), chain_id = decode(%s, 'hex'), "
-                "height = %s, chain_work = %s, tip_hash = decode(%s, 'hex'), last_seen = now(), failures = 0 "
-                "WHERE url = %s",
-                st.get("node_pub") or "", my_chain, st.get("height"), st.get("chain_work"),
-                st.get("tip_hash") or "", url)
-            try:
-                for p in self.http.get(f"{url}/peers", timeout=5).json()[:50]:
-                    if isinstance(p, dict) and isinstance(p.get("url"), str) and p["url"] != mine:
-                        if self.chain.value("SELECT count(*) FROM node.peers") < 500:
-                            self.chain.execute("INSERT INTO node.peers (url) VALUES (%s) ON CONFLICT DO NOTHING",
-                                               p["url"].rstrip("/"))
-                if mine:
-                    self.http.post(f"{url}/peers", json={"url": mine}, timeout=5)
-            except (httpx.HTTPError, ValueError):
-                pass
-        return good
+            self.add_candidate(u, "seed")
+        self.chain.execute(
+            "DELETE FROM node.peers WHERE (failures >= 10 OR node_pub IS NULL AND failures >= 3) "
+            "AND added_at < now() - interval '1 day'")
+        self.greet_due(my_chain, my_pub, s, set(seeds))
+        if my_id is not None and self.live_peers():
+            # Kademlia: one's own id finds the nearest nodes; random ids the rest of the network.
+            target = my_id if self._lookups % 2 == 0 else os.urandom(32)
+            self._lookups += 1
+            if self.lookup(target, mine):
+                self.greet_due(my_chain, my_pub, s, set(seeds), new_only=True)
+        return self.live_peers()
+
+    def my_url(self, s: dict[str, str]) -> str:
+        return (s.get("public_url") or s.get("detected_url") or "").rstrip("/")
+
+    def rebucket(self, my_id: bytes) -> None:
+        """Buckets are relative to this node's id: compute them again (a new node key)."""
+        for r in self.chain.rows("SELECT url, node_id FROM node.peers WHERE node_id IS NOT NULL"):
+            self.chain.execute("UPDATE node.peers SET bucket = %s WHERE url = %s",
+                               bucket(my_id, bytes(r["node_id"])), r["url"])
+        self._table_id = my_id
+
+    def add_candidate(self, url: str, source: str) -> bool:
+        """A URL to greet. False if it is invalid, this node, a known alias, or there is no room."""
+        url = url.strip().rstrip("/")
+        if not valid_url(url) or url in self._self_urls:
+            return False
+        if time.monotonic() - self._aliases.get(url, float("-inf")) < ALIAS_MEMORY:
+            return False
+        if self.chain.value("SELECT count(*) FROM node.peers") >= MAX_KNOWN:
+            return False
+        return self.chain.value(
+            "WITH i AS (INSERT INTO node.peers (url, source) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING 1) "
+            "SELECT count(*) FROM i", url, source) > 0
+
+    def greet_due(self, chain_id: bytes, my_pub: bytes | None, s: dict[str, str], seeds: set[str],
+                  new_only: bool = False) -> None:
+        """Hello to the peers never greeted, those due again (REVERIFY), and those that failed,
+        less often the more they failed."""
+        rows = self.chain.rows(
+            "SELECT url, failures, tried_at, now() AS now FROM node.peers WHERE failures < 10 "
+            + ("AND verified_at IS NULL " if new_only else
+               "AND (verified_at IS NULL OR verified_at < now() - make_interval(secs => %s)) ") +
+            "ORDER BY verified_at NULLS FIRST, added_at LIMIT 200", *(() if new_only else (REVERIFY,)))
+        rows = [r for r in rows if r["tried_at"] is None or r["failures"] == 0
+                or (r["now"] - r["tried_at"]).total_seconds() >= retry_after(r["failures"])][:HELLOS_PER_ROUND]
+        for r in rows:
+            self.hello(r["url"], chain_id, my_pub, s, seeds)
+
+    def hello(self, url: str, chain_id: bytes, my_pub: bytes | None, s: dict[str, str],
+              seeds: set[str]) -> bool:
+        """Greet one URL: on success it is a verified peer in its bucket."""
+        challenge = os.urandom(32)
+        body: dict = {"challenge": challenge.hex()}
+        mine = self.my_url(s)
+        if s.get("public_url"):
+            body["url"] = s["public_url"].rstrip("/")
+        elif self.announce_port:
+            body["port"] = self.announce_port
+        elif mine:
+            body["url"] = mine
+        self.chain.execute("UPDATE node.peers SET tried_at = now() WHERE url = %s", url)
+        try:
+            r = self.http.post(f"{url}/p2p/hello", json=body, timeout=5)
+            r.raise_for_status()
+            answer = r.json()
+        except (httpx.HTTPError, ValueError):
+            self.peer_failed(url)
+            return False
+        try:
+            pub = check_hello(answer, chain_id, challenge)
+        except ValueError as e:
+            log.info("peer %s refused: %s", url, e)
+            self.chain.execute("UPDATE node.peers SET failures = %s, chain_id = NULL, verified_since = NULL "
+                               "WHERE url = %s", BAD_PEER, url)
+            return False
+        if pub == my_pub:                               # this node, under another name
+            self._self_urls.add(url)
+            self.chain.execute("DELETE FROM node.peers WHERE url = %s", url)
+            return False
+        self.learn_my_address(answer.get("your_ip"), s)
+        other = self.chain.value("SELECT url FROM node.peers WHERE node_pub = %s AND url <> %s", pub, url)
+        if other is not None:
+            # The same node under two URLs: keep a seed's (a stable name), else the one the node
+            # announces, else the one known first.
+            announced = str(answer.get("url") or "").rstrip("/")
+
+            def score(u: str) -> tuple[bool, bool]:
+                return u in seeds, u == announced
+
+            keep = url if score(url) > score(other) else other
+            drop = other if keep == url else url
+            self._aliases[drop] = time.monotonic()
+            self.chain.execute("DELETE FROM node.peers WHERE url = %s", drop)
+            if keep != url:
+                return False
+        nid = node_id(pub)
+        self.chain.execute(
+            "UPDATE node.peers SET node_pub = %s, node_id = %s, bucket = %s, chain_id = %s, height = %s, "
+            "chain_work = %s, tip_hash = decode(%s, 'hex'), last_seen = now(), verified_at = now(), "
+            "verified_since = coalesce(verified_since, now()), failures = 0 WHERE url = %s",
+            pub, nid, bucket(self._table_id, nid) if self._table_id else None, chain_id,
+            answer.get("height"), answer.get("chain_work"), answer.get("tip_hash") or "", url)
+        return True
+
+    def learn_my_address(self, ip, s: dict[str, str]) -> None:
+        """Without a public_url, the node is announced at the address most peers see it at."""
+        if s.get("public_url") or not self.announce_port or not isinstance(ip, str) or len(ip) > 64:
+            return
+        self._seen_as[ip] += 1
+        url = url_at(self._seen_as.most_common(1)[0][0], self.announce_port)
+        if url != s.get("detected_url"):
+            self.set_setting("detected_url", url)
+            s["detected_url"] = url
+            self._self_urls.add(url)
+            log.info("peers see this node at %s", url)
+
+    def lookup(self, target: bytes, mine: str) -> int:
+        """Kademlia lookup: ask the ALPHA closest known peers for the peers closest to `target`,
+        then the closest of those not asked yet, for LOOKUP_ROUNDS rounds. Every URL learned is a
+        candidate (greeted before use). Returns how many were new."""
+        near = {r["url"]: distance(target, bytes(r["node_id"])) for r in self.chain.rows(
+            f"SELECT url, node_id FROM ({TABLE}) t WHERE rank <= %s", K)}
+        asked: set[str] = set()
+        new = 0
+        for _ in range(LOOKUP_ROUNDS):
+            batch = [u for u, _ in sorted(near.items(), key=lambda x: x[1]) if u not in asked][:ALPHA]
+            if not batch:
+                break
+            for u in batch:
+                asked.add(u)
+                try:
+                    found = self.http.get(f"{u}/p2p/nodes", params={"target": target.hex(), "limit": K},
+                                          timeout=5).json()
+                except (httpx.HTTPError, ValueError):
+                    continue
+                if not isinstance(found, list):
+                    continue
+                for p in found[:K]:
+                    url = str(p.get("url", "")).rstrip("/") if isinstance(p, dict) else ""
+                    if not valid_url(url) or url == mine:
+                        continue
+                    new += self.add_candidate(url, u)
+                    try:                    # the id it claims, to order the next round only
+                        near.setdefault(url, distance(target, node_id(bytes.fromhex(p["node_pub"]))))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+        return new
 
     def peer_failed(self, url: str) -> None:
-        self.chain.execute("UPDATE node.peers SET failures = failures + 1 WHERE url = %s AND failures < %s",
-                           url, BAD_PEER)
+        """One more failure in a row; at 3 the peer leaves the table and loses its seniority."""
+        self.chain.execute(
+            "UPDATE node.peers SET failures = failures + 1, "
+            "verified_since = CASE WHEN failures + 1 >= 3 THEN NULL ELSE verified_since END "
+            "WHERE url = %s AND failures < %s", url, BAD_PEER)

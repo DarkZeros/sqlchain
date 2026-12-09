@@ -4,6 +4,7 @@
     ./sqlchain.py build                         PostgreSQL (postgres/ → postgres_build/) + extensions
     ./sqlchain.py local [--nodes 3] [--miners 1]  a whole local network: equal nodes and miners
     ./sqlchain.py init  -n N [--genesis FILE | --join URL] [--seeds URLS]
+    ./sqlchain.py init  -n N --network main|test   a node of the public main or test network
     ./sqlchain.py start -n N | --all            PostgreSQL and the node daemon (API + network);
                                                 --all also starts the miners of `local`
     ./sqlchain.py stop  -n N | --all
@@ -21,6 +22,13 @@ a superuser connection to its cluster (--admin-db), for its checkpoint database 
 switches. The port bases can be changed with SQLCHAIN_PG_PORT_BASE and SQLCHAIN_API_PORT_BASE,
 and the API's address with SQLCHAIN_API_HOST (e.g. 0.0.0.0 to serve other machines).
 Every node of a chain must run the same PostgreSQL build (docs/ARCHITECTURE.md §9).
+
+A node of the main or test network (`init --network`, sqlchaind/networks.py) serves its API on
+0.0.0.0:2009 (main) or 0.0.0.0:2010 (test), or --api-port, starts from genesis/<network>.json and
+finds its peers from the network's seed, sqlchain.darkzeros.mooo.com. Its peers tell it the
+address they see it at; --public-url names it instead. Those choices, and the faucet options
+(--faucet-key-file, --faucet-amount, --faucet-per-minute, sqlchaind/faucet.py), are kept in
+run/nodeN/node.json for `start`.
 """
 
 from __future__ import annotations
@@ -85,11 +93,26 @@ class NodeDir:
         self.data = ROOT / ("postgres_data" if n == 0 else f"postgres_data_{n}")
         self.run = RUN / f"node{n}"
         self.pg_port = PG_PORT + n
-        self.api_port = API_PORT + n
-        local = "127.0.0.1" if API_HOST in ("0.0.0.0", "::", "") else API_HOST
-        self.api_url = f"http://{local}:{self.api_port}"
         self.key_file = self.run / "node.key"
         self.pid_file = self.run / "sqlchaind.pid"
+        self.options_file = self.run / "node.json"
+        self.options = self.load_options()
+        self.api_port = int(self.options.get("api_port") or API_PORT + n)
+        self.api_host = self.options.get("api_host") or API_HOST
+        local = "127.0.0.1" if self.api_host in ("0.0.0.0", "::", "") else self.api_host
+        self.api_url = f"http://{local}:{self.api_port}"
+
+    def load_options(self) -> dict:
+        """How the node is run (`init --network`, the faucet options): run/nodeN/node.json."""
+        try:
+            return json.loads(self.options_file.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def save_options(self, options: dict) -> None:
+        self.run.mkdir(parents=True, exist_ok=True)
+        self.options_file.write_text(json.dumps(options, indent=2) + "\n")
+        self.options = options
 
     def dsn(self, user: str = "root", db: str = DB_NAME) -> str:
         return f"postgresql://{user}@127.0.0.1:{self.pg_port}/{db}"
@@ -142,10 +165,16 @@ def daemon_start(nd: NodeDir) -> None:
     if nd.daemon_pid():
         log(f"node {nd.n}: daemon already running (pid {nd.daemon_pid()})")
         return
+    host = f"[{nd.api_host}]" if ":" in nd.api_host else nd.api_host
     cmd = [sys.executable, "-m", "sqlchaind", "node", "--db", nd.dsn("sqlchain_node"),
-           "--admin-db", nd.dsn("root", "postgres"), "--listen", f"{API_HOST}:{nd.api_port}"]
+           "--admin-db", nd.dsn("root", "postgres"), "--listen", f"{host}:{nd.api_port}"]
     if nd.key_file.exists():
         cmd += ["--key-file", nd.key_file]
+    faucet = nd.options.get("faucet")
+    if faucet:
+        cmd += ["--faucet-key-file", faucet["key_file"], "--faucet-amount", faucet["amount"]]
+        if faucet.get("per_minute"):
+            cmd += ["--faucet-per-minute", faucet["per_minute"]]
     out = open(nd.run / "sqlchaind.log", "a")
     p = subprocess.Popen([str(c) for c in cmd], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
                          start_new_session=True)
@@ -234,6 +263,10 @@ def cmd_build(args) -> None:
 
 
 def load_genesis(args) -> dict:
+    if getattr(args, "network", None):
+        from sqlchaind import networks
+        with open(networks.get(args.network).genesis_file) as f:
+            return json.load(f)
     if args.join:
         import httpx
         url = args.join.rstrip("/") + "/genesis"
@@ -260,6 +293,9 @@ def cmd_init(args, n: int | None = None) -> NodeDir:
     import psycopg
 
     nd = NodeDir(args.node if n is None else n)
+    network = getattr(args, "network", None)
+    if network and (args.join or args.genesis):
+        sys.exit("--network names the genesis: no --join or --genesis with it")
     if nd.data.exists():
         if not args.force:
             sys.exit(f"{nd.data.name} already exists; `init --force` (or `wipe -n {nd.n}`) deletes it first")
@@ -270,6 +306,19 @@ def cmd_init(args, n: int | None = None) -> NodeDir:
     nd.run.mkdir(parents=True, exist_ok=True)
     nd.key_file.write_text(key.priv.hex() + "\n")
     nd.key_file.chmod(0o600)
+    options = {}
+    if network:
+        from sqlchaind import networks
+        net = networks.get(network)
+        options = {"network": net.name, "api_host": getattr(args, "api_host", None) or "0.0.0.0",
+                   "api_port": getattr(args, "api_port", None) or net.port}
+    elif getattr(args, "api_port", None):
+        options["api_port"] = args.api_port
+    faucet = faucet_options(args, nd)
+    if faucet:
+        options["faucet"] = faucet
+    nd.save_options(options)
+    nd = NodeDir(nd.n)
 
     run([BIN / "initdb", "-D", nd.data, "-U", "root", "--no-locale", "-E", "UTF8", "-A", "trust"], capture=True)
     with open(nd.data / "postgresql.conf", "a") as f:
@@ -282,9 +331,13 @@ def cmd_init(args, n: int | None = None) -> NodeDir:
         for sql in sorted((ROOT / "db").glob("*.sql")):
             c.execute(sql.read_text())
         chain_id = c.execute("SELECT sqlchain.init_genesis(%s)", [json.dumps(genesis)]).fetchone()[0]
-        settings = {"node_pub": key.pub.hex(), "public_url": args.public_url or nd.api_url,
-                    "free_reads": "on" if args.free_reads else "off"}
+        settings = {"node_pub": key.pub.hex(), "free_reads": "on" if args.free_reads else "off"}
+        if args.public_url or not network:      # a network node is announced where its peers see it
+            settings["public_url"] = args.public_url or nd.api_url
         seeds = args.seeds or (args.join.rstrip("/") if args.join else None)
+        if network:
+            settings["network"] = network
+            seeds = args.seeds or ",".join(networks.get(network).seeds)
         if seeds:
             settings["seeds"] = seeds
         if args.keep_blocks:
@@ -298,7 +351,35 @@ def cmd_init(args, n: int | None = None) -> NodeDir:
             sys.exit(f"chain_id {chain_id} differs from {args.join}'s {theirs}: different PostgreSQL build?")
     log(f"node {nd.n}: chain {chain_id[:16]}…, PostgreSQL on 127.0.0.1:{nd.pg_port}, "
         f"node key {key.pub.hex()[:16]}… in {nd.key_file.relative_to(ROOT)}", "OK")
+    if network:
+        log(f"node {nd.n}: {network} network, API on {nd.api_host}:{nd.api_port}, seeds {seeds}")
+    if faucet:
+        log(f"node {nd.n}: faucet from {faucet['key_file']}; fund it by mining to that key: "
+            f"python -m sqlchaind miner --api {nd.api_url} --key-file {faucet['key_file']}")
     return nd
+
+
+def faucet_options(args, nd: NodeDir) -> dict | None:
+    """The faucet the node runs (sqlchaind/faucet.py), from --faucet / --faucet-key-file /
+    --faucet-amount / --faucet-per-minute; None without one. --faucet makes a key for it in
+    run/nodeN/faucet.key."""
+    key_file = getattr(args, "faucet_key_file", None)
+    if getattr(args, "faucet", False) and not key_file:
+        key_file = nd.run / "faucet.key"
+        if not key_file.exists():
+            from sqlchaind.keys import Key
+            nd.run.mkdir(parents=True, exist_ok=True)
+            key_file.write_text(Key.random().priv.hex() + "\n")
+            key_file.chmod(0o600)
+    if not key_file:
+        return None
+    key_file = Path(key_file).resolve()
+    if not key_file.exists():
+        sys.exit(f"no faucet key file {key_file}")
+    out = {"key_file": str(key_file), "amount": getattr(args, "faucet_amount", None) or 10**9}
+    if getattr(args, "faucet_per_minute", None):
+        out["per_minute"] = args.faucet_per_minute
+    return out
 
 
 def wipe(nd: NodeDir, yes: bool) -> bool:
@@ -324,6 +405,13 @@ def cmd_start(args) -> None:
     for nd in selected(args):
         if not (nd.data / "PG_VERSION").exists():
             sys.exit(f"node {nd.n} is not initialised: ./sqlchain.py init -n {nd.n}")
+        options = dict(nd.options)
+        if getattr(args, "no_faucet", False):
+            options.pop("faucet", None)
+        elif faucet := faucet_options(args, nd):
+            options["faucet"] = faucet
+        if options != nd.options:
+            nd.save_options(options)
         pg_start(nd)
         if not args.no_daemon:
             daemon_start(nd)
@@ -485,6 +573,19 @@ def main() -> None:
         p.add_argument("--keep-blocks", type=int, help="prune transaction bodies older than this")
         p.add_argument("--force", action="store_true", help="delete an existing node first")
         p.add_argument("--yes", "-y", action="store_true", help="do not ask before deleting")
+        if single:
+            p.add_argument("--network", choices=["main", "test"],
+                           help="join the public main network (port 2009) or test network (port 2010)")
+            p.add_argument("--api-port", type=int, help="the API's port (default 8400+N, or the network's)")
+            p.add_argument("--api-host", help="the API's address (default 0.0.0.0 on a network)")
+            faucet_args(p)
+
+    def faucet_args(p):
+        p.add_argument("--faucet", action="store_true", help="run a faucet from a new key, run/nodeN/faucet.key")
+        p.add_argument("--faucet-key-file", help="run a faucet that sends credits from this key")
+        p.add_argument("--faucet-amount", type=int, help="credits per faucet request (default 10^9)")
+        p.add_argument("--faucet-per-minute", type=int,
+                       help="most credits the faucet sends per minute (default 10 requests' worth)")
 
     init_args(sub.add_parser("init", help="create a node"))
     p = sub.add_parser("local", help="init and start a local network")
@@ -501,6 +602,8 @@ def main() -> None:
         p.add_argument("--all", action="store_true")
         if name == "start":
             p.add_argument("--no-daemon", action="store_true", help="PostgreSQL only")
+            faucet_args(p)
+            p.add_argument("--no-faucet", action="store_true", help="stop running the node's faucet")
             p.add_argument("--miner", action=argparse.BooleanOptionalAction, default=True,
                            help="with --all: the miners of `local` too (default)")
             p.add_argument("--workers", type=int, default=1, help="processes per miner")
