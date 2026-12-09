@@ -4,6 +4,7 @@ import json
 
 import psycopg
 import pytest
+from eth_keys import keys
 
 from conftest import ALICE, MINER, ROOT, ChainError
 
@@ -173,12 +174,38 @@ def test_other_accounts_code_runs_as_its_owner(node, alice, bob):
     assert bob.rows("SELECT helper()") == [[1]]
 
 
-def test_ecdsa_verify_is_available_to_accounts(node, alice):
+SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def test_accounts_can_verify_signatures(alice):
+    """sqlchain.verify_signature: secp256k1 ECDSA over sha256, with libsecp256k1 (sqlchain_exec)."""
     msg = b"hello"
     sig = ALICE.sign(msg)
-    rows = alice.rows(f"SELECT ecdsa_verify.ecdsa_verify('\\x{ALICE.pub.hex()}', '\\x{msg.hex()}', "
-                      f"'\\x{sig.hex()}', 'sha256', 'secp256k1')")
-    assert rows == [[True]]
+    r, s = sig[:32], int.from_bytes(sig[32:], "big")
+    uncompressed = keys.PrivateKey(ALICE.priv).public_key.to_bytes()
+    cases = [
+        (ALICE.pub, msg, sig, True),
+        (uncompressed, msg, sig, True),                                 # 64 bytes: x, y
+        (ALICE.pub, msg, r + (SECP256K1_N - s).to_bytes(32, "big"), True),   # high s
+        (ALICE.pub, msg, r + s.to_bytes(33, "big"), True),             # s read as one number
+        (ALICE.pub, b"hellO", sig, False),
+        (MINER.pub, msg, sig, False),
+        (ALICE.pub, msg, sig[:31], False),
+        (ALICE.pub, msg, bytes(32) + sig[32:], False),                 # r = 0
+        (ALICE.pub, msg, r + bytes(32), False),                        # s = 0
+        (ALICE.pub, msg, r + SECP256K1_N.to_bytes(32, "big"), False),  # s = n
+        (ALICE.pub, msg, r + (1 << 256).to_bytes(33, "big"), False),   # s > 32 bytes
+        (b"\x05" + ALICE.pub[1:], msg, sig, False),
+        (ALICE.pub[:32], msg, sig, False),
+        (b"\x02" + bytes(32), msg, sig, False),                        # x = 0 is not on the curve
+    ]
+    hexa = lambda b: f"'\\x{b.hex()}'::bytea"
+    sql = ", ".join(f"sqlchain.verify_signature({hexa(p)}, {hexa(m)}, {hexa(g)})" for p, m, g, _ in cases)
+    assert alice.rows(f"SELECT {sql}") == [[ok for *_, ok in cases]]
+    assert alice.rows("SELECT sqlchain.verify_signature(NULL, 'x', 'x')") == [[False]]
+    # Through sqlchain.verify_signature only: the extension's own functions are not for accounts.
+    fails(alice, f"SELECT sqlchain_exec.verify_secp256k1({hexa(ALICE.pub)}, {hexa(msg)}, {hexa(sig)})",
+          "permission denied")
 
 
 def test_anonymous_is_read_only(node):

@@ -16,15 +16,13 @@ GRANT USAGE ON SCHEMA sqlchain TO PUBLIC;
 GRANT USAGE ON SCHEMA node TO sqlchain_node;
 REVOKE ALL ON SCHEMA sqlchain_exec FROM PUBLIC;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sqlchain, sqlchain_exec FROM PUBLIC;
--- Account SQL may verify signatures itself (e.g. signed messages between users).
-GRANT USAGE ON SCHEMA ecdsa_verify TO PUBLIC;
 
 -- For account SQL and everyone: pure helpers and the transaction context.
 GRANT EXECUTE ON FUNCTION
   sqlchain.block_height(), sqlchain.tx_account(),
   sqlchain.hex(text), sqlchain.to_hex(bytea), sqlchain.zero_pub(), sqlchain.zero_hash(),
   sqlchain.utf8(text), sqlchain.hash_number(bytea), sqlchain.meets_difficulty(bytea, bigint),
-  sqlchain.valid_pub(bytea),
+  sqlchain.valid_pub(bytea), sqlchain.verify_signature(bytea, bytea, bytea),
   sqlchain.kind_code(sqlchain.tx_kind),
   sqlchain.tx_message(bytea, sqlchain.tx_kind, bigint, bigint, bigint, bigint, bytea, bytea, bigint, text),
   sqlchain.entry_hash(bigint, bigint, bytea, sqlchain.tx_status, bigint),

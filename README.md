@@ -57,7 +57,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (one node) and [docs/NETWO
 ## Processes
 
 ```text
- wallet / app ──HTTP──▶ API daemon ──SQL──▶ PostgreSQL (+ pg_ecdsa_verify, sqlchain_exec)
+ wallet / app ──HTTP──▶ API daemon ──SQL──▶ PostgreSQL (+ sqlchain_exec)
  miner ───────HTTP──▶   (sqlchaind api)       chain rules, ledger, log, blocks: all in SQL
                               ▲
  other nodes ◀──HTTP──▶ network daemon (sqlchaind net): fork choice, checkpoint, pull and push
@@ -76,7 +76,7 @@ but a node's URL.
 sudo apt install build-essential bison flex pkg-config libssl-dev zlib1g-dev libreadline-dev \
                  python3-dev python3-venv libclang-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh     # Rust
-cargo install --locked cargo-pgrx --version 0.16.1                  # both extensions use pgrx 0.16
+cargo install --locked cargo-pgrx --version 0.16.1                  # the extension uses pgrx 0.16
 ```
 
 ### Build
@@ -84,11 +84,11 @@ cargo install --locked cargo-pgrx --version 0.16.1                  # both exten
 ```bash
 git clone --recursive git@github.com:DarkZeros/sqlchain.git && cd sqlchain
 python3 -m venv venv && . venv/bin/activate && pip install -r requirements.txt
-./sqlchain.py build        # PostgreSQL 18 into postgres_build/, then both extensions (takes a while)
+./sqlchain.py build        # PostgreSQL 18 into postgres_build/, then the extension (takes a while)
 ```
 
-An older clone needs `git submodule sync && git submodule update --init` first, because
-`pg_ecdsa_verify` now points to the fork that has the pinned commit.
+In an older clone, the folder `pg_ecdsa_verify/` can be deleted: `sqlchain_exec` verifies the
+signatures now.
 
 ### Run
 
@@ -329,7 +329,8 @@ db/                    chain schema, applied in name order to an empty database
   30_tx.sql            transactions: checks, execution, pool, paid queries, free reads
   40_blocks.sql        difficulty, coinbase, sealing, building, import, pruning, genesis
   90_permissions.sql   grants, revoked volatile functions and catalogs, DDL guards
-ext/sqlchain_exec/     pgrx extension: sandboxed, deterministic execution of account SQL
+ext/sqlchain_exec/     pgrx extension: sandboxed, deterministic execution of account SQL;
+                       secp256k1 signatures (libsecp256k1)
 sqlchaind/             Python: keys, tx encoding, API daemon, network daemon, fork choice
                        (consensus.py), checkpoint databases (checkpoint.py), miner, client, CLI,
                        message encryption (messaging.py)
@@ -343,8 +344,7 @@ genesis/               chain definitions (local.json: the development chain; mai
 sqlchain.py            node manager: build, local, init, start, stop, status, psql, wipe, genesis, test
 crypto.py, miner.py    the original key helper and standalone miner (sqlchaind replaces both;
                        miner.py still hashes the older header)
-postgres/              submodule: PostgreSQL REL_18_0
-pg_ecdsa_verify/       submodule: secp256k1 ECDSA verification extension (fork: 33-byte keys, libsecp256k1)
+postgres/              submodule: PostgreSQL REL_18_7
 docs/                  ARCHITECTURE.md, NETWORK.md, MESSAGING.md, ANDROID.md
 ```
 
@@ -378,6 +378,5 @@ The most important ones (the full list is in [TASKS.md](TASKS.md#known-limitatio
 
 ## License
 
-The `postgres` submodule is under the PostgreSQL License, and `pg_ecdsa_verify` under its own license
-(MIT). SQLChain's own code is provided as-is for experimental and educational use. It is not intended
-to hold real value.
+The `postgres` submodule is under the PostgreSQL License. SQLChain's own code is provided as-is for
+experimental and educational use. It is not intended to hold real value.

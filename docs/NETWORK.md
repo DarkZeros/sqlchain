@@ -339,7 +339,7 @@ On another machine: `./sqlchain.py init --join http://host:8400 --public-url htt
   `block_store` included, so a reorganisation costs O(database size). A fork below the checkpoint
   replays from genesis. Copy-on-write filesystems (ZFS, btrfs), or an undo log, would make this
   cheaper.
-- Signatures with a high s are valid, in SQL (`pg_ecdsa_verify`) as in the Python header check,
+- Signatures with a high s are valid, in SQL (`sqlchain.verify_signature`) as in the Python header check,
   so (r, n − s) is a second signature of the same transaction or block. It changes no hash:
   `tx_hash` and `block_hash` do not cover the signature.
 

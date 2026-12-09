@@ -5,7 +5,7 @@ database), listening on a free localhost port. The schema is applied once per se
 each node, which keeps node creation well under a second.
 
 PostgreSQL binaries come from $SQLCHAIN_PG_BIN or ../postgres_build/bin, and need the
-pg_ecdsa_verify and sqlchain_exec extensions installed (`./sqlchain.py build`).
+sqlchain_exec extension installed (`./sqlchain.py build`).
 """
 
 from __future__ import annotations

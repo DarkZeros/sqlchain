@@ -7,7 +7,7 @@ services:
     volumes: !override
       - sqlchain-e2e-data:/data
       - sqlchain-e2e-src:/src:ro
-      - ${E2E_ROOT:?}:/host:ro             # the submodules' git directories
+      - ${E2E_ROOT:?}:/host:ro             # the postgres submodule's git directory
     cpuset: ${E2E_CPUSET:-0}
     cpus: ${E2E_CPUS:-0.5}
     environment:

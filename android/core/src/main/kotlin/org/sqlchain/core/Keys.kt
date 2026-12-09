@@ -63,7 +63,7 @@ class Key(priv: ByteArray) {
     val pub: ByteArray by lazy { Secp256k1.publicKey(BigInteger(1, priv)) }
 
     /** ECDSA over sha256(message), deterministic (RFC 6979) and low-s, as 64 bytes r || s.
-     *  The same bytes as sqlchaind/keys.py, and what pg_ecdsa_verify checks. */
+     *  The same bytes as sqlchaind/keys.py, and what sqlchain.verify_signature checks. */
     fun sign(message: ByteArray): ByteArray {
         val signer = ECDSASigner(HMacDSAKCalculator(SHA256Digest()))
         signer.init(true, ECPrivateKeyParameters(BigInteger(1, priv), Secp256k1.domain))

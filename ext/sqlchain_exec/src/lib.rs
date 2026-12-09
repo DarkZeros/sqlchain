@@ -36,6 +36,8 @@
 //! On error the error propagates. The caller is expected to run `run()` inside a subtransaction
 //! (a PL/pgSQL `BEGIN … EXCEPTION` block): aborting it restores the user id, the security context
 //! and the settings, exactly as PostgreSQL does for any other error.
+//!
+//! The extension also verifies the chain's signatures: secp256k1 ECDSA (`k1.rs`).
 
 use pgrx::prelude::*;
 use pgrx::pg_sys::ffi; // `#[pg_guard]` on extern blocks expands to `crate::ffi::pg_guard_ffi_boundary`
@@ -45,6 +47,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 mod ddl;
+mod k1;
 mod row_bytes;
 mod set_hash;
 

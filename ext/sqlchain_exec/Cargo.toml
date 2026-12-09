@@ -22,6 +22,8 @@ pg_test = []
 pgrx = "=0.16.1"
 serde_json = "1"
 sha2 = "0.10"
+# libsecp256k1, Bitcoin Core's library, for the chain's signatures (src/k1.rs).
+secp256k1 = { version = "0.31", default-features = false, features = ["std", "global-context"] }
 
 [profile.dev]
 panic = "unwind"

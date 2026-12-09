@@ -6,7 +6,7 @@
 #     docker/e2e.sh --clean    and delete that volume afterwards
 #
 # The container runs this checkout's HEAD with the working tree's docker/ on top, and takes the
-# submodules from their local copies (their commits need not be pushed). The first run installs
+# postgres submodule from its local copy (its commit need not be pushed). The first run installs
 # Rust and builds cargo-pgrx, PostgreSQL and the extensions on every core, some 15 minutes on 8;
 # later runs keep them in the volume sqlchain-e2e-data, unless their sources changed. Each run
 # makes a new node.
@@ -66,7 +66,7 @@ restarted_past() { (($(restarts) > $1)); }
 
 # 1. The code, and the volumes -------------------------------------------------------------------
 gitconfig='[safe]\n\tdirectory = *\n[protocol "file"]\n\tallow = always\n'
-for sub in postgres pg_ecdsa_verify; do
+for sub in postgres; do
     url=$(git -C "$root" config -f .gitmodules "submodule.$sub.url")
     dir=$(git -C "$root/$sub" rev-parse --absolute-git-dir)
     [[ $dir == "$root"/* ]] || die "the git directory of $sub is not in $root"

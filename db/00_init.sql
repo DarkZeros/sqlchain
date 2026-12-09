@@ -9,8 +9,7 @@
 -- PostgreSQL build: collation, encoding and time zone data change query results, and every node
 -- must compute the same results (see docs/ARCHITECTURE.md, "Determinism").
 
-CREATE EXTENSION IF NOT EXISTS pg_ecdsa_verify;     -- schema ecdsa_verify: secp256k1 signatures
-CREATE EXTENSION IF NOT EXISTS sqlchain_exec;       -- schema sqlchain_exec: sandboxed execution
+CREATE EXTENSION IF NOT EXISTS sqlchain_exec;   -- schema sqlchain_exec: sandboxed execution, signatures
 
 CREATE SCHEMA sqlchain;   -- consensus state (ledger, log, blocks) and the node's entry points
 CREATE SCHEMA node;       -- node-local state (settings, transaction pool, peers): not consensus

@@ -29,7 +29,7 @@ How one SQLChain node works, as implemented in v1. Several nodes are covered in
  peers ◀──────HTTP──▶ network daemon ─────────▶ ├ node.*       local: settings, mempool, peers,
                       (sqlchaind/net.py)        │              block_store, templates
                                                 ├ schema_<id>  account data
-                                                └ extensions: pg_ecdsa_verify, sqlchain_exec
+                                                └ extension: sqlchain_exec
 ```
 
 The cluster holds a second copy of the chain database, `sqlchain_final`: the checkpoint that the
@@ -109,7 +109,7 @@ block 0. `coinbase` entries pay the block reward and the builder's share of the 
 msg = 'SQLCHAIN/tx/v1' ‖ chain_id (32) ‖ kind (1: exec 1, query 2, transfer 3)
     ‖ int8(acc_id) ‖ int8(nonce) ‖ int8(fee) ‖ int8(ref_height)
     ‖ fee_to (33) ‖ to_pub (33) ‖ int8(amount) ‖ sha256(utf8(payload))
-signature = secp256k1 ECDSA over sha256(msg), 64 bytes r‖s     (pg_ecdsa_verify: libsecp256k1, low or high s)
+signature = secp256k1 ECDSA over sha256(msg), 64 bytes r‖s     (sqlchain_exec: libsecp256k1, low or high s)
 tx_hash   = sha256(msg)
 ```
 

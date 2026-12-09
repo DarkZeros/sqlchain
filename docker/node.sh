@@ -95,7 +95,7 @@ rm -rf "$probe"
     "keep its data there (mount a folder whose permissions chmod can set)"
 git submodule sync -q --recursive
 bg git submodule update --init --depth 1 --recursive || {
-    [[ -f postgres/configure && -f pg_ecdsa_verify/Cargo.toml ]] || fail "cannot fetch the submodules"
+    [[ -f postgres/configure ]] || fail "cannot fetch the submodules"
     log "cannot update the submodules: keeping them as they are"
 }
 stamp="$(python3 --version) $(sha256sum requirements.txt)"
@@ -117,9 +117,9 @@ if [[ "$(cargo pgrx --version 2>/dev/null)" != "cargo-pgrx $pgrx" ]]; then
     log "building cargo-pgrx $pgrx (once; slow on a small CPU)"
     bg nice -n 19 cargo install -q --locked cargo-pgrx --version "$pgrx" || fail "cannot build cargo-pgrx $pgrx"
 fi
-# Build again only when what goes into the build changed: the PostgreSQL and pg_ecdsa_verify
-# commits, ext/, the build steps (sqlchain.py) or the machine.
-stamp="$(git rev-parse HEAD:postgres HEAD:pg_ecdsa_verify HEAD:ext HEAD:sqlchain.py) $(uname -m) $pgrx"
+# Build again only when what goes into the build changed: the PostgreSQL commit, ext/, the build
+# steps (sqlchain.py) or the machine.
+stamp="$(git rev-parse HEAD:postgres HEAD:ext HEAD:sqlchain.py) $(uname -m) $pgrx"
 if [[ ! -x postgres_build/bin/pg_ctl || "$(cat postgres_build/.built 2>/dev/null)" != "$stamp" ]]; then
     log "building PostgreSQL and the extensions with $BUILD_JOBS job(s): the first time takes long"
     bg nice -n 19 "$PY" sqlchain.py build -j "$BUILD_JOBS" || fail "the build failed"

@@ -151,13 +151,12 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
   SELECT p_difficulty::numeric
 $$;
 
+-- Is p_sig (r || s, 64 bytes) a secp256k1 ECDSA signature of sha256(p_msg) by p_pub (33 bytes
+-- compressed or 64 uncompressed)? False for a malformed key or signature, and for NULL. Account
+-- SQL may call it too (e.g. signed messages between users).
 CREATE FUNCTION sqlchain.verify_signature(p_pub bytea, p_msg bytea, p_sig bytea) RETURNS boolean
-LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
-BEGIN
-  RETURN coalesce(ecdsa_verify.ecdsa_verify(p_pub, p_msg, p_sig, 'sha256', 'secp256k1'), false);
-EXCEPTION WHEN others THEN
-  RETURN false;   -- malformed key or signature
-END
+LANGUAGE sql IMMUTABLE PARALLEL SAFE SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT coalesce(sqlchain_exec.verify_secp256k1(p_pub, p_msg, p_sig), false)
 $$;
 
 -- Functions for account SQL --------------------------------------------------------------------
