@@ -208,7 +208,8 @@ python -m sqlchaind wallet --api http://host:2010 --key-file me.key faucet      
 Each request sends `--faucet-amount` credits (10^9 by default). The faucet sends at most
 `--faucet-per-minute` credits a minute over all requests (10 requests' worth by default), one request
 per key per hour, 20 per client IP address per hour, and nothing to a key that can already spend
-the amount. Its key needs credits: mine to it, as above, or transfer some. The options are kept in
+the amount. It refuses keys that are not points of the curve: the chain takes them as addresses,
+but nobody can spend what is sent to them (docs/ARCHITECTURE.md §3). Its key needs credits: mine to it, as above, or transfer some. The options are kept in
 `run/nodeN/node.json`; `python -m sqlchaind node` takes `--faucet-key-file`, `--faucet-amount` and
 `--faucet-per-minute`.
 

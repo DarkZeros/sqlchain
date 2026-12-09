@@ -426,12 +426,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // contacts -----------------------------------------------------------------------------------
 
-    /** Add a contact by public key (66 hex digits) or account number. */
     /** Look the account up and save it as a contact; with [openChat], open the conversation with it. */
     fun addContact(name: String, ref: String, openChat: Boolean = false) = act("Looking up the account") { w ->
         val r = ref.trim().removePrefix("#")
-        require(r.toLongOrNull() != null || (isHex(r, 33) && Secp256k1.isPublicKey(r.hexToBytes()))) {
-            "Enter an account number or a public key (66 hex digits)."
+        require(r.toLongOrNull() != null || isHex(r, 33)) { "Enter an account number or a public key (66 hex digits)." }
+        // Credits can go to any address (Secp256k1.isAddress), but messages are encrypted for the key.
+        require(r.toLongOrNull() != null || Secp256k1.isPublicKey(r.hexToBytes())) {
+            "Messages cannot be encrypted for this key: it is not a point of the curve."
         }
         val acc = w.api.account(r) ?: throw IllegalArgumentException("There is no such account on this chain yet.")
         val c = Contact(acc.getLong("id"), acc.getString("pub"), name.trim().ifEmpty { "Account #${acc.getLong("id")}" })
@@ -566,7 +567,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     ?: throw IllegalArgumentException("There is no account ${t}.")
             else -> throw IllegalArgumentException("Enter a public key (66 hex digits) or an account number.")
         }
-        require(Secp256k1.isPublicKey(pub)) { "That is not a valid public key." }
+        require(Secp256k1.isAddress(pub)) { "A public key starts with 02 or 03." }
         require(amount > 0) { "The amount must be positive." }
         w.transfer(pub, amount, wait = true).rows()
         "Sent $amount credits."

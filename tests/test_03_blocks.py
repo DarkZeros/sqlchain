@@ -1,6 +1,7 @@
 """T63: blocks: templates, mining, import checks, rewards, linkage, difficulty, rent, pruning."""
 
 import time
+from types import SimpleNamespace
 
 import psycopg
 import psycopg.types.json
@@ -8,7 +9,7 @@ import pytest
 
 from conftest import (ALICE, CAROL, GENESIS_TS, MINER, SERVER, SERVER2, SERVER3, TEST_CONFIG, ChainError,
                       Wallet, genesis, reseal)
-from sqlchaind.keys import verify
+from sqlchaind.keys import valid_pub, verify
 from sqlchaind.tx import (block_hash, block_work, entry_hash, header_hash, meets_difficulty, pow_hash,
                           seal_message, tx_root)
 
@@ -543,6 +544,26 @@ def test_expired_accounts_are_deleted(make_node):
     # The same key can be funded again: it gets a new account id, so old signatures do not replay.
     a.transfer(CAROL, 10**6)
     assert n.account(CAROL)["id"] != carol_id
+
+
+def test_a_key_off_the_curve_is_still_an_address(make_node):
+    """Only the faucet checks that a key is a point of the curve (keys.valid_pub). The chain takes
+    any 33 bytes that start with 02 or 03: credits sent to a key that is not a point can never be
+    spent, and rent deletes its account like any other."""
+    n = make_node()
+    n.init(genesis(rent_per_kib_block=102_400))   # 25,600 credits per block for an empty account
+    a = Wallet(n, ALICE)
+    off_curve = next(p for p in (b"\x02" + x.to_bytes(32, "big") for x in range(1, 100)) if not valid_pub(p))
+    nobody = SimpleNamespace(pub=off_curve)
+    r = a.send(a.tx("transfer", to_pub=off_curve, amount=60_000))
+    assert r["status"] == "ok", r
+    assert n.account(nobody)["credits"] == 60_000
+    for _ in range(3):
+        n.mine()
+    assert n.account(nobody) is None
+    # A malformed key is still refused.
+    with pytest.raises(ChainError, match="valid to_pub"):
+        a.submit(a.tx("transfer", to_pub=b"\x04" + off_curve[1:], amount=1))
 
 
 # pruning --------------------------------------------------------------------------------------

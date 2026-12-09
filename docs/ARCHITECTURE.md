@@ -68,6 +68,12 @@ every node.
 An account deletes itself by running out of credits for rent (§8). `DROP OWNED BY role_<id> CASCADE`
 then removes everything it owns, including objects of other accounts that depend on them.
 
+**Any well-formed key is an address.** `sqlchain.valid_pub` takes 33 bytes that start with 02 or 03,
+and does not check that the rest is the x of a point of the curve (about half of all values are
+not). Credits sent to such a key make an account that can never sign, so they cannot be spent;
+rent deletes the account when they run out. Faucets refuse such keys (`sqlchaind/keys.valid_pub`);
+nothing else needs to.
+
 **Contracts come for free.** A `SECURITY DEFINER` function that `role_2` creates and grants to others
 runs with `role_2`'s rights. Inside it, `current_user` is `role_2`, so `sqlchain.tx_account()` exists to
 say which account signed the running transaction. A mailbox can therefore record the real sender.

@@ -22,7 +22,13 @@ object Secp256k1 {
         require(!it.isInfinity && it.isValid) { "not a secp256k1 public key" }
     }
 
+    /** A compressed key of a point of the curve: what messages can be encrypted for. */
     fun isPublicKey(pub: ByteArray): Boolean = pub.size == 33 && runCatching { point(pub) }.isSuccess
+
+    /** What the chain takes as an address (sqlchain.valid_pub): 33 bytes that start with 02 or 03.
+     *  It need not be a point of the curve: credits sent to such a key can never be spent, and
+     *  rent deletes its account when they run out. Only faucets refuse it. */
+    fun isAddress(pub: ByteArray): Boolean = pub.size == 33 && (pub[0] == 2.toByte() || pub[0] == 3.toByte())
 
     fun publicKey(priv: BigInteger): ByteArray = domain.g.multiply(priv).normalize().getEncoded(true)
 

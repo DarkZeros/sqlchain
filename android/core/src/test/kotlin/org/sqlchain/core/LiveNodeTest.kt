@@ -77,6 +77,22 @@ class LiveNodeTest {
         assertNotNull(Inbox(fresh).info(acc.getLong("id")))
     }
 
+    /** Credits go to any address the chain takes, even a key off the curve; faucets refuse it. */
+    @Test
+    fun creditsToAKeyOffTheCurve() {
+        assumeTrue("set SQLCHAIN_API to run against a node", !url.isNullOrEmpty())
+        val api = Api(url!!)
+        val offCurve = generateSequence(1L) { it + 1 }.map { byteArrayOf(2) + java.math.BigInteger.valueOf(it).to32() }
+            .first { !Secp256k1.isPublicKey(it) && api.account(it.toHex()) == null }
+        val bob = Wallet(api, Key.fromMnemonic(dev, 2))
+        assertEquals("ok", bob.transfer(offCurve, 5_000, wait = true).getString("status"))
+        assertEquals(5_000L, assertNotNull(api.account(offCurve.toHex())).getLong("credits"))
+        if (api.status().has("faucet")) {
+            val e = assertFailsWith<ApiException> { api.faucet(offCurve.toHex()) }
+            assertEquals(400, e.status)
+        }
+    }
+
     /** What "Create account using faucet" does. Skipped unless the node runs a faucet
      *  (`./sqlchain.py start --faucet`, then mine to its key). */
     @Test

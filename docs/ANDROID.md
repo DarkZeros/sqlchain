@@ -102,6 +102,9 @@ The test does what the app does, through a node that has no miner of its own:
   and never exports. `allowBackup` is off.
 - **Address:** the 33-byte compressed public key in hex, also shown as a QR code. The account
   number (`ledger.id`) exists once the account has received credits.
+- **Sending credits** takes any address the chain takes: 33 bytes that start with 02 or 03, even
+  if they are not a point of the curve (`Secp256k1.isAddress`, docs/ARCHITECTURE.md §3). A
+  contact must be a point of the curve, because messages are encrypted for it.
 
 ## 4. Networks
 
