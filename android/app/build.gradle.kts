@@ -18,13 +18,24 @@ android {
         // This is the address the "Custom" network offers first: the emulator reaches the development
         // machine at 10.0.2.2, where node 1 of `./sqlchain.py local` listens.
         buildConfigField("String", "DEFAULT_NODE", "\"http://10.0.2.2:8401\"")
+        // End-to-end tests on a device, against a live network: android/e2e.sh (docs/ANDROID.md §2).
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
         }
+        // The end-to-end tests clear the app's key and data, and the app is uninstalled after them:
+        // they run against this copy, its own app (org.sqlchain.messenger.e2e), never against an
+        // installed messenger.
+        create("e2e") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".e2e"
+            matchingFallbacks += "debug"
+        }
     }
+    testBuildType = "e2e"
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -61,4 +72,12 @@ dependencies {
 
     // JVM tests of the app's own logic (./gradlew :app:testDebugUnitTest); the core has its own.
     testImplementation(kotlin("test"))
+
+    // End-to-end tests on a device or emulator (android/e2e.sh). Espresso 3.6 fails on API 37.
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation(kotlin("test"))
 }

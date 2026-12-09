@@ -85,10 +85,50 @@ SQLCHAIN_API=http://127.0.0.1:8402 ./gradlew :core:test   # LiveNodeTest: keys 1
 ```
 
 The test does what the app does, through a node that has no miner of its own:
-- activates a new key with a transfer;
+- activates a new key with a transfer, and with the faucet if the node runs one;
 - creates an inbox and sends a message;
 - finds the message through the free log hint;
-- fetches, decrypts, checks and deletes it.
+- fetches, decrypts, checks and deletes it;
+- sends credits to a key that is not a point of the curve;
+- finds the network's other nodes.
+
+**End-to-end tests on a device.** `android/e2e.sh` does it all on one emulator or phone:
+1. starts a throwaway network (`tests/live_network.py`): three nodes on temporary clusters, a
+   faucet, and a miner;
+2. runs `LiveNodeTest` against it;
+3. runs the app's `EndToEndTest` on the device, which reaches every node through `adb reverse`.
+
+```bash
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+android/e2e.sh                # the Python tests' setup: SQLCHAIN_PG_BIN, and $PYTHON with the requirements
+android/e2e.sh --app-only     # only the app's tests
+ANDROID_SERIAL=emulator-5554 android/e2e.sh    # with more than one device connected
+```
+
+The tests run in their own build of the app, `org.sqlchain.messenger.e2e` (build type `e2e`),
+which the script installs and removes. A messenger installed on the device, and its key, are not
+touched: each test starts by clearing the app's data, and refuses to run in any other build.
+
+`EndToEndTest` uses the screens as a user does. Each test starts as a fresh install, and the
+other side of a conversation is the core library, run inside the test:
+- *Custom* address, *Create account using faucet*, the recovery words, the inbox, *New chat*,
+  a message that the other account fetches and decrypts, and its reply, shown in the chat and in
+  the chat list;
+- restoring an account from its recovery words; sending credits to a key off the curve (accepted)
+  and to a malformed one (refused);
+- a second address entered while the app still searches the first.
+
+Against another network whose node runs a faucet and has a miner (the test network, for
+example):
+
+```bash
+android/e2e.sh --node http://<host>:2010
+```
+
+A run asks the faucet for three accounts, and the faucet serves 20 requests an hour to one
+address. On a Pixel 9 emulator (API 37) the app's tests take about a minute and a half. There,
+Espresso 3.6 fails: it calls `InputManager.getInstance()`, which that Android version no longer
+has. The app uses Espresso 3.7, which works.
 
 ## 3. Keys
 

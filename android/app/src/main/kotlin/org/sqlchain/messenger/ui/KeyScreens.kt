@@ -56,6 +56,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +80,9 @@ fun Logo(size: androidx.compose.ui.unit.Dp, bubble: Color, blocks: Color) {
         drawRect(blocks, Offset(58 * u, 40 * u), Size(6 * u, 2.5f * u))
     }
 }
+
+/** The welcome screen's "Custom…" network chip (its label becomes the address). */
+internal const val CUSTOM_NETWORK_TAG = "custom-network"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -146,6 +150,7 @@ fun WelcomeScreen(vm: AppViewModel) {
                     selected = vm.networkId == "custom", onClick = { editing = true },
                     label = { Text(if (vm.networkId == "custom") short(vm.customAddress, 8) else "Custom…") },
                     colors = FilterChipDefaults.filterChipColors(selectedContainerColor = cs.secondaryContainer),
+                    modifier = Modifier.testTag(CUSTOM_NETWORK_TAG),
                 )
                 Spacer(Modifier.weight(1f))
                 StatusDot(

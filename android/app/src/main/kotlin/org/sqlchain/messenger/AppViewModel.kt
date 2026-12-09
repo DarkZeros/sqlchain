@@ -85,6 +85,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var wallet: Wallet? = null
     private var syncJob: Job? = null
     private var searchJob: Job? = null
+    /** Searches started; the latest is the one [searching] shows. */
+    private var searches = 0
     private var failures = 0
     private var lastSearch = 0L
     private var lastFullFetch = 0L
@@ -222,14 +224,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         lastRead = store.lastRead
         nodes = store.nodes
         nodeUrl = store.nodeUrl ?: ""
-        findNodes(switchTo = true)
+        findNodes(switchTo = true, restart = true)
     }
 
     /** Ask the seeds (or the custom address) for the network's nodes, probe them, and use the
-     *  best if [switchTo] or if no node is in use. */
-    fun findNodes(switchTo: Boolean = false) {
-        if (searchJob?.isActive == true) return
+     *  best if [switchTo] or if no node is in use. A search already running is kept, unless
+     *  [restart]: then it is cancelled, as it was for another network or address. */
+    fun findNodes(switchTo: Boolean = false, restart: Boolean = false) {
+        if (searchJob?.isActive == true) {
+            if (!restart) return
+            searchJob?.cancel()          // its results are dropped when its probes return
+        }
         lastSearch = System.currentTimeMillis()
+        val search = ++searches
         searchJob = viewModelScope.launch {
             searching = true
             try {
@@ -254,7 +261,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } finally {
-                searching = false
+                if (search == searches) searching = false
             }
         }
     }

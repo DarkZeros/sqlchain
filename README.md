@@ -275,6 +275,8 @@ is not touched. The suites build on each other:
 
 The Android app's core library is tested on the JVM against the same vectors, and optionally
 against a running network (`cd android && ./gradlew :core:test`, [docs/ANDROID.md](docs/ANDROID.md#2-build-and-run)).
+`android/e2e.sh` tests the app end to end on an emulator or phone: it starts a throwaway network
+(`tests/live_network.py`) and drives the app's screens against it.
 
 ## Repository layout
 

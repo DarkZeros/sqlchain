@@ -144,6 +144,9 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T83 App: main, test and custom networks with node discovery and failover, one store per
   network; a messenger-style redesign (chats, contacts, network and account tabs, bubbles, dark
   theme).
+- [x] T84 End-to-end tests of the app on a device against a throwaway network (`android/e2e.sh`,
+  `tests/live_network.py`, ANDROID.md §2). Keys off the curve are addresses everywhere but in
+  faucets (ARCHITECTURE.md §3).
 
 ## Known limitations
 
