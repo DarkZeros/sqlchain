@@ -8,8 +8,10 @@ import json
 
 from mnemonic import Mnemonic
 
+import pytest
+
 from conftest import ALICE, BOB, ROOT
-from sqlchaind.keys import DEFAULT_MNEMONIC, DERIVATION_PATH, Key, sha256, verify
+from sqlchaind.keys import DEFAULT_MNEMONIC, DERIVATION_PATH, Key, derive, sha256, verify
 from sqlchaind.tx import Tx
 
 VECTORS = ROOT / "tests" / "vectors" / "client_v1.json"
@@ -43,6 +45,31 @@ def make_vectors() -> dict:
 
 def test_vectors_file_is_current():
     assert json.loads(VECTORS.read_text(encoding="utf-8")) == make_vectors()
+
+
+def test_bip32_vector_1():
+    """sqlchaind/keys.py derives BIP32 keys itself (it used eth_account, which took most of a
+    second to import at every start of a daemon, miner or wallet): BIP32's own test vector 1."""
+    seed = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+    assert derive(seed, "m").hex() == "e8f32e723decf4051aefac8e2c93c9c5b214313817cdb01a1494b917c8436b35"
+    for path, priv in [
+            ("m/0'", "edb2e14f9ee77d26dd93b4ecede8d16ed408ce149b6cd80b0715a2d911a0afea"),
+            ("m/0'/1", "3c6cb8d0f6a264c91ea8b5030fadaa8e538b020f0a387421a12de9319dc93368"),
+            ("m/0'/1/2'", "cbce0d719ecf7431d88e6a89fa1483e02e35092af60c042b1df2ff59fa424dca"),
+            ("m/0'/1/2'/2", "0f479245fb19a38a1954c5c7c0ebab2f9bdfd96a17563ef28a6a4b1a2a764ef4"),
+            ("m/0'/1/2'/2/1000000000", "471b76e389e528d6de6d816857e012c5455051cad6660850e58372a6c3e6e7c8")]:
+        assert derive(seed, path).hex() == priv, path
+    for bad in ["0/1", "m/2147483648", "m/-1", "m/x"]:
+        with pytest.raises(ValueError):
+            derive(seed, bad)
+
+
+def test_mnemonics_are_checked():
+    """A mnemonic's words and checksum are checked; words may be cut to four letters (BIP39)."""
+    short = " ".join(w[:4] for w in DEFAULT_MNEMONIC.split())
+    assert Key.from_mnemonic(short, 3) == Key.from_mnemonic(DEFAULT_MNEMONIC, 3)
+    with pytest.raises(ValueError, match="not a valid BIP39 mnemonic"):
+        Key.from_mnemonic(DEFAULT_MNEMONIC.replace("virus", "abuse"))
 
 
 def test_signatures_verify():

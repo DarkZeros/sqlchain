@@ -3,7 +3,6 @@ psycopg[binary,pool]>=3.2
 
 # Keys and signatures (sqlchaind/keys.py, crypto.py)
 eth-keys>=0.5
-eth-account>=0.13
 mnemonic>=0.21
 
 # Message encryption (sqlchaind/messaging.py): secp256k1 ECDH, HKDF, AES-GCM

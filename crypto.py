@@ -4,10 +4,8 @@ import argparse
 import os
 import hashlib
 from eth_keys import keys
-from mnemonic import Mnemonic
-from eth_account import Account
 
-Account.enable_unaudited_hdwallet_features()
+from sqlchaind.keys import derive, mnemonic_seed
 
 DEFAULT_MNEMONIC = (
     "remember always you liberty human group will win over abuse govern virus"
@@ -21,9 +19,7 @@ def key_from_privhex(hex_priv: str) -> bytes:
     return bytes.fromhex(hex_priv)
 
 def key_from_mnemonic(mnemonic: str, index: int = 0) -> bytes:
-    path = f"m/44'/60'/0'/0/{index}"
-    acct = Account.from_mnemonic(mnemonic, account_path=path)
-    return acct.key  # 32 bytes
+    return derive(mnemonic_seed(mnemonic), f"m/44'/60'/0'/0/{index}")  # 32 bytes
 
 def key_random() -> bytes:
     return os.urandom(32)

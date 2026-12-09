@@ -67,6 +67,16 @@ def isolate(a, others) -> None:
 
 # API ------------------------------------------------------------------------------------------
 
+def test_commands_start_without_eth_account():
+    """The daemons, the miner and the wallet derive keys without eth_account: importing it (and the
+    BLS pairing library it loads) took about 1 of the 1.3 s each of these commands took to start."""
+    code = ("import sys, sqlchaind.__main__, sqlchaind.api, sqlchaind.net, sqlchaind.miner, sqlchaind.keys\n"
+            "sqlchaind.keys.Key.from_mnemonic(index=1).pub\n"
+            "print(sorted(m for m in sys.modules if m.split('.')[0] in ('eth_account', 'py_ecc')))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]", out.stdout
+
+
 def test_status_and_genesis(api):
     c = Client(api.url)
     st = c.status()
