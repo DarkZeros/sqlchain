@@ -219,8 +219,9 @@ def create_app(node: Node) -> FastAPI:
     @app.get("/account/{ref}")
     def account(ref: str):
         """An account by id or public key (hex), with what it can spend now and the next nonce
-        to use (counting transactions waiting in this node's pool)."""
-        if ref.isdigit():
+        to use (counting transactions waiting in this node's pool). An id has at most 19 digits
+        (bigint); a key's 66 hex digits can all be decimal ones."""
+        if ref.isdigit() and len(ref) <= 19:
             rows = chain.rows("SELECT * FROM sqlchain.ledger WHERE id = %s", int(ref))
         else:
             rows = chain.rows("SELECT * FROM sqlchain.ledger WHERE pub = %s", unhex(ref, "pub", 33))

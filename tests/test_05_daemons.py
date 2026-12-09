@@ -12,7 +12,7 @@ import pytest
 from conftest import (ALICE, BOB, CAROL, MINER, ROOT, SERVER, SERVER2, SERVER3, TEST_CONFIG, genesis,
                       mining, reseal, running, wait_for)
 from sqlchaind.client import ApiError, Client
-from sqlchaind.keys import Key, verify
+from sqlchaind.keys import Key, valid_pub, verify
 from sqlchaind.messaging import fetch_sql, install_sql, open_message, seal, send_sql
 from sqlchaind.miner import Miner, solve
 from sqlchaind.tx import meets_difficulty, pow_hash, seal_message
@@ -109,6 +109,22 @@ def test_transactions_wait_in_the_pool_for_a_block(api):
     assert sorted(e["kind"] for e in alice.log(acc_id=acc["id"])) == ["exec", "exec", "exec", "query", "transfer"]
     assert alice.tx_status(r["tx_hash"])["confirmations"] == Client(api.url).status()["height"]
 
+
+def test_accounts_by_id_or_key(api):
+    """GET /account/{ref}: a key whose hex is all decimal digits is still a key, not an id. Such
+    keys come up when someone picks them, as tests do (found by the Android LiveNodeTest)."""
+    alice = Client(api.url, ALICE)
+    me = alice.account()
+    assert alice.account(str(me["id"]))["pub"] == me["pub"] == ALICE.pub.hex()
+    digits = [b"\x02" + x.to_bytes(32, "big") for x in range(1, 10)]     # 02, then 64 decimal digits
+    on_curve = next(p for p in digits if valid_pub(p))
+    off_curve = next(p for p in digits if not valid_pub(p))               # still an address
+    with mining(api):
+        for p in (on_curve, off_curve):
+            assert p.hex().isdigit() and alice.account(p.hex()) is None
+            assert alice.transfer(p, 1000, wait=True, timeout=30)["status"] == "ok"
+            assert alice.account(p.hex())["credits"] == 1000
+    assert alice.account("9" * 19) is None
 
 def test_dropped_transaction_is_reported(api):
     alice = Client(api.url, ALICE)
