@@ -1,6 +1,5 @@
 package org.sqlchain.messenger.ui
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,21 +12,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,19 +37,19 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,122 +58,241 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.sqlchain.messenger.AppViewModel
 import org.sqlchain.messenger.Contact
+import org.sqlchain.messenger.Conversation
 import org.sqlchain.messenger.MsgState
 import org.sqlchain.messenger.Route
 
-private enum class Tab(val label: String) { CHATS("Chats"), CONTACTS("Contacts"), ACCOUNT("Account") }
+enum class Tab(val label: String) { CHATS("Chats"), CONTACTS("Contacts"), NETWORK("Network"), ACCOUNT("Account") }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
-    var tab by rememberSaveable { mutableStateOf(if (vm.account == null) Tab.ACCOUNT else Tab.CHATS) }
+    var tab by rememberSaveable { mutableStateOf(Tab.CHATS) }
     var adding by remember { mutableStateOf(false) }
+    val chat = LocalChatColors.current
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(tab.label) },
+                title = {
+                    Column {
+                        Text(if (tab == Tab.CHATS) "SQLChain" else tab.label)
+                        NetworkLine(vm)
+                    }
+                },
                 actions = {
-                    vm.account?.let { Text(formatCredits(it.optLong("spendable")) + " cr", style = MaterialTheme.typography.labelLarge) }
+                    vm.account?.let {
+                        Pill(
+                            formatCredits(it.optLong("spendable")) + " cr", chat.onBar.copy(alpha = 0.16f), chat.onBar,
+                            Modifier.padding(end = 4.dp),
+                        )
+                    }
                     IconButton(onClick = { vm.refresh(fetch = true) }) { Icon(Icons.Filled.Refresh, "Refresh") }
                 },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = chat.bar, titleContentColor = chat.onBar, actionIconContentColor = chat.onBar,
+                ),
             )
         },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+                val unread = vm.conversations().sumOf { it.unread }
                 Tab.entries.forEach { t ->
                     NavigationBarItem(
                         selected = tab == t, onClick = { tab = t }, label = { Text(t.label) },
                         icon = {
-                            Icon(
-                                when (t) {
-                                    Tab.CHATS -> Icons.Filled.Email
-                                    Tab.CONTACTS -> Icons.Filled.Person
-                                    Tab.ACCOUNT -> Icons.Filled.AccountCircle
-                                },
-                                t.label,
-                            )
+                            BadgedBox(badge = {
+                                if (t == Tab.CHATS && unread > 0) Badge(containerColor = chat.unread) { Text("$unread") }
+                                if (t == Tab.NETWORK && vm.connectionError != null) Badge()
+                            }) { Icon(t.icon(), t.label) }
                         },
+                        colors = NavigationBarItemDefaults.colors(
+                            indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                            selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        ),
                     )
                 }
             }
         },
         floatingActionButton = {
-            if (tab != Tab.ACCOUNT && vm.account != null) {
-                FloatingActionButton(onClick = { adding = true }) { Icon(Icons.Filled.Add, "Add a contact") }
+            if ((tab == Tab.CHATS || tab == Tab.CONTACTS) && vm.account != null) {
+                FloatingActionButton(
+                    onClick = { adding = true }, containerColor = chat.unread, contentColor = MaterialTheme.colorScheme.onSecondary,
+                ) { Icon(if (tab == Tab.CHATS) AppIcons.Chat else Icons.Filled.Add, "New chat") }
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             vm.busy?.let {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(it, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 16.dp))
+                LinearProgressIndicator(Modifier.fillMaxWidth(), color = chat.unread)
+                Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "$it…", style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
             }
-            vm.connectionError?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp, 8.dp))
-            }
+            if (tab != Tab.NETWORK) vm.connectionError?.let { ConnectionBanner(it) { tab = Tab.NETWORK } }
             when (tab) {
-                Tab.CHATS -> ChatsTab(vm)
-                Tab.CONTACTS -> ContactsTab(vm)
+                Tab.CHATS -> ChatsTab(vm) { adding = true }
+                Tab.CONTACTS -> ContactsTab(vm) { adding = true }
+                Tab.NETWORK -> NetworkTab(vm)
                 Tab.ACCOUNT -> AccountTab(vm)
             }
         }
     }
-    if (adding) AddContactDialog(vm) { adding = false }
+    // From Chats (the FAB there or the empty list), a new contact opens its conversation.
+    if (adding) AddContactDialog(vm, openChat = tab == Tab.CHATS) { adding = false }
+}
+
+private fun Tab.icon(): ImageVector = when (this) {
+    Tab.CHATS -> AppIcons.Chat
+    Tab.CONTACTS -> Icons.Filled.Person
+    Tab.NETWORK -> AppIcons.Hub
+    Tab.ACCOUNT -> Icons.Filled.AccountCircle
+}
+
+/** "● Test network · block 1,234" under the title. */
+@Composable
+private fun NetworkLine(vm: AppViewModel) {
+    val chat = LocalChatColors.current
+    val st = vm.status
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        StatusDot(
+            when {
+                vm.connectionError != null -> StatusKind.DOWN
+                st == null -> StatusKind.SEARCHING
+                else -> StatusKind.UP
+            },
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            vm.networkLabel + if (st != null) " · block ${formatCredits(st.optLong("height"))}" else " · connecting…",
+            style = MaterialTheme.typography.labelMedium, color = chat.onBar.copy(alpha = 0.8f),
+        )
+    }
 }
 
 @Composable
-private fun ChatsTab(vm: AppViewModel) {
-    val convs = vm.conversations()
-    if (convs.isEmpty()) {
-        Empty(
-            if (vm.hasInbox != true) "Create your inbox in Account to receive messages."
-            else "No messages yet. Add a contact with + to write to someone."
-        )
-        return
-    }
-    LazyColumn {
-        items(convs, key = { it.peerAcc }) { c ->
-            ListItem(
-                headlineContent = { Text(c.title) },
-                supportingContent = {
-                    Text(
-                        when (c.last.state) {
-                            MsgState.UNREADABLE -> "⚠ unreadable message"
-                            else -> (if (c.last.outgoing) "You: " else "") + c.last.text
-                        },
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                trailingContent = {
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(formatTime(c.last.timeMs), style = MaterialTheme.typography.labelSmall)
-                        if (c.unread > 0) Badge { Text("${c.unread}") }
-                    }
-                },
-                modifier = Modifier.clickable { vm.open(Route.Chat(c.peerAcc)) },
-            )
-            HorizontalDivider()
+private fun ConnectionBanner(text: String, open: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth().clickable(onClick = open)) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f))
+            Text("Network", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
         }
     }
 }
 
+// chats ------------------------------------------------------------------------------------------
+
 @Composable
-private fun ContactsTab(vm: AppViewModel) {
-    if (vm.contacts.isEmpty()) {
-        Empty("No contacts. Add one with + using their account number or public key.")
+private fun ChatsTab(vm: AppViewModel, add: () -> Unit) {
+    val convs = vm.conversations()
+    if (convs.isEmpty()) {
+        when {
+            vm.account == null -> EmptyState(
+                AppIcons.Wallet, "Activate your account",
+                "An account exists once it receives credits. Get some from the network's faucet, or from a friend.",
+            ) { if (showFaucetButton(vm.faucetAvailable, nodesFound = vm.nodes.isNotEmpty())) FaucetButton(vm) }
+            vm.hasInbox != true -> EmptyState(
+                AppIcons.Inbox, "Create your inbox", "Others can write to you once your account has an inbox.",
+            ) { Button(onClick = vm::installInbox, enabled = vm.busy == null) { Text("Create my inbox") } }
+            else -> EmptyState(
+                AppIcons.Chat, "No messages yet", "Start a conversation with an account number or a public key.",
+            ) { Button(onClick = add) { Text("New chat") } }
+        }
         return
     }
-    LazyColumn {
-        items(vm.contacts, key = { it.accId }) { c -> ContactRow(vm, c) }
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(convs, key = { it.peerAcc }) { c -> ConversationRow(vm, c) }
+    }
+}
+
+@Composable
+private fun ConversationRow(vm: AppViewModel, c: Conversation) {
+    val chat = LocalChatColors.current
+    Row(
+        Modifier.fillMaxWidth().clickable { vm.open(Route.Chat(c.peerAcc)) }.padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(c.title, c.peerAcc, 52.dp)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    c.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    formatWhen(c.last.timeMs), style = MaterialTheme.typography.labelMedium,
+                    color = if (c.unread > 0) chat.unread else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (c.unread > 0) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (c.last.outgoing) {
+                    StateIcon(c.last.state, Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                }
+                Text(
+                    when (c.last.state) {
+                        MsgState.UNREADABLE -> "Unreadable message"
+                        MsgState.FAILED -> "Not sent: " + c.last.text
+                        else -> c.last.text
+                    },
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                )
+                if (c.unread > 0) {
+                    Spacer(Modifier.width(8.dp))
+                    Badge(containerColor = chat.unread, contentColor = MaterialTheme.colorScheme.onSecondary,
+                        modifier = Modifier.widthIn(min = 22.dp).height(22.dp)) {
+                        Text("${c.unread}", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The state of a sent message: a clock while pooled, two ticks once in a block. */
+@Composable
+fun StateIcon(state: MsgState, modifier: Modifier = Modifier) {
+    val chat = LocalChatColors.current
+    when (state) {
+        MsgState.SENDING -> Icon(AppIcons.Schedule, "Sending", tint = chat.meta, modifier = modifier)
+        MsgState.SENT -> Icon(AppIcons.DoneAll, "In a block", tint = chat.tick, modifier = modifier)
+        MsgState.FAILED -> Icon(Icons.Filled.Warning, "Not sent", tint = MaterialTheme.colorScheme.error, modifier = modifier)
+        else -> {}
+    }
+}
+
+// contacts ---------------------------------------------------------------------------------------
+
+@Composable
+private fun ContactsTab(vm: AppViewModel, add: () -> Unit) {
+    if (vm.contacts.isEmpty()) {
+        EmptyState(
+            Icons.Filled.Person, "No contacts",
+            "Add someone with their account number or public key. Your own is in Account.",
+        ) { if (vm.account != null) Button(onClick = add) { Text("Add a contact") } }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        item { SectionTitle("${vm.contacts.size} contact" + if (vm.contacts.size == 1) "" else "s") }
+        items(vm.contacts.sortedBy { it.name.lowercase() }, key = { it.accId }) { c -> ContactRow(vm, c) }
     }
 }
 
@@ -180,38 +300,47 @@ private fun ContactsTab(vm: AppViewModel) {
 private fun ContactRow(vm: AppViewModel, c: Contact) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
-    ListItem(
-        headlineContent = { Text(c.name) },
-        supportingContent = {
-            Text(
-                "#${c.accId} · ${short(c.pub)}" + when (c.allowed) {
-                    true -> " · allowed"
-                    false -> " · blocked"
-                    null -> ""
-                },
-                fontFamily = FontFamily.Monospace,
-            )
-        },
-        trailingContent = {
-            Box {
-                TextButton(onClick = { menu = true }) { Text("…") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Write") }, onClick = { menu = false; vm.open(Route.Chat(c.accId)) })
-                    DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
-                    if (vm.hasInbox == true) {
-                        DropdownMenuItem(text = { Text("Allow to write to me") }, onClick = { menu = false; vm.setAllowed(c, true) })
-                        DropdownMenuItem(text = { Text("Block") }, onClick = { menu = false; vm.setAllowed(c, false) })
-                        if (c.allowed != null) {
-                            DropdownMenuItem(text = { Text("Neither allow nor block") }, onClick = { menu = false; vm.setAllowed(c, null) })
-                        }
-                    }
-                    DropdownMenuItem(text = { Text("Remove") }, onClick = { menu = false; vm.removeContact(c) })
+    Row(
+        Modifier.fillMaxWidth().clickable { vm.open(Route.Chat(c.accId)) }.padding(start = 16.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(c.name, c.accId, 46.dp)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(c.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false))
+                when (c.allowed) {
+                    true -> { Spacer(Modifier.width(8.dp)); Pill("allowed", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer) }
+                    false -> { Spacer(Modifier.width(8.dp)); Pill("blocked", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer) }
+                    null -> {}
                 }
             }
-        },
-        modifier = Modifier.clickable { vm.open(Route.Chat(c.accId)) },
-    )
-    HorizontalDivider()
+            Text(
+                "#${c.accId} · ${short(c.pub)}", fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Box {
+            IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("Message") }, leadingIcon = { Icon(AppIcons.Chat, null) },
+                    onClick = { menu = false; vm.open(Route.Chat(c.accId)) })
+                DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
+                if (vm.hasInbox == true) {
+                    DropdownMenuItem(text = { Text("Allow to write to me") }, leadingIcon = { Icon(Icons.Filled.Check, null) },
+                        onClick = { menu = false; vm.setAllowed(c, true) })
+                    DropdownMenuItem(text = { Text("Block") }, leadingIcon = { Icon(AppIcons.Block, null) },
+                        onClick = { menu = false; vm.setAllowed(c, false) })
+                    if (c.allowed != null) {
+                        DropdownMenuItem(text = { Text("Neither allow nor block") }, onClick = { menu = false; vm.setAllowed(c, null) })
+                    }
+                }
+                DropdownMenuItem(text = { Text("Remove") }, onClick = { menu = false; vm.removeContact(c) })
+            }
+        }
+    }
+    HorizontalDivider(Modifier.padding(start = 76.dp), color = MaterialTheme.colorScheme.outlineVariant)
     if (renaming) {
         var name by remember { mutableStateOf(c.name) }
         AlertDialog(
@@ -225,160 +354,56 @@ private fun ContactRow(vm: AppViewModel, c: Contact) {
 }
 
 @Composable
-private fun AddContactDialog(vm: AppViewModel, close: () -> Unit) {
+private fun AddContactDialog(vm: AppViewModel, openChat: Boolean, close: () -> Unit) {
     var name by remember { mutableStateOf("") }
     var ref by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = close,
-        title = { Text("Add a contact") },
+        icon = { IconDisc(Icons.Filled.Person, MaterialTheme.colorScheme.primary) },
+        title = { Text(if (openChat) "New chat" else "New contact") },
         text = {
-            Column {
-                OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
-                Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(
                     ref, { ref = it.trim() }, label = { Text("Account number or public key") },
-                    singleLine = true, textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = { vm.addContact(name, ref); close() }, enabled = ref.isNotEmpty()) { Text("Add") }
+            TextButton(onClick = { vm.addContact(name, ref, openChat); close() }, enabled = ref.isNotEmpty()) {
+                Text(if (openChat) "Chat" else "Add")
+            }
         },
         dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
     )
 }
 
+// shared -----------------------------------------------------------------------------------------
+
+/** Offer the faucet unless nodes were found and none of them runs one: offline, the app cannot tell,
+ *  and the network may well have one (pressing the button then searches again). */
+internal fun showFaucetButton(faucetAvailable: Boolean, nodesFound: Boolean): Boolean = faucetAvailable || !nodesFound
+
+enum class StatusKind { UP, SEARCHING, DOWN }
+
 @Composable
-private fun AccountTab(vm: AppViewModel) {
-    val clipboard = LocalClipboardManager.current
-    var url by remember(vm.nodeUrl) { mutableStateOf(vm.nodeUrl) }
-    var forget by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Your address", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                val qr = remember(vm.address) { qrCode(vm.address) }
-                Image(qr, "QR code of your address", Modifier.size(200.dp))
-                Spacer(Modifier.height(8.dp))
-                Text(vm.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { clipboard.setText(AnnotatedString(vm.address)) }) { Text("Copy") }
-            }
-        }
-
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                val acc = vm.account
-                if (acc == null) {
-                    Text("Not activated", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "An account exists once someone sends credits to your address. Share the QR code " +
-                            "or the address with someone who has credits, or use a faucet on test networks.",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                } else {
-                    Text("Account #${acc.getLong("id")}", style = MaterialTheme.typography.titleMedium)
-                    Text("Credits: ${formatCredits(acc.optLong("credits"))}, spendable now: ${formatCredits(acc.optLong("spendable"))}")
-                    Text("Storage rent: ${formatCredits(acc.optLong("rent_per_block"))} per block", style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(8.dp))
-                    when (vm.hasInbox) {
-                        null -> Text("Checking your inbox…")
-                        false -> {
-                            Text("You have no inbox yet: others cannot write to you.")
-                            Button(onClick = vm::installInbox, enabled = vm.busy == null) { Text("Create my inbox") }
-                        }
-                        true -> {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Anyone can write to me")
-                                    Text(
-                                        if (vm.inboxOpen) "Blocked accounts excepted" else "Only contacts I allow",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                                Switch(checked = vm.inboxOpen, onCheckedChange = vm::changeInboxOpen, enabled = vm.busy == null)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Delete from the chain after download")
-                                    Text("Stops the storage rent; costs one transaction", style = MaterialTheme.typography.bodySmall)
-                                }
-                                Switch(checked = vm.deleteAfterFetch, onCheckedChange = vm::changeDeleteAfterFetch)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (vm.account != null) SendCreditsCard(vm)
-
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Node", style = MaterialTheme.typography.titleMedium)
-                OutlinedTextField(
-                    url, { url = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val st = vm.status
-                    Text(
-                        if (st == null) "Not connected"
-                        else "${st.optString("role")} · block ${st.optLong("open_height")} · chain ${short(st.optString("chain_id"), 4)}",
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { vm.setNode(url) }, enabled = url != vm.nodeUrl) { Text("Use") }
-                }
-            }
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = vm::showBackup) { Text("Show recovery words") }
-            OutlinedButton(onClick = { forget = true }) { Text("Forget this key") }
-        }
-        Spacer(Modifier.height(24.dp))
+fun StatusDot(kind: StatusKind, modifier: Modifier = Modifier) {
+    val color = when (kind) {
+        StatusKind.UP -> androidx.compose.ui.graphics.Color(0xFF3DDC97)
+        StatusKind.SEARCHING -> androidx.compose.ui.graphics.Color(0xFFF2B53C)
+        StatusKind.DOWN -> androidx.compose.ui.graphics.Color(0xFFFF6B5E)
     }
-    if (forget) {
-        AlertDialog(
-            onDismissRequest = { forget = false },
-            title = { Text("Forget this key?") },
-            text = { Text("The key, contacts and messages are deleted from this phone. Without the recovery words the account is lost.") },
-            confirmButton = { TextButton(onClick = { forget = false; vm.forgetKey() }) { Text("Forget") } },
-            dismissButton = { TextButton(onClick = { forget = false }) { Text("Cancel") } },
-        )
-    }
+    Surface(shape = CircleShape, color = color, modifier = modifier.size(8.dp)) {}
 }
 
 @Composable
-private fun SendCreditsCard(vm: AppViewModel) {
-    var to by remember { mutableStateOf("") }
-    var amount by remember { mutableStateOf("") }
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp)) {
-            Text("Send credits", style = MaterialTheme.typography.titleMedium)
-            Text("This also activates a new account.", style = MaterialTheme.typography.bodySmall)
-            OutlinedTextField(
-                to, { to = it.trim() }, label = { Text("Public key or account number") }, singleLine = true,
-                modifier = Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    amount, { amount = it.filter(Char::isDigit).take(18) }, label = { Text("Credits") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Button(
-                    onClick = { vm.transfer(to, amount.toLongOrNull() ?: 0); amount = "" },
-                    enabled = to.isNotEmpty() && (amount.toLongOrNull() ?: 0) > 0 && vm.busy == null,
-                ) { Text("Send") }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Empty(text: String) {
-    Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-        Text(text, style = MaterialTheme.typography.bodyLarge)
+fun FaucetButton(vm: AppViewModel, modifier: Modifier = Modifier) {
+    Button(onClick = vm::requestFaucet, enabled = vm.busy == null, modifier = modifier) {
+        Icon(AppIcons.Drop, null, Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("Get credits from the faucet")
     }
 }

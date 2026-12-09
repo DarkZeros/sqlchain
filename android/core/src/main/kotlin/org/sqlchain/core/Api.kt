@@ -38,6 +38,14 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
     /** Free read-only SQL, if the node allows it ("free_reads" in /status). */
     fun read(sql: String): JSONObject = post("/read", JSONObject().put("sql", sql)) as JSONObject
 
+    /** Ask the node's faucet for credits for [pubHex] (it creates the account):
+     *  {"status": "pending", "tx_hash", "amount"}. Errors: no_faucet (404), rate_limited (429),
+     *  faucet_empty (503). */
+    fun faucet(pubHex: String): JSONObject = post("/faucet", JSONObject().put("pub", pubHex)) as JSONObject
+
+    /** The nodes this node knows and has verified: [{"url", "node_pub", "height", …}]. */
+    fun nodes(limit: Int = 32): JSONArray = get("/p2p/nodes", mapOf("limit" to limit)) as JSONArray
+
     fun get(path: String, params: Map<String, Any?> = emptyMap()): Any {
         val q = params.filterValues { it != null }
             .map { (k, v) -> "$k=" + URLEncoder.encode(v.toString(), "UTF-8") }.joinToString("&")

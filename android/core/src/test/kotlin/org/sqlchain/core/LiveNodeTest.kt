@@ -3,6 +3,7 @@ package org.sqlchain.core
 import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -12,8 +13,8 @@ import kotlin.test.assertTrue
  *
  *     SQLCHAIN_API=http://127.0.0.1:8402 ./gradlew :core:test
  *
- * Uses the development keys 1 and 2 (funded by genesis/local.json) and a new key. Skipped
- * without SQLCHAIN_API. Writes take effect when a block includes them (a miner must be running,
+ * Uses the development keys 1 and 2 (funded by genesis/local.json) and new keys; the faucet
+ * test needs a node with a faucet. Skipped without SQLCHAIN_API. Writes take effect when a block includes them (a miner must be running,
  * on any node of the network): the wallet waits for that.
  */
 class LiveNodeTest {
@@ -74,5 +75,43 @@ class LiveNodeTest {
         assertNull(Inbox(fresh).info(acc.getLong("id")))
         Inbox(fresh).install()
         assertNotNull(Inbox(fresh).info(acc.getLong("id")))
+    }
+
+    /** What "Create account using faucet" does. Skipped unless the node runs a faucet
+     *  (`./sqlchain.py start --faucet`, then mine to its key). */
+    @Test
+    fun faucetCreatesAnAccount() {
+        assumeTrue("set SQLCHAIN_API to run against a node", !url.isNullOrEmpty())
+        val api = Api(url!!)
+        assumeTrue("the node runs no faucet", api.status().has("faucet"))
+        val fresh = Wallet(api, Key.random())
+        val pending = api.faucet(fresh.key.pub.toHex())
+        assertEquals("pending", pending.getString("status"))
+        val amount = pending.getLong("amount")
+        assertEquals("ok", fresh.waitFor(pending.getString("tx_hash")).getString("status"))
+        val credits = assertNotNull(fresh.account()).getLong("credits")
+        assertTrue(credits in (amount - 10_000)..amount, "$credits credits, $amount sent (less rent)")
+        // Once per key: a second request is refused, and says why.
+        val e = assertFailsWith<ApiException> { api.faucet(fresh.key.pub.toHex()) }
+        assertEquals(429, e.status)
+        assertEquals("rate_limited", e.code)
+    }
+
+    /** What the app's node search does: from one node, the others of its network. */
+    @Test
+    fun findsTheOtherNodes() {
+        assumeTrue("set SQLCHAIN_API to run against a node", !url.isNullOrEmpty())
+        val known = Api(url!!).nodes()
+        assumeTrue("the node knows no other node yet", known.length() > 0)
+        for (i in 0 until known.length()) {
+            val n = known.getJSONObject(i)
+            assertTrue(n.getString("url").startsWith("http"))
+            assertEquals(66, n.getString("node_pub").length)
+        }
+        val chain = Api(url).status().getString("chain_id")
+        val found = NodeFinder().find(listOf(url), network = null, chainId = chain)
+        assertTrue(found.size >= 2, "found ${found.map { it.url }}")
+        assertTrue(found.all { it.chainId == chain })
+        assertTrue(found.any { it.url == url.trimEnd('/') })
     }
 }

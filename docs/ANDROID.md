@@ -16,12 +16,15 @@ android/
     Tx.kt         the signed transaction message (sqlchaind/tx.py)
     MessageV1.kt  the encrypted message format (sqlchaind/messaging.py)
     Api.kt        the node's HTTP API
+    Networks.kt   the main and test networks, their ports and seed; NodeFinder: discovery and ranking
     Wallet.kt     fees, nonces, exec / query / transfer (sqlchaind/client.py)
     Inbox.kt      the messaging kit: install, send, fetch + decrypt + check, delete, contacts
   app/    the Android app: Jetpack Compose, one activity
-    Storage.kt       recovery words in the Android Keystore; contacts, messages and cursors
-    AppViewModel.kt  state, chain calls (one at a time, for nonces), sync loop
-    ui/              welcome, backup, import, chats, contacts, account, chat
+    Storage.kt       recovery words in the Android Keystore; per network: contacts, messages, cursors
+    AppViewModel.kt  state, chain calls (one at a time, for nonces), sync loop, node search, faucet
+    ui/              Theme (colours, light and dark), Icons, Common (avatars, wallpaper, formats),
+                     KeyScreens (welcome, backup, import), HomeScreen (chats, contacts),
+                     NetworkScreen, AccountScreen, ChatScreen
 ```
 
 Libraries: BouncyCastle (secp256k1, HKDF, PBKDF2), `javax.crypto` (AES-GCM), Android's
@@ -43,17 +46,28 @@ echo "sdk.dir=$HOME/Android/Sdk" > local.properties     # or set ANDROID_HOME
 
 Android Studio opens `android/` as a project.
 
-**A node to talk to.** Start a local network with `./sqlchain.py local` (README.md). The app's default
-node is `http://10.0.2.2:8401`, node 1 of that network as the emulator sees the development
-machine. All nodes are equal: any of them serves the app. For a phone on the same Wi-Fi:
+**A node to talk to.** The app starts on the main network and finds its nodes from the seed
+(§4). To use a local network (`./sqlchain.py local`, README.md) instead, choose *Custom* (on the
+welcome screen or in the Network tab) and enter `10.0.2.2:8401`: node 1 of that network as the
+emulator sees the development machine (`BuildConfig.DEFAULT_NODE`). All nodes are equal: any of them
+serves the app. For a phone on the same Wi-Fi:
 1. restart the nodes with `SQLCHAIN_API_HOST=0.0.0.0 ./sqlchain.py start --all`;
-2. in the app, set the node (Account → Node) to `http://<computer's IP>:8401`.
+2. in the app, choose *Custom* with `<computer's IP>:8401`.
 
 The app allows plain HTTP (`network_security_config.xml`) because v1 nodes have no TLS (T45). Use
 HTTPS on public networks.
 
-**Checked on an emulator** (Android 12) against a local network of the earlier design (a block
-producer and a follower):
+**Checked on an emulator** (Pixel 9, Android API 37) against three nodes with a miner and a
+faucet (version 0.2.0):
+- the welcome screen's *Custom* address, then *Create account using faucet*: new words, then the
+  account funded by the faucet (1,000,000,000 credits);
+- creating the inbox; *New chat* by account number, which opens the conversation;
+- two messages to a Python client, which decrypted them, and its two replies, shown in the chat;
+- the Network tab (node, latency, peers, faucet), the Contacts and Account tabs, light and dark
+  themes.
+
+Earlier (version 0.1.0, Android 12, a local network of the earlier design with a block producer
+and a follower):
 - creating a key; funding it from the Python wallet;
 - creating the inbox;
 - a message from a Python client (`sqlchaind/messaging.py`), and the app's reply, which the Python
@@ -89,14 +103,46 @@ The test does what the app does, through a node that has no miner of its own:
 - **Address:** the 33-byte compressed public key in hex, also shown as a QR code. The account
   number (`ledger.id`) exists once the account has received credits.
 
-## 4. Using the app
+## 4. Networks
 
-1. **Activate.** A new key has no account. The Account tab shows the address. Someone sends credits
-   to it from the app (Account → Send credits) or the wallet:
-   `python -m sqlchaind wallet --api … --key-index 1 transfer <address> 1000000`.
+The Network tab chooses where the app works:
+
+| Choice | Nodes | Port |
+|---|---|---|
+| Main | found from the seed `sqlchain.darkzeros.mooo.com` | 2009 |
+| Test | the same seed, test network port; its credits are worth nothing | 2010 |
+| Custom | an address you enter: a host name or IP address, `:port` optional (2009) | any |
+
+2009 and 2010 come from the project's hidden message: "will" and "win" are words 2009 and 2010 of
+the BIP39 list (`sqlchaind/networks.py`).
+
+**Finding nodes** (`NodeFinder` in `core/Networks.kt`): the app asks the seeds, the node it uses
+and the nodes it found last time for `/status` and for the nodes they know (`GET /p2p/nodes`),
+in parallel, up to 24 nodes. It keeps the nodes on the network's chain (the first `chain_id` it
+saw on that network) and ranks them: the nodes within one block of the highest, by latency, then
+the others by height. It uses the first. The search runs when the app starts without a node, every
+10 minutes, after two failed refreshes in a row (it then moves to the best other node), and from
+*Search* in the Network tab. A node on another chain is refused.
+
+**One space per network.** Contacts, messages, cursors, the chain id and the nodes found are kept
+per network (main, test, and each custom address), so switching networks does not mix them. The
+key is the same on every network: the same words give the same address, and a different account
+(or none) on each chain.
+
+## 5. Using the app
+
+The app has four tabs (Chats, Contacts, Network, Account) under a top bar with the network, the
+block height, a status dot and the balance.
+
+1. **Activate.** A new key has no account. *Create account using faucet* (on the welcome screen,
+   or in Chats and Account while the key has no account) creates the key, shows its words, then asks
+   a node with a faucet (`POST /faucet`) for credits and waits for the block. Otherwise someone sends
+   credits to the address, shown with its QR code in Account, from the app (Account → Send credits)
+   or the wallet: `python -m sqlchaind wallet --api … --key-index 1 transfer <address> 1000000`.
 2. **Create the inbox.** Account → *Create my inbox* runs `apps/messaging/inbox.sql` as one `exec`
    transaction. Others can then write to this account.
-3. **Contacts.** Add a contact with *+*, by account number or public key. The app looks the
+3. **Contacts.** *New chat* (Chats) or *+* (Contacts) adds a contact by account number or public
+   key; from Chats, its conversation opens. The app looks the
    account up and warns if the contact has no inbox, or accepts contacts only. Each contact's menu:
    - *Allow* or *Block*: rows in the inbox's `contacts` table;
    - *Rename*;
@@ -104,11 +150,11 @@ The test does what the app does, through a node that has no miner of its own:
 4. **Inbox mode.** *Anyone can write to me* switches the inbox between open and contacts-only
    (`inbox_config.open`).
 5. **Chat.** A message is encrypted to the recipient's ledger key and sent with
-   `SELECT schema_<id>.send(…)`. It shows *sending…*, then *in block n*, or *not sent* with the
-   reason: no inbox, not allowed, quota, or credits. Sent messages are kept on the phone in clear
+   `SELECT schema_<id>.send(…)`. Its bubble shows a clock while sending, then two ticks and the
+   block number (`#n`), or *not sent* with the reason: no inbox, not allowed, quota, or credits. Sent messages are kept on the phone in clear
    text, because only the recipient can decrypt them on the chain.
 
-## 5. Receiving
+## 6. Receiving
 
 While the app is on screen, every 10 seconds it:
 
@@ -148,7 +194,7 @@ reads, and again only on *Refresh*.
 | Deleting downloaded rows | about 1030 |
 | Reading the log | free |
 
-## 6. Security notes
+## 7. Security notes
 
 - Node operators see who writes to whom, when, and the size bucket of each message, but not the
   content (MESSAGING.md §1).
@@ -156,9 +202,9 @@ reads, and again only on *Refresh*.
   messages or show wrong balances. It cannot forge messages: those are authenticated by the
   sender's key inside the ciphertext, and by the transaction signature that the chain checks.
 - The words are as safe as the phone's app sandbox. Locking them behind the screen lock or
-  biometrics is still to do (§7).
+  biometrics is still to do (§8).
 
-## 7. Not done yet
+## 8. Not done yet
 
 - **Background delivery:** syncing stops when the app leaves the screen. Next steps:
   - `WorkManager` polling;

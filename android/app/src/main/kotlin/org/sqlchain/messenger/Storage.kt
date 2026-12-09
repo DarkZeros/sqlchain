@@ -6,6 +6,10 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import org.sqlchain.core.Network
+import org.sqlchain.core.NodeInfo
+import org.sqlchain.core.sha256
+import org.sqlchain.core.toHex
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -16,7 +20,7 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * The recovery words, encrypted with an AES key that never leaves the Android Keystore. Anyone who
  * can run code as this app can still use them; locking them behind the screen lock or biometrics
- * is a later step (docs/ANDROID.md §2).
+ * is a later step (docs/ANDROID.md §8).
  */
 class SecretStore(context: Context) {
     private val prefs = context.getSharedPreferences("secret", Context.MODE_PRIVATE)
@@ -107,46 +111,103 @@ data class ChatMessage(
     }
 }
 
-/** Settings, sync cursors, contacts and messages, in the app's private storage. */
+/**
+ * Settings, sync cursors, contacts and messages, in the app's private storage. Each network
+ * (main, test, or a custom address) has its own [space]: an account, its contacts and its
+ * messages exist on one chain only.
+ */
 class LocalStore(context: Context) {
     private val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
-    private val contactsFile = File(context.filesDir, "contacts.json")
-    private val messagesFile = File(context.filesDir, "messages.json")
+    private val dir = context.filesDir
 
-    var nodeUrl: String
-        get() = prefs.getString("node_url", BuildConfig.DEFAULT_NODE)!!
-        set(v) = prefs.edit().putString("node_url", v).apply()
+    init {
+        migrate()
+    }
+
+    /** "main", "test" or "custom". */
+    var networkId: String
+        get() = prefs.getString("network", Network.MAIN.id)!!
+        set(v) = prefs.edit().putString("network", v).apply()
+
+    /** The address typed for a custom network (a URL, host or IP, with or without a port). */
+    var customAddress: String
+        get() = prefs.getString("custom_address", BuildConfig.DEFAULT_NODE)!!
+        set(v) = prefs.edit().putString("custom_address", v).apply()
+
+    /** Where this network's data is kept. */
+    val space: String
+        get() = when (networkId) {
+            "custom" -> "custom-" + sha256(customAddress.trim().lowercase().toByteArray()).toHex().take(12)
+            else -> networkId
+        }
+
+    /** The node last used on this network, if any. */
+    var nodeUrl: String?
+        get() = prefs.getString("node_url@$space", null)
+        set(v) = prefs.edit().putString("node_url@$space", v).apply()
+
+    /** The chain this network's data belongs to, once a node told it. */
+    var chainId: String?
+        get() = prefs.getString("chain_id@$space", null)
+        set(v) = prefs.edit().putString("chain_id@$space", v).apply()
+
+    /** The nodes found last time, best first (to fail over without asking the seed). */
+    var nodes: List<NodeInfo>
+        get() = prefs.getString("nodes@$space", null)?.let { s ->
+            val a = JSONArray(s)
+            List(a.length()) { nodeFromJson(a.getJSONObject(it)) }
+        } ?: emptyList()
+        set(v) = prefs.edit().putString("nodes@$space", JSONArray(v.map(::nodeToJson)).toString()).apply()
 
     /** The highest inbox id downloaded (and deleted from the chain, if [deleteAfterFetch]). */
     var lastInboxId: Long
-        get() = prefs.getLong("last_inbox_id", 0)
-        set(v) = prefs.edit().putLong("last_inbox_id", v).apply()
+        get() = prefs.getLong("last_inbox_id@$space", 0)
+        set(v) = prefs.edit().putLong("last_inbox_id@$space", v).apply()
 
     /** Where to continue reading the log for hints of new messages. */
     var nextLogSeq: Long
-        get() = prefs.getLong("next_log_seq", -1)
-        set(v) = prefs.edit().putLong("next_log_seq", v).apply()
+        get() = prefs.getLong("next_log_seq@$space", -1)
+        set(v) = prefs.edit().putLong("next_log_seq@$space", v).apply()
 
     var deleteAfterFetch: Boolean
         get() = prefs.getBoolean("delete_after_fetch", true)
         set(v) = prefs.edit().putBoolean("delete_after_fetch", v).apply()
 
     var lastRead: Map<Long, Long>
-        get() = prefs.getString("last_read", null)?.let { s ->
+        get() = prefs.getString("last_read@$space", null)?.let { s ->
             val o = JSONObject(s)
             o.keys().asSequence().associate { it.toLong() to o.getLong(it) }
         } ?: emptyMap()
-        set(v) = prefs.edit().putString("last_read", JSONObject(v.mapKeys { it.key.toString() }).toString()).apply()
+        set(v) = prefs.edit().putString("last_read@$space", JSONObject(v.mapKeys { it.key.toString() }).toString()).apply()
 
-    fun loadContacts(): List<Contact> = readArray(contactsFile).map { Contact.fromJson(it) }
-    fun saveContacts(cs: List<Contact>) = writeArray(contactsFile, cs.map { it.toJson() })
-    fun loadMessages(): List<ChatMessage> = readArray(messagesFile).map { ChatMessage.fromJson(it) }
-    fun saveMessages(ms: List<ChatMessage>) = writeArray(messagesFile, ms.map { it.toJson() })
+    fun loadContacts(): List<Contact> = readArray(file("contacts")).map { Contact.fromJson(it) }
+    fun saveContacts(cs: List<Contact>) = writeArray(file("contacts"), cs.map { it.toJson() })
+    fun loadMessages(): List<ChatMessage> = readArray(file("messages")).map { ChatMessage.fromJson(it) }
+    fun saveMessages(ms: List<ChatMessage>) = writeArray(file("messages"), ms.map { it.toJson() })
 
+    /** Forget everything: every network's data. */
     fun clear() {
         prefs.edit().clear().apply()
-        contactsFile.delete()
-        messagesFile.delete()
+        dir.listFiles()?.filter { it.name.startsWith("contacts") || it.name.startsWith("messages") }?.forEach { it.delete() }
+    }
+
+    private fun file(what: String) = File(dir, "$what-$space.json")
+
+    /** Before networks, the app had one node URL and one set of contacts and messages: they
+     *  become the custom network of that URL. */
+    private fun migrate() {
+        val oldContacts = File(dir, "contacts.json")
+        val oldMessages = File(dir, "messages.json")
+        if (prefs.contains("network") || (!oldContacts.exists() && !oldMessages.exists() && !prefs.contains("node_url"))) return
+        val oldUrl = prefs.getString("node_url", null) ?: BuildConfig.DEFAULT_NODE
+        val ed = prefs.edit().putString("network", "custom").putString("custom_address", oldUrl)
+        ed.commit()
+        val e = prefs.edit()
+        for (k in listOf("last_inbox_id", "next_log_seq")) if (prefs.contains(k)) e.putLong("$k@$space", prefs.getLong(k, 0)).remove(k)
+        prefs.getString("last_read", null)?.let { e.putString("last_read@$space", it).remove("last_read") }
+        e.putString("node_url@$space", oldUrl).remove("node_url").apply()
+        oldContacts.takeIf { it.exists() }?.renameTo(file("contacts"))
+        oldMessages.takeIf { it.exists() }?.renameTo(file("messages"))
     }
 
     private fun readArray(f: File): List<JSONObject> {
@@ -160,4 +221,13 @@ class LocalStore(context: Context) {
         tmp.writeText(JSONArray(items).toString())
         tmp.renameTo(f)
     }
+
+    private fun nodeToJson(n: NodeInfo) = JSONObject().put("url", n.url).put("ms", n.latencyMs)
+        .put("network", n.network ?: JSONObject.NULL).put("chain_id", n.chainId).put("height", n.height)
+        .put("peers", n.peers).put("faucet", n.faucet).put("version", n.version)
+
+    private fun nodeFromJson(o: JSONObject) = NodeInfo(
+        o.getString("url"), o.optLong("ms"), if (o.isNull("network")) null else o.optString("network"),
+        o.optString("chain_id"), o.optLong("height"), o.optInt("peers"), o.optBoolean("faucet"), o.optString("version"),
+    )
 }

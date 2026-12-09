@@ -122,4 +122,4 @@ regenerates the file, and the test suite checks that it is current.
 - Messages to groups: one body per member, or a shared group key distributed with v1 messages.
 - Forward secrecy: prekeys published in a table in the account's schema, as in X3DH.
 - Hiding who writes to whom: a shared mailbox and trial decryption.
-- Push notifications (ANDROID.md §6).
+- Push notifications (ANDROID.md §8).

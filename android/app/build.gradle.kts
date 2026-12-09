@@ -12,9 +12,11 @@ android {
         applicationId = "org.sqlchain.messenger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
-        // The emulator reaches the development machine at 10.0.2.2: node 1 of `./sqlchain.py local`.
+        versionCode = 2
+        versionName = "0.2.0"
+        // The app starts on the main network (org.sqlchain.core.Network, seed sqlchain.darkzeros.mooo.com).
+        // This is the address the "Custom" network offers first: the emulator reaches the development
+        // machine at 10.0.2.2, where node 1 of `./sqlchain.py local` listens.
         buildConfigField("String", "DEFAULT_NODE", "\"http://10.0.2.2:8401\"")
     }
 
@@ -56,4 +58,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("com.google.zxing:core:3.5.3")              // QR code of the address
+
+    // JVM tests of the app's own logic (./gradlew :app:testDebugUnitTest); the core has its own.
+    testImplementation(kotlin("test"))
 }

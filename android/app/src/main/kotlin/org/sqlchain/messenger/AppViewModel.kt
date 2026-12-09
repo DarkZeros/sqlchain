@@ -20,19 +20,25 @@ import org.sqlchain.core.Inbox
 import org.sqlchain.core.InboxInfo
 import org.sqlchain.core.Key
 import org.sqlchain.core.MessageV1
+import org.sqlchain.core.Network
+import org.sqlchain.core.NodeFinder
+import org.sqlchain.core.NodeInfo
 import org.sqlchain.core.Secp256k1
 import org.sqlchain.core.TxFailed
 import org.sqlchain.core.Wallet
 import org.sqlchain.core.hexToBytes
 import org.sqlchain.core.isHex
+import org.sqlchain.core.probeNode
 import org.sqlchain.core.rows
+import org.sqlchain.core.seedUrl
 import org.sqlchain.core.toHex
 import java.time.OffsetDateTime
 import java.util.concurrent.Executors
 
 sealed interface Route {
     data object Welcome : Route
-    data class Backup(val mnemonic: String, val firstTime: Boolean) : Route
+    /** [faucet]: once the words are written down, ask a faucet for credits (a new account). */
+    data class Backup(val mnemonic: String, val firstTime: Boolean, val faucet: Boolean = false) : Route
     data object Import : Route
     data object Home : Route
     data class Chat(val peerAcc: Long) : Route
@@ -52,7 +58,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     var route: Route by mutableStateOf(Route.Welcome); private set
     var key: Key? by mutableStateOf(null); private set
-    var nodeUrl: String by mutableStateOf(store.nodeUrl); private set
+    /** "main", "test" or "custom" ([customAddress]). */
+    var networkId: String by mutableStateOf(store.networkId); private set
+    var customAddress: String by mutableStateOf(store.customAddress); private set
+    /** The node in use ("" until one is found). */
+    var nodeUrl: String by mutableStateOf(store.nodeUrl ?: ""); private set
+    /** The nodes of this network that answered, best first. */
+    var nodes: List<NodeInfo> by mutableStateOf(store.nodes); private set
+    var searching: Boolean by mutableStateOf(false); private set
+    /** How long the node in use took to answer, in ms. */
+    var latencyMs: Long? by mutableStateOf(null); private set
     var status: JSONObject? by mutableStateOf(null); private set
     var account: JSONObject? by mutableStateOf(null); private set
     /** null: not known yet; false: this account has no inbox. */
@@ -69,11 +84,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var wallet: Wallet? = null
     private var syncJob: Job? = null
+    private var searchJob: Job? = null
+    private var failures = 0
+    private var lastSearch = 0L
     private var lastFullFetch = 0L
     /** A fetch is wanted (hint, refresh, timer) but not done yet. */
     private var pendingFetch = false
     /** The node must have this block before reading the inbox from it: a follower's state is up
-     *  to a block behind, and the inbox it reads may not exist there yet (docs/ANDROID.md §5). */
+     *  to a block behind, and the inbox it reads may not exist there yet (docs/ANDROID.md §6). */
     private var readAfterHeight = 0L
 
     init {
@@ -81,15 +99,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             key = Key.fromMnemonic(m, i)
             route = Route.Home
         }
+        if (nodeUrl.isEmpty()) findNodes()
     }
 
     val address: String get() = key?.pub?.toHex() ?: ""
+    val network: Network? get() = Network.byId(networkId)
+    val networkLabel: String get() = network?.label ?: "Custom network"
+    /** Whether a node of this network runs a faucet (as far as the app knows). */
+    val faucetAvailable: Boolean get() = status?.has("faucet") == true || nodes.any { it.faucet }
     val accId: Long? get() = account?.optLong("id")?.takeIf { account?.has("id") == true }
 
     // keys -------------------------------------------------------------------------------------
 
-    fun newKey() {
-        route = Route.Backup(Bip39.generate(), firstTime = true)
+    fun newKey(faucet: Boolean = false) {
+        route = Route.Backup(Bip39.generate(), firstTime = true, faucet = faucet)
     }
 
     fun showBackup() {
@@ -100,8 +123,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         route = Route.Import
     }
 
-    /** Store the key and start using it. Returns an error message, or null. */
-    fun useMnemonic(mnemonic: String, index: Int): String? {
+    /** Store the key and start using it; with [faucet], ask a faucet for credits for it. Returns
+     *  an error message, or null. */
+    fun useMnemonic(mnemonic: String, index: Int, faucet: Boolean = false): String? {
         val m = Bip39.normalize(mnemonic)
         if (!Bip39.isValid(m)) return "These are not valid recovery words (12 to 24 words, with a checksum)."
         if (index !in 0..1000) return "The account number must be between 0 and 1000."
@@ -110,6 +134,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         resetChainState()
         route = Route.Home
         startSync()
+        if (faucet) requestFaucet()
         return null
     }
 
@@ -121,7 +146,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         contacts = emptyList()
         messages = emptyList()
         lastRead = emptyMap()
-        nodeUrl = store.nodeUrl
+        networkId = store.networkId
+        customAddress = store.customAddress
+        nodeUrl = ""
+        nodes = emptyList()
         resetChainState()
         route = Route.Welcome
     }
@@ -133,6 +161,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         status = null
         account = null
         hasInbox = null
+        latencyMs = null
         store.lastInboxId = 0
         store.nextLogSeq = -1
     }
@@ -168,16 +197,78 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // node -------------------------------------------------------------------------------------
 
-    fun setNode(url: String) {
-        val u = url.trim().trimEnd('/')
-        if (!u.startsWith("http://") && !u.startsWith("https://")) {
-            notice = "The node URL starts with http:// or https://"
+    /** Use the main or test network, or a node at [address] ("custom"). Each has its own
+     *  contacts and messages; the key is the same. */
+    fun selectNetwork(id: String, address: String? = null) {
+        val addr = address?.trim()?.takeIf { it.isNotEmpty() } ?: customAddress
+        if (id == networkId && (id != "custom" || addr == customAddress)) {
+            findNodes()
             return
         }
-        store.nodeUrl = u
-        nodeUrl = u
-        resetChainState()
-        refresh(fetch = true)
+        store.networkId = id
+        if (id == "custom") store.customAddress = addr
+        networkId = id
+        customAddress = store.customAddress
+        // Another space: its own contacts, messages and cursors (not reset: they are this network's).
+        wallet = null
+        pendingFetch = false
+        readAfterHeight = 0
+        status = null
+        account = null
+        hasInbox = null
+        latencyMs = null
+        contacts = store.loadContacts()
+        messages = store.loadMessages()
+        lastRead = store.lastRead
+        nodes = store.nodes
+        nodeUrl = store.nodeUrl ?: ""
+        findNodes(switchTo = true)
+    }
+
+    /** Ask the seeds (or the custom address) for the network's nodes, probe them, and use the
+     *  best if [switchTo] or if no node is in use. */
+    fun findNodes(switchTo: Boolean = false) {
+        if (searchJob?.isActive == true) return
+        lastSearch = System.currentTimeMillis()
+        searchJob = viewModelScope.launch {
+            searching = true
+            try {
+                val net = network
+                val start = when (net) {
+                    null -> listOf(seedUrl(customAddress, Network.MAIN.port))
+                    else -> net.seedUrls()
+                } + listOfNotNull(nodeUrl.takeIf { it.isNotEmpty() }) + nodes.map { it.url }
+                val found = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    NodeFinder().find(start.distinct(), net, store.chainId)
+                }
+                if (found.isNotEmpty()) {
+                    nodes = found
+                    store.nodes = found
+                    if (switchTo || nodeUrl.isEmpty() || found.none { it.url == nodeUrl } || failures > 0) {
+                        useNode(found.first().url, quiet = true)
+                    }
+                } else if (nodeUrl.isEmpty()) {
+                    connectionError = when (net) {
+                        null -> "No SQLChain node answers at ${seedUrl(customAddress, Network.MAIN.port)}."
+                        else -> "No node of the ${net.label.lowercase()} answers. Check your connection."
+                    }
+                }
+            } finally {
+                searching = false
+            }
+        }
+    }
+
+    /** Use the node at [url] (of this network). */
+    fun useNode(url: String, quiet: Boolean = false) {
+        if (url == nodeUrl && wallet != null) return
+        store.nodeUrl = url
+        nodeUrl = url
+        wallet = null
+        failures = 0
+        connectionError = null
+        if (!quiet) notice = "Using $url"
+        refresh(fetch = false)
     }
 
     fun changeDeleteAfterFetch(on: Boolean) {
@@ -187,11 +278,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun wallet(): Wallet {
         val k = key ?: throw IllegalStateException("no key")
+        if (nodeUrl.isEmpty()) throw ApiException(0, "network", "no node yet")
         return wallet?.takeIf { it.api.url == nodeUrl && it.key === k } ?: Wallet(Api(nodeUrl), k).also { wallet = it }
     }
 
     fun startSync() {
         if (syncJob?.isActive == true || key == null) return
+        if (nodeUrl.isEmpty() || System.currentTimeMillis() - lastSearch > RESEARCH_EVERY_MS) findNodes()
         syncJob = viewModelScope.launch {
             while (isActive) {
                 refreshNow(fetch = false)
@@ -211,11 +304,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Status and balance; the inbox if the log hints at new messages, if [fetch], or every few minutes. */
     private suspend fun refreshNow(fetch: Boolean) {
-        if (key == null) return
+        if (key == null || nodeUrl.isEmpty()) return
         try {
             withContext(chainThread) {
                 val w = wallet()
+                val t0 = System.nanoTime()
                 val st = w.status()
+                val ms = (System.nanoTime() - t0) / 1_000_000
+                val chain = store.chainId
+                if (chain != null && st.optString("chain_id") != chain) {
+                    throw ApiException(0, "chain", "${w.api.url} is on another chain")
+                }
+                if (chain == null) store.chainId = st.optString("chain_id")
                 val acc = w.account()
                 val id = acc?.getLong("id")
                 var known = hasInbox
@@ -247,6 +347,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 withContext(kotlinx.coroutines.Dispatchers.Main) {
                     status = st
+                    latencyMs = ms
+                    failures = 0
                     account = acc
                     hasInbox = if (id == null) null else known
                     inboxOpen = open
@@ -256,6 +358,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         } catch (e: Exception) {
             connectionError = describe(e)
+            // The node is down or on another chain: after two failures, find another.
+            if (e is ApiException && (e.code == "network" || e.code == "chain")) {
+                failures++
+                if (e.code == "chain") nodes = nodes.filter { it.url != nodeUrl }
+                if (failures >= 2 || e.code == "chain") findNodes()
+            }
         }
     }
 
@@ -319,7 +427,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // contacts -----------------------------------------------------------------------------------
 
     /** Add a contact by public key (66 hex digits) or account number. */
-    fun addContact(name: String, ref: String) = act("Looking up the account") { w ->
+    /** Look the account up and save it as a contact; with [openChat], open the conversation with it. */
+    fun addContact(name: String, ref: String, openChat: Boolean = false) = act("Looking up the account") { w ->
         val r = ref.trim().removePrefix("#")
         require(r.toLongOrNull() != null || (isHex(r, 33) && Secp256k1.isPublicKey(r.hexToBytes()))) {
             "Enter an account number or a public key (66 hex digits)."
@@ -330,6 +439,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         withMain {
             contacts = contacts.filter { it.accId != c.accId } + c
             store.saveContacts(contacts)
+            if (openChat) open(Route.Chat(c.accId))
         }
         when {
             info == null -> "${c.name} has no inbox yet: they cannot receive messages."
@@ -408,6 +518,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // credits ------------------------------------------------------------------------------------
 
+    /**
+     * Credits from a faucet (sqlchaind/faucet.py): the node in use if it runs one, else another
+     * node of the network that does. Creates the account. Waits until a block includes it.
+     */
+    fun requestFaucet() {
+        viewModelScope.launch {
+            if (nodeUrl.isEmpty()) {
+                busy = "Looking for a node"
+                findNodes()
+                searchJob?.join()
+                busy = null
+            }
+            faucetNow()
+        }
+    }
+
+    private fun faucetNow() = act("Getting credits from the faucet") { w ->
+        val candidates = (listOf(w.api.url) + nodes.filter { it.faucet }.map { it.url }).distinct()
+        var last: Exception? = null
+        for (url in candidates) {
+            val api = if (url == w.api.url) w.api else Api(url)
+            val r = try {
+                api.faucet(address)
+            } catch (e: ApiException) {
+                last = e
+                if (e.code == "no_faucet" || e.code == "network") continue
+                throw e
+            }
+            withMain { busy = "Waiting for a block to include your credits" }
+            val out = Wallet(api, w.key).waitFor(r.getString("tx_hash"))
+            if (out.optString("status") != "ok") throw TxFailed(out)
+            return@act "${formatCredits(r.optLong("amount"))} credits received. Welcome!"
+        }
+        throw when (val e = last) {
+            is ApiException -> if (e.code == "no_faucet") IllegalArgumentException("No node of this network runs a faucet.") else e
+            else -> IllegalArgumentException("No node of this network runs a faucet.")
+        }
+    }
+
     fun transfer(to: String, amount: Long) = act("Sending credits") { w ->
         val t = to.trim()
         val pub = when {
@@ -443,10 +592,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun withMain(f: () -> Unit) = withContext(kotlinx.coroutines.Dispatchers.Main) { f() }
 
+    private fun formatCredits(c: Long): String = "%,d".format(c)
+
     private fun describe(e: Exception): String = when (e) {
         is TxFailed -> humanError(e.message ?: "")
         is ApiException -> when (e.code) {
-            "network" -> "Cannot reach the node at $nodeUrl."
+            "network" -> if (nodeUrl.isEmpty()) "Looking for a node…" else "Cannot reach the node at $nodeUrl."
+            "chain" -> e.message
+            "rate_limited" -> e.message
+            "faucet_empty" -> "The faucet has run out of credits for now. Try again later."
             "SQ003" -> "This key has no account yet: someone has to send it credits."
             "SQ006", "SQ007" -> "Not enough credits."
             else -> e.message
@@ -469,6 +623,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val SYNC_EVERY_MS = 10_000L
+        /** Look for (better) nodes again when the app comes back after this long. */
+        const val RESEARCH_EVERY_MS = 10 * 60_000L
         /** Paid fetches without a hint: catches messages the log hint cannot see. */
         const val FULL_FETCH_EVERY_MS = 5 * 60_000L
     }
