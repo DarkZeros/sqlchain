@@ -282,14 +282,37 @@ class Rooms(val wallet: Wallet) {
 
     /** The rooms of [owners] that this account is in. One query for all; if an owner's kit makes
      *  it fail, one each, and the owners whose kit fails are left out. */
-    fun myRooms(owners: Collection<Long>): List<RoomRef> {
+    fun myRooms(owners: Collection<Long>): List<RoomRef> = roomsOf(owners).values.flatten()
+
+    /**
+     * The rooms of each of [owners] that this account is in, for the owners that answered: an
+     * owner without the rooms kit (never installed, dropped, or its account gone) answers with
+     * none. An owner whose query fails otherwise is left out: what became of its rooms is not
+     * known. A failure that is not the query's own (the node unreachable, not enough credits) is
+     * thrown, so that it never reads as "no rooms".
+     */
+    fun roomsOf(owners: Collection<Long>): Map<Long, List<RoomRef>> {
         val os = owners.toSortedSet()
-        if (os.isEmpty()) return emptyList()
+        if (os.isEmpty()) return emptyMap()
         fun get(xs: Collection<Long>): List<RoomRef> =
             wallet.query(xs.joinToString(" UNION ALL ") { RoomSql.myRooms(it) }).rows().map { r ->
                 RoomRef(r.getLong(0), r.getLong(1), r.getString(2), r.getString(3), r.getInt(4), r.optLong(5))
             }
-        return runCatching { get(os) }.getOrElse { os.flatMap { o -> runCatching { get(listOf(o)) }.getOrDefault(emptyList()) } }
+        val all = try {
+            get(os)
+        } catch (e: TxFailed) {
+            null
+        }
+        if (all != null) return os.associateWith { o -> all.filter { it.owner == o } }
+        val out = LinkedHashMap<Long, List<RoomRef>>()
+        for (o in os) {
+            try {
+                out[o] = get(listOf(o))
+            } catch (e: TxFailed) {
+                if (kitMissing(e.message ?: "")) out[o] = emptyList()
+            }
+        }
+        return out
     }
 
     /** room_state, or a [TxFailed] ("is not a member") when this account is not in the room. */
@@ -427,6 +450,12 @@ class Rooms(val wallet: Wallet) {
     }
 
     companion object {
+        /** Whether a failed read of an owner's rooms says its rooms kit is not there: its schema
+         *  (the account gone) or the function. Such an owner has no rooms. */
+        fun kitMissing(error: String): Boolean =
+            Regex("""schema "schema_\d+" does not exist""").containsMatchIn(error) ||
+                Regex("""function schema_\d+\.my_rooms\(\) does not exist""").containsMatchIn(error)
+
         /** room_read rows with bodies, decrypted: a body that is gone reads as deleted, one that
          *  does not open as this author's post in this room, unreadable. */
         fun entries(keys: Map<Int, ByteArray>, owner: Long, room: Long, rows: List<JSONArray>,

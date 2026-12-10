@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -106,5 +107,15 @@ class RoomsTest {
         assertEquals(null, RoomSql.bodies(1, 5, emptyList()))
         assertEquals("DELETE FROM posts WHERE owner = 1 AND room = 5", RoomSql.deleteRoomPosts(1, 5))
         assertEquals("SELECT schema_1.room_post(5, ", RoomSql.poolFilter(1, 5))
+    }
+
+    /** The node's errors for an owner without rooms (its account gone, or no kit): only those. */
+    @Test
+    fun anOwnerWithoutTheKitHasNoRooms() {
+        assertTrue(Rooms.kitMissing("schema \"schema_999999\" does not exist"))
+        assertTrue(Rooms.kitMissing("function schema_15.my_rooms() does not exist"))
+        assertFalse(Rooms.kitMissing("function schema_15.room_state(integer) does not exist"))
+        assertFalse(Rooms.kitMissing("permission denied for schema schema_15"))
+        assertFalse(Rooms.kitMissing("canceling statement due to statement timeout"))
     }
 }
