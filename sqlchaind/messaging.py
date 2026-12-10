@@ -1,9 +1,11 @@
-"""Messaging, version 1 (T71): the encrypted message format and the inbox kit's SQL.
+"""Messaging v1.1: requests, the encrypted message format of the inbox kit (docs/MESSAGING.md §2).
 
-This is the reference implementation of docs/MESSAGING.md. The Android app implements the same
-format and must reproduce tests/vectors/messaging_v1.json.
+The inbox (apps/messaging/inbox.sql) is the way in for accounts that share no room yet: a contact
+request (KIND_TEXT) or an invitation to a room (KIND_INVITE). Conversations happen in rooms
+(rooms.py). The format is version 1's; the Android app implements the same and must reproduce
+tests/vectors/messaging_v1.json.
 
-A message body, as stored in the recipient's `inbox.body`:
+A request body, as stored in the recipient's `inbox.body`:
 
     body      = version (0x01) || ephemeral_pub (33) || nonce (12) || ciphertext || tag (16)
     shared    = x coordinate of ECDH(ephemeral key, recipient_pub)                       (32)
@@ -36,7 +38,8 @@ from .tx import Tx
 
 VERSION = 1
 INFO = b"SQLCHAIN/msg/v1"
-KIND_TEXT = 1
+KIND_TEXT = 1                                   # a contact request: UTF-8 text
+KIND_INVITE = 2                                 # int8 owner || int8 room || UTF-8 text
 BUCKETS = (256, 512, 1024, 2048, 4096)          # body sizes; 4096 is the kit's default limit
 HEADER = 1 + 33 + 12                            # version, ephemeral_pub, nonce
 TAG = 16
@@ -58,6 +61,18 @@ class Message:
     @property
     def text(self) -> str:
         return self.content.decode("utf-8")
+
+
+def invite_content(owner: int, room: int, note: str = "") -> bytes:
+    """The content of a KIND_INVITE request: room (owner, room), and a note."""
+    return struct.pack(">qq", owner, room) + note.encode("utf-8")
+
+
+def parse_invite(content: bytes) -> tuple[int, int, str]:
+    if len(content) < 16:
+        raise MessageError("not an invitation")
+    owner, room = struct.unpack(">qq", content[:16])
+    return owner, room, content[16:].decode("utf-8")
 
 
 def _shared_key(priv: bytes, pub: bytes, ephemeral_pub: bytes, recipient_pub: bytes) -> bytes:

@@ -1,32 +1,41 @@
--- SQLChain messaging kit, version 1 (T70): a private inbox in one account's schema.
+-- SQLChain messaging kit v1.1: inbox, for requests (docs/MESSAGING.md §2).
 --
--- The account that wants to receive messages runs this file once, as an `exec` transaction:
+-- The way in for accounts that are not in a room with this one yet: contact requests, room
+-- invitations. Conversations themselves happen in rooms (rooms.sql, posts.sql). The account that
+-- wants to receive requests runs this file once, as an `exec` transaction:
 --
 --     python -m sqlchaind wallet --key-index 1 exec "$(cat apps/messaging/inbox.sql)"
 --
 -- It creates, in that account's own schema:
 --
---   inbox          the messages received: sender account, block height, time, body
+--   inbox          the requests received: sender account, block height, time, body
 --   contacts       accounts explicitly allowed (or blocked) to write
---   inbox_config   one row: open to everyone or contacts only; message size and quota limits
---   send(body)     for everyone: deliver a message. The only way to write to the inbox.
+--   inbox_config   one row: open to everyone or allowed accounts only; size limits
+--   send(body)     for everyone: deliver a request. The only way to write to the inbox.
 --   inbox_info()   for everyone: version, open or not, maximum body size
+--
+-- The owner decides who may write: everyone (open, the default) or only the accounts it allowed,
+-- and blocks accounts either way. It limits the size of a request, how many a sender may have
+-- stored, and how many the inbox stores in all: past that, send() refuses, and the sender still
+-- pays its fee. The owner pays the rent of what is stored, so the app deletes requests once it
+-- has them.
 --
 -- Why a function and not `GRANT INSERT ON inbox TO PUBLIC`: a statement on someone else's table
 -- fires that table's triggers with the privileges of the account that runs the statement. The
 -- sandbox refuses such triggers (docs/ARCHITECTURE.md §5), so the owner could add none. send() is
 -- SECURITY DEFINER: it runs as the owner, and so do any triggers. The sender is
--- sqlchain.tx_account(), the account that signed the transaction, which no function in between
--- can change.
+-- sqlchain.caller(): the account that signed, when its transaction calls send(), or the account
+-- whose function calls it. (Not tx_account(): a function the signer calls could then send
+-- requests in the signer's name.)
 --
 -- Bodies are ciphertext (docs/MESSAGING.md §2): every node operator can read every table.
--- The owner pays rent for the stored messages, so the app deletes them once it has them.
 
 CREATE TABLE inbox_config (
   one            boolean PRIMARY KEY DEFAULT true CHECK (one),
-  open           boolean NOT NULL DEFAULT true,   -- false: only allowed contacts may write
+  open           boolean NOT NULL DEFAULT true,   -- false: only allowed accounts may write
   max_body_bytes int     NOT NULL DEFAULT 4096 CHECK (max_body_bytes > 0),
-  max_pending    int     NOT NULL DEFAULT 50 CHECK (max_pending > 0)   -- stored messages per sender
+  max_pending    int     NOT NULL DEFAULT 10 CHECK (max_pending > 0),    -- stored per sender
+  max_total      int     NOT NULL DEFAULT 100 CHECK (max_total > 0)      -- stored in all
 );
 INSERT INTO inbox_config DEFAULT VALUES;
 
@@ -38,7 +47,7 @@ CREATE TABLE contacts (
 CREATE TABLE inbox (
   id      bigserial PRIMARY KEY,
   sender  bigint      NOT NULL,                   -- account id that signed the transaction
-  height  bigint      NOT NULL,                   -- block the message is in
+  height  bigint      NOT NULL,                   -- block the request is in
   sent_at timestamptz NOT NULL,                   -- the transaction's logged time
   body    bytea       NOT NULL
 );
@@ -48,7 +57,7 @@ CREATE FUNCTION send(p_body bytea) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
 DECLARE
   c inbox_config;
-  who bigint := sqlchain.tx_account();
+  who bigint := sqlchain.caller();
   v_id bigint;
 BEGIN
   SELECT * INTO c FROM inbox_config;
@@ -64,6 +73,9 @@ BEGIN
   IF (SELECT count(*) FROM inbox WHERE sender = who) >= c.max_pending THEN
     RAISE EXCEPTION 'too many stored messages from account %', who;
   END IF;
+  IF (SELECT count(*) FROM inbox) >= c.max_total THEN
+    RAISE EXCEPTION 'this inbox is full';
+  END IF;
   INSERT INTO inbox (sender, height, sent_at, body)
   VALUES (who, sqlchain.block_height(), now(), p_body)
   RETURNING id INTO v_id;
@@ -71,9 +83,9 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION inbox_info(OUT version int, OUT open boolean, OUT max_body_bytes int)
+CREATE FUNCTION inbox_info(OUT version text, OUT open boolean, OUT max_body_bytes int)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path FROM CURRENT AS $$
-  SELECT 1, open, max_body_bytes FROM inbox_config
+  SELECT '1.1', open, max_body_bytes FROM inbox_config
 $$;
 
 -- Tables stay private (no grants); the two functions are public.

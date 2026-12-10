@@ -88,7 +88,7 @@ def test_end_to_end_through_the_kit(make_node):
     n.init(genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 10**9)]))
     alice, bob, carol = Wallet(n, ALICE), Wallet(n, BOB), Wallet(n, CAROL)
     assert alice.exec(m.install_sql())["status"] == "ok"
-    assert bob.exec(m.info_sql(alice.acc_id))["result"]["rows"] == [[1, True, 4096]]
+    assert bob.exec(m.info_sql(alice.acc_id))["result"]["rows"] == [['1.1', True, 4096]]
     # Bob writes to Alice: encrypted to the public key the ledger has for her account.
     alice_pub = bytes.fromhex(n.q1("SELECT encode(pub, 'hex') FROM sqlchain.ledger WHERE id = %s", alice.acc_id))
     r = bob.exec(m.send_sql(alice.acc_id, m.seal(BOB, alice_pub, "hi Alice, it's Bob", 1)))

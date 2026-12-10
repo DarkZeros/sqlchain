@@ -1,4 +1,4 @@
-"""T70: the messaging kit (apps/messaging/inbox.sql) on a node, and replayed on another node."""
+"""T70: the messaging kit v1.1: requests inbox (apps/messaging/inbox.sql) on a node, and replayed on another node."""
 
 import pytest
 
@@ -33,10 +33,10 @@ def chain(make_node):
 
 def test_kit_installs(chain):
     n, alice, bob, _ = chain
-    assert ok(bob.exec(f"SELECT * FROM schema_{alice.acc_id}.inbox_info()")) == [[1, True, 4096]]
+    assert ok(bob.exec(f"SELECT * FROM schema_{alice.acc_id}.inbox_info()")) == [['1.1', True, 4096]]
     n.call("configure_node", {"free_reads": "on"}, conn=n.su)
     r = n.call("free_read", f"SELECT * FROM schema_{alice.acc_id}.inbox_info()")
-    assert r["rows"] == [[1, True, 4096]]                       # also without an account
+    assert r["rows"] == [['1.1', True, 4096]]                       # also without an account
     assert alice.exec(KIT)["status"] == "error"                 # once only
 
 
@@ -67,16 +67,18 @@ def test_tables_are_private(chain):
         n.call("free_read", f"SELECT * FROM schema_{a}.inbox")
 
 
-def test_sender_is_the_signer(chain):
+def test_sender_is_the_caller(chain):
     """Carol wraps send() in her own SECURITY DEFINER function: when Bob calls it, the message is
-    still from Bob, the account that signed; Carol cannot send in anyone's name."""
+    from Carol, whose code sent it. Carol cannot send in Bob's name (sqlchain.caller())."""
     _, alice, bob, carol = chain
     ok(carol.exec(f"""
         CREATE FUNCTION relay(b bytea) RETURNS bigint LANGUAGE sql SECURITY DEFINER
           AS $$ SELECT schema_{alice.acc_id}.send(b) $$;
         GRANT USAGE ON SCHEMA schema_{carol.acc_id} TO PUBLIC;"""))
     ok(bob.exec(f"SELECT schema_{carol.acc_id}.relay('\\x01')"))
-    assert ok(alice.exec("SELECT sender FROM inbox")) == [[bob.acc_id]]
+    ok(send(bob, alice, b"\x02"))
+    assert ok(alice.exec("SELECT sender, body FROM inbox ORDER BY id")) == [[carol.acc_id, "\\x01"],
+                                                                         [bob.acc_id, "\\x02"]]
 
 
 def test_contacts_only_and_blocking(chain):
@@ -104,6 +106,12 @@ def test_limits(chain):
     fails(bob, f"SELECT schema_{a}.send('\\x33')", "too many stored messages")
     ok(alice.exec("DELETE FROM inbox"))
     ok(send(bob, alice, b"3"))
+    # At most max_total requests in all, from everyone.
+    ok(alice.exec("UPDATE inbox_config SET max_pending = 10, max_total = 3"))
+    ok(send(bob, alice, b"4"))
+    ok(send(bob, alice, b"5"))
+    fails(bob, f"SELECT schema_{a}.send('\\x36')", "this inbox is full")
+    ok(alice.exec("DELETE FROM inbox"))
     # Not in a read-only query, and a failed send still costs the sender its fee.
     before = bob.node.account(BOB)["credits"]
     r = bob.query(f"SELECT schema_{a}.send('\\x01')")
