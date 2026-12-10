@@ -108,6 +108,20 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
      AND w.n > 0
 $$;
 
+-- Node-local, for GET /events: the account tables written since p_counts (write_counts() at the
+-- start of block p_height), as 'schema_<id>.<table>'. Not part of consensus.
+CREATE FUNCTION sqlchain.note_block_tables(p_height bigint, p_pow_hash bytea, p_counts jsonb) RETURNS void
+LANGUAGE sql SET search_path = pg_catalog AS $$
+  INSERT INTO node.block_tables (height, pow_hash, tables)
+  SELECT p_height, p_pow_hash, coalesce(array_agg(n.nspname || '.' || c.relname ORDER BY n.nspname, c.relname), '{}')
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE c.relkind IN ('r', 'm') AND n.nspname LIKE 'schema\_%'
+     AND pg_stat_get_xact_tuples_inserted(c.oid) + pg_stat_get_xact_tuples_updated(c.oid)
+         + pg_stat_get_xact_tuples_deleted(c.oid) <> coalesce((p_counts ->> c.oid::text)::bigint, 0)
+  ON CONFLICT (height) DO UPDATE SET pow_hash = excluded.pow_hash, tables = excluded.tables, noted_at = now();
+  DELETE FROM node.block_tables WHERE height < p_height - 1000;
+$$;
+
 -- Accounts whose schema may have changed since a block was last sealed: those seal_block hashes
 -- again, the others keep their storage_bytes and state_hash. p_counts is write_counts() at the
 -- start of the block. PostgreSQL records what the block changed, whoever changed it:
@@ -610,6 +624,7 @@ BEGIN
       RAISE EXCEPTION 'block %: header differs: % here, % in the block', h, sqlchain.block_json(b), hd
         USING ERRCODE = 'SQ011';
     END IF;
+    PERFORM sqlchain.note_block_tables(h, pow, counts);
   EXCEPTION WHEN others THEN
     PERFORM sqlchain.restore_sequences(seqs);
     RAISE;

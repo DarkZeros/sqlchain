@@ -29,6 +29,8 @@ from .faucet import Faucet
 from .keys import Key
 from .tx import pow_hash, seal_message
 
+TABLE = re.compile(r"schema_[1-9][0-9]{0,18}\.[a-z_][a-z0-9_$]{0,62}")    # GET /events?tables=
+
 log = logging.getLogger("sqlchaind.api")
 
 MAX_BODY = 1 << 20
@@ -330,19 +332,32 @@ def create_app(node: Node) -> FastAPI:
 
     @app.get("/events")
     async def events(request: Request, kind: str | None = None, acc_id: int | None = None,
-                     contains: str | None = Query(None, min_length=1, max_length=256),
+                     contains: list[str] | None = Query(None),
+                     tables: str | None = Query(None, max_length=16384),
                      ping: float | None = Query(None, ge=live.MIN_PING, le=live.MAX_PING)):
         """What changes on this node, as it happens (Server-Sent Events, T44): `hello` {height,
         pow_hash} first, then `pool` {tx_hash, kind, acc_id, nonce} for each transaction new in
-        the pool that matches the filters (as GET /mempool's), and `block` {height, pow_hash}
-        when the tip changes. A comment line every `ping` seconds keeps the connection open: PING,
+        the pool that matches the filters (as GET /mempool's; `contains` may be given several
+        times: any of them), `rows` {height, pow_hash, tables} when a block imported here wrote
+        to tables the client follows (`tables`: comma-separated schema_<id>.<table>; a stream
+        with only `tables` gets no `pool` events), and `block` {height, pow_hash} when the tip
+        changes. A comment line every `ping` seconds keeps the connection open: PING,
         or what the client asks for (a phone in the background, whose radio each line wakes, asks
         for fewer). The
         events name what changed; a client reads it as usual (GET /mempool, /log). None are kept
         for later: after a reconnection, read everything once again. A node streams to at most
         MAX_LISTENERS clients (503 busy past that)."""
         every = live.PING if ping is None else ping
-        listener = node.events.listen(kind, acc_id, contains)
+        if contains is not None and (len(contains) > live.MAX_CONTAINS
+                                     or any(not 1 <= len(c) <= 256 for c in contains)):
+            raise ChainError("SQ001", f"contains: at most {live.MAX_CONTAINS} values of 1 to 256 characters")
+        follow = None
+        if tables is not None:
+            follow = [t for t in tables.split(",") if t]
+            if len(follow) > live.MAX_TABLES or not all(TABLE.fullmatch(t) for t in follow):
+                raise ChainError("SQ001", f"tables: at most {live.MAX_TABLES} names schema_<id>.<table>, "
+                                          "separated by commas")
+        listener = node.events.listen(kind, acc_id, contains, follow)
         try:
             tip = await node.events.tip()
         except BaseException:

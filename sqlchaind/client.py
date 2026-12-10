@@ -113,8 +113,9 @@ class Client:
 
     def events(self, read_timeout: float = 60, **params) -> Iterator[tuple[str, dict]]:
         """GET /events: (event, data) as the node sends them (`hello` first, then `pool` and
-        `block`), until the connection ends or the caller closes the generator. The filters are
-        GET /mempool's (`kind`, `acc_id`, `contains`). Raises ApiError if the node refuses, and
+        `block`, and `rows`), until the connection ends or the caller closes the generator. The
+        filters are GET /mempool's (`kind`, `acc_id`, `contains`, here a list: any of them) and
+        `tables` (comma-separated schema_<id>.<table>: `rows` when a block writes to them). Raises ApiError if the node refuses, and
         httpx.ReadTimeout if nothing, not even a ping, comes for `read_timeout` seconds."""
         params = {k: v for k, v in params.items() if v is not None}
         with self.http.stream("GET", self.url + "/events", params=params,

@@ -678,3 +678,115 @@ def test_refused_blocks_are_reported(make_node, make_api):
     b.api_node._settings_at = 0
     err = Client(b.url).status()["sync_error"]
     assert "block 2" in err and "ledger_hash" in err
+
+
+def test_events_follow_tables_and_several_places(api):
+    """A client follows several places at once: pooled transactions that name any of them
+    (`contains`, given several times), and tables (`tables`): each block imported here that wrote
+    to one of those is told as `rows`, with the tables it wrote among those followed. A stream
+    that only follows tables is told no pool events."""
+    from sqlchaind import rooms as R
+    alice, bob = Client(api.url, ALICE), Client(api.url, BOB)
+    for c, kits in ((alice, ("posts", "rooms")), (bob, ("posts",))):
+        for k in kits:
+            c.exec(R.kit_sql(k))
+    alice.exec(install_sql())
+    api.mine()
+    a, b = alice.account()["id"], bob.account()["id"]
+    room, key = R.new_id(), R.new_room_key()
+    wraps = {x: R.wrap_key(p, a, room, 1, x, key) for x, p in ((a, ALICE.pub), (b, BOB.pub))}
+    alice.exec(R.create_sql(room, "direct", wraps))
+    api.mine()
+    follow = f"schema_{a}.room_log,schema_{b}.posts,schema_{a}.profile"
+    both = Listening(api.url, tables=follow, contains=[f"schema_{a}.room_post(", f"schema_{a}.send("])
+    only_tables = Listening(api.url, tables=follow)
+
+    pid = R.new_id()
+    post = bob.exec(R.post_sql(a, room, pid, R.seal_post(key, a, room, 1, b, pid, "hi", 1)))
+    req = bob.exec(send_sql(a, seal(BOB, ALICE.pub, "hello", sent_ms=1)))
+    bob.transfer(CAROL.pub, 5)                                   # names neither place
+    assert wait_for(lambda: len(both.of("pool")) == 2, timeout=5)
+    assert [e["tx_hash"] for e in both.of("pool")] == [post["tx_hash"], req["tx_hash"]]
+    api.mine()
+    tip = Client(api.url).status()
+    for l in (both, only_tables):
+        assert wait_for(lambda: l.of("rows") and l.of("block"), timeout=5)
+        assert l.of("rows") == [{"height": tip["height"], "pow_hash": tip["tip_hash"],
+                                 "tables": sorted([f"schema_{a}.room_log", f"schema_{b}.posts"])}]
+    assert only_tables.of("pool") == []
+    # A block that writes none of them: no rows event.
+    bob.transfer(CAROL.pub, 5)
+    api.mine()
+    assert wait_for(lambda: len(both.of("block")) == 2, timeout=5)
+    assert len(both.of("rows")) == 1
+    both.close()
+    only_tables.close()
+
+
+@pytest.mark.parametrize("params", [
+    {"tables": "schema_1.posts,public.t"}, {"tables": "schema_01.posts"}, {"tables": "schema_1.Posts"},
+    {"tables": "schema_1"}, {"tables": ",".join(f"schema_{i}.t" for i in range(1, 300))},
+    {"contains": [str(i) for i in range(100)]}, {"contains": ["x" * 257]},
+])
+def test_events_filters_are_checked(api, params):
+    with pytest.raises(ApiError) as e:
+        next(Client(api.url).events(**params))
+    assert e.value.status == 400
+
+
+def test_posts_are_read_from_the_pool_before_their_block(api):
+    """A member reads a room's posts from the pool before a block includes them (rooms.pooled_posts
+    over GET /mempool), and the block then adds the same post to the room. Only what a member
+    signed with its own key, exactly as post_sql() writes it, and that opens as its post is shown:
+    not an outsider's, not a body copied from another member, not a payload that does more, not an
+    entry whose key or signature the node changed."""
+    from sqlchaind import rooms as R
+    c = Client(api.url)
+    alice, bob, carol = Client(api.url, ALICE), Client(api.url, BOB), Client(api.url, CAROL)
+    bob.transfer(CAROL.pub, 10**6)
+    api.mine()
+    for x, kits in ((alice, ("posts", "rooms")), (bob, ("posts",)), (carol, ("posts",))):
+        for k in kits:
+            x.exec(R.kit_sql(k))
+    api.mine()
+    a, b, cc = (alice.account(k.pub)["id"] for k in (ALICE, BOB, CAROL))
+    room, key = R.new_id(), R.new_room_key()
+    alice.exec(R.create_sql(room, "group", {x: R.wrap_key(p, a, room, 1, x, key)
+                                           for x, p in ((a, ALICE.pub), (b, BOB.pub))}))
+    api.mine()
+    keys, members = {1: key}, {a: ALICE.pub, b: BOB.pub}
+
+    def post(client, author, text, extra=""):
+        pid = R.new_id()
+        body = R.seal_post(key, a, room, 1, author, pid, text, 1)
+        return pid, body, client.exec(R.post_sql(a, room, pid, body) + extra)
+
+    pid, body, sent = post(bob, b, "before the block")
+    _, _, outsider = post(carol, cc, "not a member")                    # refused by its block too
+    _, _, more = post(bob, b, "and more", "; SELECT 1")
+    copied = carol.exec(R.post_sql(a, room, pid, body))                 # Bob's body, Carol's post
+    entries = c.mempool(full=True, kind="exec", contains=R.pool_filter(a, room))
+    assert {e["tx_hash"] for e in entries} == {sent["tx_hash"], outsider["tx_hash"], more["tx_hash"],
+                                               copied["tx_hash"]}
+    got = R.pooled_posts(keys, a, room, members, c.chain_id, entries)
+    assert [(p.tx_hash, p.author, p.post, p.message.text) for p in got] == [(sent["tx_hash"], b, pid, "before the block")]
+    assert R.pooled_posts(keys, a, room + 1, members, c.chain_id, entries) == []      # another room
+    assert R.pooled_posts({1: R.new_room_key()}, a, room, members, c.chain_id, entries) == []
+
+    e = next(x for x in entries if x["tx_hash"] == sent["tx_hash"])
+    sig = bytes.fromhex(e["tx"]["signature"])
+    forged = [dict(e, tx=dict(e["tx"], signature=(sig[:-1] + bytes([sig[-1] ^ 1])).hex())),
+              dict(e, pub=CAROL.pub.hex()),                             # the node's word for the key
+              dict(e, acc_id=cc), dict(e, ready=False)]
+    assert R.pooled_posts(keys, a, room, members, c.chain_id, forged) == []
+    # A member's key that the node made up: signed with Carol's key, as Bob.
+    t = Tx("exec", b, Client(api.url, BOB).account()["nonce"] + 5, 10**5, payload=R.post_sql(a, room, pid, body))
+    t.sign(CAROL, c.chain_id)
+    fake = dict(e, tx=t.to_json(), tx_hash=t.tx_hash(c.chain_id).hex(), pub=CAROL.pub.hex())
+    assert R.pooled_posts(keys, a, room, members, c.chain_id, [fake]) == []
+
+    api.mine()
+    log = alice.query(R.read_sql(a, room))["result"]["rows"]
+    assert [r[1] for r in log] == [b, b] and log[0][2] == pid            # Carol's were refused
+    assert R.pooled_posts(keys, a, room, members, c.chain_id,
+                          c.mempool(full=True, kind="exec", contains=R.pool_filter(a, room))) == []

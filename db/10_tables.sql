@@ -172,3 +172,14 @@ CREATE TABLE node.templates (
   block      jsonb NOT NULL,              -- header with server_sig, and the entries
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- The account tables each block imported here wrote to (inserted, updated or deleted rows,
+-- also in transactions that failed), for GET /events (sqlchaind/events.py): a client is told
+-- when a block changes a table it follows. Kept for the last 1000 blocks. A block that replaces
+-- another at its height (a reorganisation) replaces its row.
+CREATE TABLE node.block_tables (
+  height   bigint PRIMARY KEY,
+  pow_hash bytea  NOT NULL,
+  tables   text[] NOT NULL,                 -- 'schema_<id>.<table>', sorted
+  noted_at timestamptz NOT NULL DEFAULT now()
+);
