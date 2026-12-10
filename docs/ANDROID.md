@@ -44,7 +44,13 @@ echo "sdk.dir=$HOME/Android/Sdk" > local.properties     # or set ANDROID_HOME
 ./gradlew :core:test                    # vectors (no node needed)
 ./gradlew :app:assembleDebug            # app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:installDebug             # onto a running emulator or a phone with USB debugging
+./gradlew :app:assembleStaging          # app/build/outputs/apk/staging/app-staging.apk
 ```
+
+**Staging** is the release build (not debuggable, so it runs at full speed) signed with the debug
+key. It updates a debug install in place, keeping its key and data, with `adb install -r`.
+`release` has no signing key in the repository: its APK is unsigned, and a phone with a debug
+install would have to uninstall it, and lose its data, to take one signed with another key.
 
 Android Studio opens `android/` as a project.
 
@@ -211,9 +217,13 @@ run out, the chain deletes the account and its data.
    them back on another phone. *Contacts and notes* in Account shows the state; tapping it reads
    the chain again. See below.
 7. **Chat.** A message is encrypted to the recipient's ledger key and sent with
-   `SELECT schema_<id>.send(…)`. Its bubble shows a clock while sending, then two ticks and the
-   block number (`#n`), or *not sent* with the reason: no inbox, not allowed, quota, or credits. Sent messages are kept on the phone in clear
-   text, because only the recipient can decrypt them on the chain.
+   `SELECT schema_<id>.send(…)`. Every bubble shows the time of the message. A sent one also shows
+   a clock while sending, one tick once the node pooled it and its dry run delivered it (the
+   recipient's app can show it already, §6), then two ticks once a block includes it; or *not
+   sent* with the reason: no inbox, not allowed, quota, or credits. A received message read from
+   the pool shows a small clock until its block. Bubbles no longer show the block number (`#n`).
+   Sent messages are kept on the phone in clear text, because only the recipient can decrypt them
+   on the chain.
 
 ### Contacts and notes on the chain
 
@@ -273,7 +283,14 @@ While the app is on screen, every 10 seconds (Account → Inbox → *Check for n
    *Delete downloaded messages from the chain* (right after download, 1 hour, 1 day (the default),
    7 or 30 days, or never). Until then the rows pay storage rent, and restoring the recovery words
    on another phone downloads them again. The app deletes sooner when 40 rows from one sender are
-   stored: the inbox refuses a sender with `max_pending` (50) stored messages.
+   stored: the inbox refuses a sender with `max_pending` (50) stored messages;
+7. reads the messages to it that wait in the pool for their block (`GET /mempool?full=true`, free;
+   MESSAGING.md §3) and shows those a block would take and the inbox would accept, checked like the
+   block will (signature, payload, sender key), marked with a small clock. A message shows within
+   one check of being sent, instead of after its block. When one leaves the pool, `GET /tx/{hash}`
+   says where it went: in a block, its inbox row completes it (step 3, matched by sender and
+   `sha256(body)`); failed or dropped, the app removes it. A node without `full` lists nothing,
+   and messages come with their block as before.
 
 Version 0.3.0 deleted the rows as soon as it downloaded them, moved its cursor first, and showed
 the messages only once a block included the delete. With blocks minutes apart, a message
@@ -292,7 +309,7 @@ nonces in order. A write is signed and pooled there, and waits for its block els
 for creating the inbox, the inbox mode, allowing and blocking, transfers, deleting downloaded rows
 and storing contacts: the refresh stopped, and with it the top bar and new messages, until the
 block came.
-- a message shows *sending…* until its block arrives;
+- a message shows one tick while pooled, and two once its block arrives;
 - deleting downloaded rows and storing contacts and notes run in the background;
 - creating the inbox, the inbox mode, allowing and blocking accounts, and transfers show a busy
   bar until included.
@@ -312,7 +329,7 @@ reads, and again only on *Refresh*.
 | A fetch | 100 plus the bytes of the SQL, about 300 |
 | Deleting downloaded rows (all those due) | about 1030 |
 | Keeping a 256-byte message on the chain | about 5 a block, 46 kcr a day |
-| Reading the log | free |
+| Reading the log, or the pool | free |
 | Storing a contact or your notes | about 1700 |
 | Reading the contacts and notes on the chain | about 140 |
 
@@ -338,4 +355,4 @@ reads, and again only on *Refresh*.
   contacts on the chain merge by time, but a contact removed on one phone comes back from another
   phone that still has it.
 - Attachments and read receipts (message kinds other than text); groups; forward secrecy
-  (MESSAGING.md §4).
+  (MESSAGING.md §5).

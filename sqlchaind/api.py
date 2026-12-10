@@ -276,10 +276,48 @@ def create_app(node: Node) -> FastAPI:
         return chain.call("free_read", sql)
 
     @app.get("/mempool")
-    def mempool(limit: int = Query(100, ge=1, le=1000)):
+    def mempool(limit: int = Query(100, ge=1, le=1000), kind: str | None = None, acc_id: int | None = None,
+                contains: str | None = Query(None, min_length=1, max_length=256), full: bool = False):
+        """The node's pool, oldest first: `kind`, `acc_id` (the sender) and `contains` (text in the
+        payload) filter it. With `full`, an entry also has the signed transaction as its client
+        sent it (`tx`), the sender's key (`pub`), and `ready`: whether a block built now would take
+        it (exec and transfer; null for query receipts). It is ready when each of the account's
+        nonces before it is pooled once, no other pooled transaction has its nonce, and the
+        account's credits pay for it and for those before it. The pool is what every node
+        gossips: clients read it to show writes before their block (docs/MESSAGING.md §3), which
+        may still be dropped or fail there."""
+        where, args = [], []
+        if kind is not None:
+            where.append("m.kind::text = %s")
+            args.append(kind)
+        if acc_id is not None:
+            where.append("m.acc_id = %s")
+            args.append(acc_id)
+        if contains is not None:
+            where.append("strpos(m.tx ->> 'payload', %s) > 0")
+            args.append(contains)
+        cond = ("WHERE " + " AND ".join(where)) if where else ""
+        if not full:
+            return to_json(chain.rows(
+                "SELECT encode(tx_hash, 'hex') AS tx_hash, kind::text, acc_id, nonce, received_at, "
+                f"forwarded_at, last_error FROM node.mempool m {cond} ORDER BY received_at LIMIT %s",
+                *args, limit))
+        # One statement, so the pool and the ledger are read at the same moment. `p`: the
+        # transactions of the senders that a block would apply in nonce order (build_block).
         return to_json(chain.rows(
-            "SELECT encode(tx_hash, 'hex') AS tx_hash, kind::text, acc_id, nonce, received_at, "
-            "forwarded_at, last_error FROM node.mempool ORDER BY received_at LIMIT %s", limit))
+            f"WITH m AS (SELECT * FROM node.mempool m {cond} ORDER BY received_at LIMIT %s), "
+            "a AS (SELECT l.id, l.pub, l.nonce, sqlchain.spendable(l, sqlchain.block_height()) AS spendable "
+            "      FROM sqlchain.ledger l WHERE l.id IN (SELECT acc_id FROM m)), "
+            "p AS (SELECT q.acc_id, q.nonce, (q.tx ->> 'fee')::numeric + coalesce((q.tx ->> 'amount')::numeric, 0) AS cost "
+            "      FROM node.mempool q JOIN a ON a.id = q.acc_id WHERE q.kind <> 'query' AND q.nonce > a.nonce) "
+            "SELECT encode(m.tx_hash, 'hex') AS tx_hash, m.kind::text, m.acc_id, m.nonce, m.received_at, "
+            "       m.forwarded_at, m.last_error, m.tx, a.pub, "
+            "       CASE WHEN m.kind <> 'query' THEN coalesce(m.nonce > a.nonce AND ("
+            "         SELECT count(*) = m.nonce - a.nonce AND count(DISTINCT p.nonce) = m.nonce - a.nonce "
+            "                AND sum(p.cost) <= a.spendable "
+            "           FROM p WHERE p.acc_id = m.acc_id AND p.nonce <= m.nonce), false) END AS ready "
+            "FROM m LEFT JOIN a ON a.id = m.acc_id ORDER BY m.received_at",
+            *args, limit))
 
     # mining ----------------------------------------------------------------------------------
 

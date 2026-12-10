@@ -21,6 +21,7 @@ that account and not copied from someone else's message.
 from __future__ import annotations
 
 import os
+import re
 import struct
 from dataclasses import dataclass
 
@@ -30,7 +31,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .keys import Key
+from .keys import Key, sha256, verify
+from .tx import Tx
 
 VERSION = 1
 INFO = b"SQLCHAIN/msg/v1"
@@ -119,6 +121,16 @@ def send_sql(recipient_acc_id: int, body: bytes) -> str:
     return f"SELECT schema_{int(recipient_acc_id)}.send('\\x{body.hex()}'::bytea)"
 
 
+SEND_SQL = re.compile(r"SELECT schema_([1-9][0-9]{0,18})\.send\('\\x((?:[0-9a-f]{2})+)'::bytea\)")
+
+
+def parse_send_sql(payload: str) -> tuple[int, bytes] | None:
+    """(recipient account id, body) of a payload exactly as send_sql() writes it, else None:
+    only such a transaction is sure to do nothing but deliver that body."""
+    m = SEND_SQL.fullmatch(payload)
+    return (int(m.group(1)), bytes.fromhex(m.group(2))) if m else None
+
+
 def fetch_sql(after_id: int = 0, limit: int = 100) -> str:
     """The `query` payload with which an inbox owner reads new messages."""
     return (f"SELECT i.id, i.sender, l.pub, i.height, i.sent_at, i.body FROM inbox i "
@@ -134,3 +146,44 @@ def delete_sql(up_to_id: int) -> str:
 def info_sql(acc_id: int) -> str:
     """Read-only SQL (free read or query): does account acc_id have an inbox, and is it open."""
     return f"SELECT * FROM schema_{int(acc_id)}.inbox_info()"
+
+
+# Messages before their block (docs/MESSAGING.md §3) --------------------------------------------
+
+@dataclass(frozen=True)
+class Pooled:
+    """A message to this account that waits in the pool for its block."""
+    tx_hash: str
+    sender: int                 # account id that signed the transaction
+    sender_pub: bytes
+    body: bytes                 # the inbox row's body, once a block includes it
+    message: Message
+
+
+def pooled_messages(recipient: Key, acc_id: int, chain_id: bytes, entries: list[dict]) -> list[Pooled]:
+    """Messages to account `acc_id` (key `recipient`) among pool entries, as GET
+    /mempool?full=true&kind=exec&contains=schema_<acc_id>.send( returns them. Kept: those a
+    block would take now (`ready`), whose payload is exactly send_sql()'s, whose transaction is
+    signed by the sender's key, and whose content that key wrote (check 3 of §2). The others come
+    with their block, through the inbox."""
+    out = []
+    for e in entries:
+        if e.get("kind") != "exec" or e.get("ready") is not True or not e.get("pub") or not e.get("tx"):
+            continue
+        try:
+            tx = Tx.from_json(e["tx"])
+            pub = bytes.fromhex(e["pub"])
+            msg = tx.message(chain_id)
+        except (KeyError, TypeError, ValueError):
+            continue
+        sent = parse_send_sql(tx.payload)
+        if (sent is None or sent[0] != acc_id or tx.kind != "exec" or tx.acc_id != e.get("acc_id")
+                or sha256(msg).hex() != e.get("tx_hash") or not tx.signature or not verify(pub, msg, tx.signature)):
+            continue
+        try:
+            m = open_message(recipient, sent[1])
+        except MessageError:
+            continue
+        if m.sender_pub == pub:
+            out.append(Pooled(e["tx_hash"], tx.acc_id, pub, sent[1], m))
+    return out

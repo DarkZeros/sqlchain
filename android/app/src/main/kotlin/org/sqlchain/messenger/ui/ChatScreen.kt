@@ -242,13 +242,14 @@ private fun Bubble(m: ChatMessage, first: Boolean) {
                         color = MaterialTheme.colorScheme.error)
                 }
                 Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
-                    m.height?.let {
-                        Text("#$it · ", style = MaterialTheme.typography.labelSmall, color = chat.meta)
-                    }
                     Text(formatClock(m.timeMs), style = MaterialTheme.typography.labelSmall, color = chat.meta)
                     if (mine) {
                         Spacer(Modifier.width(4.dp))
                         StateIcon(m.state, Modifier.size(15.dp))
+                    } else if (m.state == MsgState.POOLED) {
+                        // Read from the pool: no block has it yet.
+                        Spacer(Modifier.width(4.dp))
+                        Icon(AppIcons.Schedule, "Not in a block yet", Modifier.size(13.dp), tint = chat.meta)
                     }
                 }
             }

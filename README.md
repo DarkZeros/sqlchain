@@ -283,7 +283,7 @@ container checks at each start that chmod works in `sqlchain/`, and stops with a
 | `POST /tx` | a signed transaction. A query (with `fee_to` = this node) is answered at once. An exec or transfer is pooled and dry-run: 202 `pending`. |
 | `GET /tx/{hash}` | where a transaction is: in a block (confirmations, `final`), in the pool, or unknown (never seen, or dropped) |
 | `POST /read` | free read-only SQL, if the node allows it |
-| `GET /mempool` | the node's pool |
+| `GET /mempool?limit&kind&acc_id&contains&full` | the node's pool; with `full`, each transaction as signed, the sender's key, and `ready` (a block built now would take it) |
 | `GET /mining/template?miner_pub`, `POST /mining/submit` | for miners: a block built and signed by this node; its proof of work |
 | `POST /p2p/block`, `POST /p2p/tx`, `POST /p2p/hello`, `GET /p2p/nodes?target`, `GET/POST /peers` | between nodes: blocks, the pool, discovery |
 | `GET /faucet`, `POST /faucet {"pub"}` | the node's faucet, if it runs one: its budget; credits for a new key (202 `pending`) |

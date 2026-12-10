@@ -101,10 +101,15 @@ data class Profile(val name: String = "", val notes: String = "", val updatedMs:
     }
 }
 
-enum class MsgState { SENDING, SENT, FAILED, RECEIVED, UNREADABLE }
+/** SENDING: being sent to the node. POOLED: in the network's pool, waiting for a block (sent: the
+ *  recipient can read it already; received: read from the pool, docs/ANDROID.md §6). SENT and
+ *  RECEIVED: in a block. */
+enum class MsgState { SENDING, POOLED, SENT, FAILED, RECEIVED, UNREADABLE }
 
 /** A message in a conversation with account [peerAcc]. Sent messages are kept here in clear,
- *  because only the recipient can decrypt what is on the chain. */
+ *  because only the recipient can decrypt what is on the chain. [txHash]: the transaction that
+ *  carries it; [bodyHash]: sha256 of a received body, which matches a message read from the pool
+ *  with its inbox row. */
 data class ChatMessage(
     val localId: Long,
     val peerAcc: Long,
@@ -116,11 +121,14 @@ data class ChatMessage(
     val error: String? = null,
     /** A received message's row in the inbox. */
     val inboxId: Long? = null,
+    val txHash: String? = null,
+    val bodyHash: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("local_id", localId).put("peer", peerAcc).put("out", outgoing)
         .put("text", text).put("time", timeMs).put("state", state.name)
         .put("height", height ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
         .put("inbox_id", inboxId ?: JSONObject.NULL)
+        .put("tx_hash", txHash ?: JSONObject.NULL).put("body_hash", bodyHash ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject) = ChatMessage(
@@ -129,6 +137,8 @@ data class ChatMessage(
             if (o.isNull("height")) null else o.getLong("height"),
             if (o.isNull("error")) null else o.getString("error"),
             if (o.isNull("inbox_id")) null else o.getLong("inbox_id"),
+            if (o.isNull("tx_hash")) null else o.getString("tx_hash"),
+            if (o.isNull("body_hash")) null else o.getString("body_hash"),
         )
     }
 }

@@ -115,8 +115,11 @@ class EndToEndTest {
         assertTrue(got.ok, got.problem)
         val reply = "Hi, this is Bob at ${System.currentTimeMillis()}"
         val sent = Inbox(bob).send(got.senderAcc, assertNotNull(got.senderPub), reply)
+        waitFor(reply, seconds = 120)                   // from the pool, or from its block in the inbox
         assertEquals("ok", bob.waitFor(sent.getString("tx_hash")).getString("status"))
-        waitFor(reply, seconds = 120)                   // the app finds it in its inbox
+        waitUntil("the reply is shown in a block", 120) {
+            ui.onAllNodes(hasContentDescription("Not in a block yet"), useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
+        }
 
         ui.onNode(hasContentDescription("Back") and hasClickAction()).performClick()
         waitFor("Bob")                                  // the chat list

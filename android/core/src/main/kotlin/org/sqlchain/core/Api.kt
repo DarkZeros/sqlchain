@@ -35,6 +35,12 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
 
     fun txStatus(txHash: String): JSONObject = get("/tx/$txHash") as JSONObject
 
+    /** The node's pool, oldest first, filtered by [kind] and by text the payload [contains]. Each
+     *  entry has its signed transaction ("tx"), the sender's key ("pub") and "ready": whether a
+     *  block built now would take it. */
+    fun mempool(kind: String? = null, contains: String? = null, limit: Int = 100): JSONArray =
+        get("/mempool", mapOf("full" to true, "kind" to kind, "contains" to contains, "limit" to limit)) as JSONArray
+
     /** Free read-only SQL, if the node allows it ("free_reads" in /status). */
     fun read(sql: String): JSONObject = post("/read", JSONObject().put("sql", sql)) as JSONObject
 

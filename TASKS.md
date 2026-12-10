@@ -131,6 +131,10 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [ ] T73 App: background delivery (WorkManager, then push via T44), Keystore user authentication,
   QR scanning, several devices per account (docs/ANDROID.md §8). A message whose block the app
   was waiting for when it was closed stays "sending…": resume waiting after a restart.
+- [x] T74 Messages before their block: `GET /mempool?full` serves the signed pooled transactions
+  and whether a block would take them; the app shows messages read there, checked like their block
+  will (MESSAGING.md §3), within one check instead of after the block. Bubbles show the time, not
+  the block number.
 
 ## M7: Public testnet
 

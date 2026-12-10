@@ -41,7 +41,16 @@ class LiveNodeTest {
         val pending = bobInbox.send(aliceAcc, alicePub, text)
         assertEquals("pending", pending.getString("status"))
         assertEquals("ok", pending.getJSONObject("dry_run").getString("status"))
-        assertEquals("ok", bob.waitFor(pending.getString("tx_hash")).getString("status"))
+        // Before its block, from the pool (free, checked here); unless a block took it already.
+        val hash = pending.getString("tx_hash")
+        val pooled = aliceInbox.pooled(aliceAcc).filter { it.txHash == hash }
+        if (pooled.isEmpty()) {
+            assertEquals("block", api.txStatus(hash).getString("in"), "neither listed as ready in the pool nor in a block")
+        } else {
+            assertEquals(text, pooled.single().message.text)
+            assertEquals(bobAcc, pooled.single().senderAcc)
+        }
+        assertEquals("ok", bob.waitFor(hash).getString("status"))
 
         // A free hint from the node's log, then a paid fetch from the same node.
         waitFor("the log shows a send to Alice") { aliceInbox.hint(aliceAcc, seq).first }
@@ -49,6 +58,7 @@ class LiveNodeTest {
         assertEquals(listOf(text), got.map { it.message?.text })
         assertTrue(got.single().ok)
         assertEquals(bobAcc, got.single().senderAcc)
+        pooled.firstOrNull()?.let { assertEquals(it.bodyHash, got.single().bodyHash, "the block delivers the body seen in the pool") }
         aliceInbox.delete(got.single().id)
         assertTrue(aliceInbox.fetch(before).isEmpty())
     }

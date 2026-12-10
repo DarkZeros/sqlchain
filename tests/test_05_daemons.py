@@ -13,9 +13,9 @@ from conftest import (ALICE, BOB, CAROL, MINER, ROOT, SERVER, SERVER2, SERVER3, 
                       mining, reseal, running, wait_for)
 from sqlchaind.client import ApiError, Client
 from sqlchaind.keys import Key, valid_pub, verify
-from sqlchaind.messaging import fetch_sql, install_sql, open_message, seal, send_sql
+from sqlchaind.messaging import fetch_sql, install_sql, open_message, pooled_messages, seal, send_sql
 from sqlchaind.miner import Miner, solve
-from sqlchaind.tx import meets_difficulty, pow_hash, seal_message
+from sqlchaind.tx import Tx, meets_difficulty, pow_hash, seal_message
 
 GENESIS = genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 1000)])
 REWARD = TEST_CONFIG["block_reward"]
@@ -135,6 +135,46 @@ def test_available_credits_leave_out_pooled_transfers(api):
     acc = alice.account()
     assert acc["spendable"] == before["spendable"] and acc["pending"] == 500 + alice.min_fee("transfer")
     assert acc["available"] == acc["spendable"] - acc["pending"]
+
+
+def test_pool_lists_signed_transactions_and_which_a_block_would_take(api):
+    """GET /mempool?full=true: each signed transaction, its sender's key, and `ready`: whether a
+    block built now would take it. The app shows messages from the pool before their block, so
+    `ready` must be false for what a block would not take: a nonce after a gap, two transactions
+    with one nonce (only one can be included), or more than the account's credits pay."""
+    c = Client(api.url)
+    alice, bob, carol = Client(api.url, ALICE), Client(api.url, BOB), Client(api.url, CAROL)
+    a1 = alice.exec("SELECT 1")
+    a3 = alice.send(alice.build("exec", "SELECT 3", nonce=3))           # nonce 2 is missing
+    b1 = bob.send(bob.build("exec", "SELECT 'b'", nonce=1))
+    b1x = bob.send(bob.build("exec", "SELECT 'b again'", nonce=1))      # the same nonce
+    assert 600 <= carol.account()["spendable"] < 1200
+    c1 = carol.transfer(ALICE.pub, 500)                                 # 600 with its fee
+    c2 = carol.transfer(ALICE.pub, 500)                                 # each alone is paid for, not both
+    q = alice.query("SELECT 2")                                         # a query's receipt
+    ready = {e["tx_hash"]: e["ready"] for e in c.mempool(full=True)}
+    assert ready == {a1["tx_hash"]: True, a3["tx_hash"]: False, b1["tx_hash"]: False, b1x["tx_hash"]: False,
+                     c1["tx_hash"]: True, c2["tx_hash"]: False, q["tx_hash"]: None}
+
+    e = c.mempool(full=True, acc_id=alice.account()["id"], kind="exec")[0]
+    assert e["tx_hash"] == a1["tx_hash"] and e["pub"] == ALICE.pub.hex() and e["tx"]["payload"] == "SELECT 1"
+    tx = Tx.from_json(e["tx"])
+    assert tx.tx_hash(c.chain_id).hex() == e["tx_hash"] and verify(ALICE.pub, tx.message(c.chain_id), tx.signature)
+    assert [x["tx_hash"] for x in c.mempool(kind="transfer")] == [c1["tx_hash"], c2["tx_hash"]]
+    assert [x["tx_hash"] for x in c.mempool(contains="'b again'")] == [b1x["tx_hash"]]
+    assert "tx" not in c.mempool()[0] and len(c.mempool(limit=2)) == 2     # the short form, as before
+    with pytest.raises(ApiError):
+        c.mempool(contains="x" * 257)
+
+    a2 = alice.send(alice.build("exec", "SELECT 2", nonce=2))           # the gap is filled
+    ready = {x["tx_hash"]: x["ready"] for x in c.mempool(full=True, kind="exec", acc_id=alice.account()["id"])}
+    assert ready == {a1["tx_hash"]: True, a2["tx_hash"]: True, a3["tx_hash"]: True}
+
+    api.mine()
+    assert alice.tx_status(a3["tx_hash"])["in"] == "block"
+    assert alice.tx_status(c1["tx_hash"])["in"] == "block" and carol.tx_status(c2["tx_hash"])["in"] == "pool"
+    # What a block included is no longer ready, even before the pool is pruned.
+    assert not any(x["ready"] for x in c.mempool(full=True) if x["kind"] != "query")
 
 
 def test_accounts_by_id_or_key(api):
@@ -417,6 +457,53 @@ def test_messages_across_three_nodes(make_node, make_api):
         fee = TEST_CONFIG["min_fee_query"] + len(fetch_sql().encode())
         # The receipt goes from c's pool to a's miner, and pays c.
         wait_for(lambda: (Client(b.url).account(SERVER3.pub) or {}).get("credits") == fee, timeout=30)
+
+
+def test_messages_are_read_from_the_pool_before_their_block(api):
+    """A recipient reads a message from the pool before a block includes it, as the app does
+    (messaging.pooled_messages over GET /mempool), and the block then puts the same body in its
+    inbox. Only what the sender's key both signed and wrote is shown: not another account's copy of
+    the body (check 3), a payload that does more than send(), an entry with another key or a bad
+    signature (a node cannot forge one), or a transaction a block would not take now."""
+    c = Client(api.url)
+    alice, bob, carol = Client(api.url, ALICE), Client(api.url, BOB), Client(api.url, CAROL)
+    alice.exec(install_sql())
+    bob.transfer(CAROL.pub, 10**6)
+    api.mine()
+    alice_id, bob_id, carol_id = (alice.account(k.pub)["id"] for k in (ALICE, BOB, CAROL))
+    assert alice.query(f"SELECT * FROM schema_{alice_id}.inbox_info()")["status"] == "ok"
+
+    body = seal(BOB, ALICE.pub, "before the block", sent_ms=1_796_000_000_000)
+    sent = bob.exec(send_sql(alice_id, body))
+    assert sent["dry_run"]["status"] == "ok"
+    copy = carol.exec(send_sql(alice_id, body))                       # Bob wrote it, Carol sends it
+    more = bob.exec(send_sql(alice_id, seal(BOB, ALICE.pub, "and more", sent_ms=2)) + "; SELECT 1")
+    entries = c.mempool(full=True, kind="exec", contains=f"schema_{alice_id}.send(")
+    assert {e["tx_hash"] for e in entries} == {sent["tx_hash"], copy["tx_hash"], more["tx_hash"]}
+
+    got = pooled_messages(ALICE, alice_id, c.chain_id, entries)
+    assert [(p.tx_hash, p.sender, p.sender_pub, p.message.text, p.body) for p in got] == \
+        [(sent["tx_hash"], bob_id, BOB.pub, "before the block", body)]
+    assert pooled_messages(CAROL, alice_id, c.chain_id, entries) == []          # not Carol's to read
+    assert pooled_messages(ALICE, bob_id, c.chain_id, entries) == []            # nor sent to Bob's inbox
+
+    e = next(x for x in entries if x["tx_hash"] == sent["tx_hash"])
+    sig = bytes.fromhex(e["tx"]["signature"])
+    forged = [
+        dict(next(x for x in entries if x["tx_hash"] == copy["tx_hash"]), pub=BOB.pub.hex()),  # Carol's, as Bob's
+        dict(e, tx=dict(e["tx"], signature=(sig[:-1] + bytes([sig[-1] ^ 1])).hex())),
+        dict(e, tx=dict(e["tx"], nonce=e["tx"]["nonce"] + 1)),
+        dict(e, acc_id=carol_id),
+        dict(e, ready=False),
+    ]
+    assert pooled_messages(ALICE, alice_id, c.chain_id, forged) == []
+
+    api.mine()
+    rows = alice.query(fetch_sql())["result"]["rows"]
+    assert sorted((r[1], bytes.fromhex(r[5][2:]) == body) for r in rows) == \
+        sorted([(bob_id, True), (carol_id, True), (bob_id, False)])
+    assert pooled_messages(ALICE, alice_id, c.chain_id,
+                           c.mempool(full=True, kind="exec", contains=f"schema_{alice_id}.send(")) == []
 
 
 # bad peers ------------------------------------------------------------------------------------

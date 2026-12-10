@@ -26,6 +26,15 @@ android {
         release {
             isMinifyEnabled = false
         }
+        // The release build, signed with the debug key: not debuggable, so Compose and the crypto
+        // run at full speed, and it updates a debug install of org.sqlchain.messenger in place,
+        // keeping its key and data (a release key would need an uninstall). It follows release:
+        // whatever optimization release gets, staging gets too.
+        create("staging") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
         // The end-to-end tests clear the app's key and data, and the app is uninstalled after them:
         // they run against this copy, its own app (org.sqlchain.messenger.e2e), never against an
         // installed messenger.

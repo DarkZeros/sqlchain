@@ -93,6 +93,12 @@ that fails in its block is still included and still pays (`status: error`).
   nonces, or are older than 10 minutes.
 - A node counts the credits already promised by its pooled transactions before it serves a paid
   query.
+- `GET /mempool?full=true` serves the pool as it is gossiped: each transaction as its client
+  signed it, the sender's ledger key, and `ready`. An exec or transfer is ready when each of the
+  account's nonces before it is pooled once, no other pooled transaction has its nonce, and the
+  account's spendable credits pay for it and those before it: a block built now would take it.
+  Apps read messages there before their block (MESSAGING.md §3); `kind`, `acc_id` and `contains`
+  (text in the payload, 1 to 256 characters) filter the list.
 
 ## 4. Blocks between nodes
 

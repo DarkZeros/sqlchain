@@ -13,8 +13,19 @@ class Received(
     val message: Message?,
     /** Why [message] is null, or why it must not be shown as coming from [senderAcc]. */
     val problem: String?,
+    /** sha256 of the body (hex): the same message seen earlier in the pool has it ([Pooled]). */
+    val bodyHash: String? = null,
 ) {
     val ok: Boolean get() = message != null && problem == null
+}
+
+/**
+ * A message to this account that waits in the node's pool for its block (docs/MESSAGING.md §3):
+ * signed by the key of account [senderAcc], and written by that key. A block may still leave it
+ * out, or the inbox refuse it there: [txHash] tells which ([Api.txStatus]).
+ */
+class Pooled(val txHash: String, val senderAcc: Long, val senderPub: ByteArray, val body: ByteArray, val message: Message) {
+    val bodyHash: String get() = sha256(body).toHex()
 }
 
 class InboxInfo(val version: Int, val open: Boolean, val maxBodyBytes: Int)
@@ -61,18 +72,25 @@ class Inbox(val wallet: Wallet) {
     fun fetch(afterId: Long, limit: Int = 100): List<Received> =
         wallet.query(fetchSql(afterId, limit)).rows().map { r ->
             val senderPub = if (r.isNull(2)) null else r.getString(2).hexToBytes()
+            val body = r.getString(5).hexToBytes()
             var msg: Message? = null
             var problem: String? = null
             try {
-                msg = MessageV1.open(wallet.key, r.getString(5).hexToBytes())
+                msg = MessageV1.open(wallet.key, body)
                 if (senderPub == null || !msg.senderPub.contentEquals(senderPub)) {
                     problem = "written by another account than the one that sent it"
                 }
             } catch (e: MessageException) {
                 problem = e.message
             }
-            Received(r.getLong(0), r.getLong(1), senderPub, r.getLong(3), r.getString(4), msg, problem)
+            Received(r.getLong(0), r.getLong(1), senderPub, r.getLong(3), r.getString(4), msg, problem, sha256(body).toHex())
         }
+
+    /** Messages to this account (number [myAccId]) still in the node's pool: shown before their
+     *  block, which then puts them in the inbox. A free read of the pool. */
+    fun pooled(myAccId: Long): List<Pooled> =
+        pooledFrom(wallet.api.mempool(kind = "exec", contains = "schema_$myAccId.send(", limit = 500),
+            wallet.key, myAccId, wallet.chainId)
 
     /** Delete messages up to [upToId] (stops their rent). With [wait], returns when a block
      *  includes it; otherwise the node's answer (see [Wallet.send]). */
@@ -114,6 +132,47 @@ class Inbox(val wallet: Wallet) {
         }
 
         fun sendSql(toAcc: Long, body: ByteArray) = "SELECT schema_$toAcc.send('\\x${body.toHex()}'::bytea)"
+
+        private val SEND_SQL = Regex("""SELECT schema_([1-9][0-9]{0,18})\.send\('\\x((?:[0-9a-f]{2})+)'::bytea\)""")
+
+        /** (recipient account, body) of a payload exactly as [sendSql] writes it, else null: only
+         *  such a transaction is sure to do nothing but deliver that body. */
+        fun parseSend(payload: String): Pair<Long, ByteArray>? {
+            val m = SEND_SQL.matchEntire(payload) ?: return null
+            val acc = m.groupValues[1].toLongOrNull() ?: return null
+            return acc to m.groupValues[2].hexToBytes()
+        }
+
+        /**
+         * The messages to account [myAccId] (key [key]) among pool entries (GET /mempool?full=true),
+         * as sqlchaind/messaging.py's pooled_messages() keeps them: those a block would take now
+         * ("ready"), whose payload is exactly [sendSql]'s, whose transaction is signed by the
+         * sender's key ("pub") and hashes to its "tx_hash", and whose content that key wrote
+         * (check 3 of MESSAGING.md §2). The node is not trusted for these: it cannot make up a
+         * message. The others come with their block, through the inbox.
+         */
+        fun pooledFrom(entries: JSONArray, key: Key, myAccId: Long, chainId: ByteArray): List<Pooled> {
+            val out = mutableListOf<Pooled>()
+            for (i in 0 until entries.length()) {
+                val e = entries.optJSONObject(i) ?: continue
+                if (e.optString("kind") != "exec" || !e.optBoolean("ready")) continue
+                runCatching { pooledEntry(e, key, myAccId, chainId) }.getOrNull()?.let { out.add(it) }
+            }
+            return out
+        }
+
+        private fun pooledEntry(e: JSONObject, key: Key, myAccId: Long, chainId: ByteArray): Pooled? {
+            val tx = Tx.fromJson(e.getJSONObject("tx"))
+            val pub = e.getString("pub").hexToBytes()
+            val (to, body) = parseSend(tx.payload) ?: return null
+            val msg = tx.message(chainId)
+            val sig = tx.signature ?: return null
+            if (to != myAccId || tx.kind != TxKind.EXEC || tx.accId != e.getLong("acc_id")) return null
+            if (sha256(msg).toHex() != e.getString("tx_hash") || !verify(pub, msg, sig)) return null
+            val m = MessageV1.open(key, body)
+            if (!m.senderPub.contentEquals(pub)) return null
+            return Pooled(e.getString("tx_hash"), tx.accId, pub, body, m)
+        }
 
         fun fetchSql(afterId: Long, limit: Int) =
             "SELECT i.id, i.sender, l.pub, i.height, i.sent_at, i.body FROM inbox i " +

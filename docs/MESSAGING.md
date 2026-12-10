@@ -103,7 +103,50 @@ plaintext  = sender_pub (33) ‖ int8 sent_ms ‖ kind (1) ‖ uint16 length ‖
   message. Deleting messages from the inbox promptly limits what an attacker can collect from the
   chain, but nodes may keep history.
 
-## 3. Test vectors
+## 3. Messages before their block
+
+A `send` writes the inbox only when a block includes it, and blocks can be minutes apart. Every
+node has the transaction much sooner: it is pooled where it was sent, and the nodes gossip their
+pools every half second. The pool holds the signed transaction, so the recipient can read the
+message there, check it the way its block will, and show it at once.
+
+`GET /mempool?full=true&kind=exec&contains=schema_<acc>.send(` lists those transactions (free,
+no transaction needed). Each entry has the transaction as its sender signed it (`tx`), the sending
+account's ledger key (`pub`), and `ready`: whether a block built now would take it. It is ready
+when each of the account's nonces before it is pooled once, no other pooled transaction has its
+nonce, and the account's credits pay for it and those before it.
+
+The recipient keeps an entry only if:
+1. `ready` is true. A sender could pool many messages with nonces far ahead, or more than its
+   credits pay, and pay nothing: a block would never take them;
+2. the payload is exactly `SELECT schema_<acc>.send('\x<body>'::bytea)`, to its own account. A
+   payload that does more waits for its block;
+3. the transaction is an `exec` of the entry's account, its hash is the entry's, and its
+   signature verifies with `pub`. The node is not trusted for any of it;
+4. the body decrypts, and its `sender_pub` equals `pub` (§2, check 3).
+
+Such a message is still not on the chain. Its block may refuse it: the inbox accepts contacts
+only, blocks the sender, or has its quota of the sender's messages. It may be dropped: another
+transaction of the sender spent its credits, or its nonce, first. And a node may leave entries
+out of the list. So:
+- the app applies the inbox's own rules first (open or contacts only, blocked), shows what
+  passes, and marks it *not in a block yet*;
+- when the transaction leaves the pool, `GET /tx/{hash}` says where it went. In a block with
+  status `ok`, its inbox row follows; otherwise the app removes the message;
+- the inbox row, once fetched, completes the message (inbox id, block). The two are matched by
+  sender account and `sha256(body)`: a copy of the body sent by another account stays a separate
+  message, which check 3 makes unreadable.
+
+The sender's app shows one tick once the node has pooled the message and its dry run delivered
+it, and two once a block includes it.
+
+References: `pooled_messages` in [`sqlchaind/messaging.py`](../sqlchaind/messaging.py) and
+`Inbox.pooled` in the Android core library. Tests:
+`test_pool_lists_signed_transactions_and_which_a_block_would_take` and
+`test_messages_are_read_from_the_pool_before_their_block` (`tests/test_05_daemons.py`),
+`PooledTest.kt`, and `InboxLogicTest.kt` in the app.
+
+## 4. Test vectors
 
 `tests/vectors/messaging_v1.json` lists inputs and the exact expected body, for these cases:
 - short text;
@@ -117,7 +160,7 @@ The inputs are the sender, recipient and ephemeral private keys, the nonce, `sen
 `body_hex` from these inputs, and decrypt it back to them. `python tests/test_07_message_crypto.py`
 regenerates the file, and the test suite checks that it is current.
 
-## 4. Later
+## 5. Later
 
 - Messages to groups: one body per member, or a shared group key distributed with v1 messages.
 - Forward secrecy: prekeys published in a table in the account's schema, as in X3DH.

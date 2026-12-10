@@ -278,12 +278,14 @@ private fun ConversationRow(vm: AppViewModel, c: Conversation) {
     }
 }
 
-/** The state of a sent message: a clock while pooled, two ticks once in a block. */
+/** The state of a sent message: a clock while it goes to the node, one tick in the pool (the
+ *  recipient's app reads it there), two ticks once in a block. */
 @Composable
 fun StateIcon(state: MsgState, modifier: Modifier = Modifier) {
     val chat = LocalChatColors.current
     when (state) {
         MsgState.SENDING -> Icon(AppIcons.Schedule, "Sending", tint = chat.meta, modifier = modifier)
+        MsgState.POOLED -> Icon(AppIcons.Done, "Waiting for a block", tint = chat.meta, modifier = modifier)
         MsgState.SENT -> Icon(AppIcons.DoneAll, "In a block", tint = chat.tick, modifier = modifier)
         MsgState.FAILED -> Icon(Icons.Filled.Warning, "Not sent", tint = MaterialTheme.colorScheme.error, modifier = modifier)
         else -> {}

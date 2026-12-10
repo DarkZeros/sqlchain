@@ -22,6 +22,7 @@ import org.sqlchain.core.MessageV1
 import org.sqlchain.core.Network
 import org.sqlchain.core.NodeFinder
 import org.sqlchain.core.NodeInfo
+import org.sqlchain.core.Pooled
 import org.sqlchain.core.Received
 import org.sqlchain.core.Secp256k1
 import org.sqlchain.core.TxFailed
@@ -395,6 +396,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     open = info?.open ?: true
                 }
                 var got = emptyList<Received>()
+                var pooled: List<Pooled>? = null
+                val settled = mutableMapOf<String, JSONObject?>()
                 if (id != null && known == true) {
                     val inbox = Inbox(w)
                     var due = fetch || System.currentTimeMillis() - lastFullFetch > FULL_FETCH_EVERY_MS
@@ -415,6 +418,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         // Remember the senders' keys, so a reply needs no lookup.
                         got.filter { it.ok }.forEach { r -> rememberKey(r.senderAcc, r.senderPub!!.toHex()) }
                     }
+                    // Messages still in the pool, shown before their block (a free read; a node
+                    // older than GET /mempool?full lists none). The pool is an extra: a failure
+                    // here does not fail the refresh.
+                    pooled = runCatching { inbox.pooled(id) }.getOrNull()
+                    pooled?.let { p ->
+                        val listed = p.mapTo(HashSet()) { it.txHash }
+                        val gone = messages.filter { !it.outgoing && it.state == MsgState.POOLED }
+                            .mapNotNull { it.txHash }.filter { it !in listed }
+                        for (h in gone) {
+                            val where = try {
+                                w.api.txStatus(h)
+                            } catch (e: ApiException) {
+                                if (e.code == "not_found") null else throw e
+                            }
+                            when (where?.optString("in")) {
+                                null -> settled[h] = null                        // dropped
+                                "block" -> {                                     // the fetch brings its inbox row
+                                    settled[h] = where.getJSONObject("entry")
+                                    pendingFetch = true
+                                }
+                                else -> {}                                       // still pooled, not ready now
+                            }
+                        }
+                    }
                 }
                 withContext(kotlinx.coroutines.Dispatchers.Main) {
                     status = st
@@ -426,6 +453,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     inboxOpen = open
                     connectionError = null
                     if (got.isNotEmpty()) received(got)
+                    if (settled.isNotEmpty()) replaceMessages(settled.entries.fold(messages) { ms, (h, e) -> settlePooled(ms, h, e) })
+                    pooled?.let { pooledIn(it) }
                 }
             }
         } catch (e: Exception) {
@@ -444,8 +473,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  chain later ([deleteDownloaded]). */
     private fun received(got: List<Received>) {
         val now = System.currentTimeMillis()
-        val new = receivedMessages(got, messages, now * 1000, now)
-        if (new.isNotEmpty()) addMessages(new)
+        val merged = mergeReceived(got, messages, nextLocalId(), now)
+        if (merged != messages) replaceMessages(merged)
         store.lastInboxId = maxOf(store.lastInboxId, got.maxOf { it.id })
         val known = store.downloaded.map { it.id }.toSet()
         store.downloaded = store.downloaded + got.filter { it.id !in known }.map { Downloaded(it.id, it.senderAcc, now) }
@@ -471,8 +500,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         knownKeys[acc] = pub
     }
 
-    private fun addMessages(new: List<ChatMessage>) {
-        messages = messages + new
+    /** Messages read from the pool: shown at once, unless the inbox would refuse them in their
+     *  block or the key is not the one kept for that contact (mergePooled). */
+    private fun pooledIn(pooled: List<Pooled>) {
+        val merged = mergePooled(pooled, messages, nextLocalId()) { p ->
+            val kept = contacts.firstOrNull { it.accId == p.senderAcc }?.pub
+            (kept == null || kept.equals(p.senderPub.toHex(), ignoreCase = true)) && inboxAccepts(p.senderAcc, contacts, inboxOpen)
+        }
+        if (merged === messages) return
+        merged.filter { it.state == MsgState.POOLED && !it.outgoing }.forEach { m ->
+            pooled.firstOrNull { it.txHash == m.txHash }?.let { rememberKey(it.senderAcc, it.senderPub.toHex()) }
+        }
+        replaceMessages(merged)
+    }
+
+    /** A local id after every message's: ids order a conversation. */
+    private fun nextLocalId(): Long = maxOf(System.currentTimeMillis() * 1000, (messages.maxOfOrNull { it.localId } ?: 0) + 1)
+
+    private fun replaceMessages(ms: List<ChatMessage>) {
+        messages = ms
         store.saveMessages(messages)
         val route = route
         if (route is Route.Chat) markRead(route.peerAcc)
@@ -648,7 +694,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             notice = "The message is $bytes bytes; the most is ${MessageV1.MAX_CONTENT}."
             return
         }
-        val msg = ChatMessage(System.currentTimeMillis() * 1000, peer, true, body, System.currentTimeMillis(), MsgState.SENDING)
+        val msg = ChatMessage(nextLocalId(), peer, true, body, System.currentTimeMillis(), MsgState.SENDING)
         messages = messages + msg
         store.saveMessages(messages)
         markRead(peer)
@@ -662,8 +708,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         ?: throw IllegalArgumentException("Account #$peer does not exist.")
                     w to Inbox(w).send(peer, pub.hexToBytes(), body, msg.timeMs)
                 }
-                // … then "sending…" until a block includes it, without holding up the chain thread.
-                val r = withContext(kotlinx.coroutines.Dispatchers.IO) { w.waitFor(pending.getString("tx_hash")) }
+                // … in the pool, where the recipient's app reads it already (one tick) if the dry
+                // run delivered it; then two ticks once a block includes it, without holding up
+                // the chain thread.
+                val txHash = pending.getString("tx_hash")
+                val delivers = pending.optJSONObject("dry_run")?.optString("status") == "ok"
+                updateMessage(msg.localId) { it.copy(state = if (delivers) MsgState.POOLED else it.state, txHash = txHash) }
+                val r = withContext(kotlinx.coroutines.Dispatchers.IO) { w.waitFor(txHash) }
                 when (r.optString("status")) {
                     "ok" -> updateMessage(msg.localId) {
                         it.copy(state = MsgState.SENT, height = r.optLong("height").takeIf { h -> h > 0 })

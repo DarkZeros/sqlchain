@@ -104,6 +104,11 @@ class Client:
     def tx_status(self, tx_hash: str) -> dict:
         return self.get(f"/tx/{tx_hash}")
 
+    def mempool(self, **params) -> list:
+        """GET /mempool: the node's pool (filters `kind`, `acc_id`, `contains`; `full=True` adds
+        each signed transaction, its sender's key and whether a block would take it now)."""
+        return self.get("/mempool", **params)
+
     def read(self, sql: str) -> dict:
         return self.post("/read", {"sql": sql})
 
