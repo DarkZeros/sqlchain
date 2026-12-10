@@ -1,5 +1,7 @@
 package org.sqlchain.messenger.ui
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -47,6 +51,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -65,6 +71,7 @@ import org.sqlchain.messenger.deleteDelayLabel
 @Composable
 fun AccountTab(vm: AppViewModel) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     var showQr by remember { mutableStateOf(false) }
     var forget by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
@@ -174,15 +181,34 @@ fun AccountTab(vm: AppViewModel) {
                     }
                 }
                 true -> {
-                    SettingRow(
+                    SwitchRow(
                         AppIcons.Chat, "Anyone can write to me",
                         if (vm.inboxOpen) "Except accounts you block" else "Only contacts you allow",
-                    ) { Switch(checked = vm.inboxOpen, onCheckedChange = vm::changeInboxOpen, enabled = vm.busy == null) }
+                        vm.inboxOpen, vm::changeInboxOpen, enabled = vm.busy == null,
+                    )
                     SettingRow(
                         Icons.Filled.Refresh, "Check for new messages",
                         (if (vm.live) "As they come, told by your node" else checkIntervalLabel(vm.checkEveryMs)) +
                             ", free; then a paid download when there are some",
                         onClick = { choosingCheck = true },
+                    )
+                    // Android may not allow them (its permission, or its settings): there, they are allowed.
+                    val blocked = vm.notificationsOn && !vm.notificationsAllowed
+                    SwitchRow(
+                        Icons.Filled.Notifications, "Notifications",
+                        when {
+                            !vm.notificationsOn -> "Off: new messages show when you open the app"
+                            blocked -> "Android does not show them: tap to allow them"
+                            else -> "New messages, also when the app is closed: it stays connected to your node"
+                        },
+                        vm.notificationsOn, vm::changeNotifications,
+                        onClick = if (!blocked) null else {
+                            {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                )
+                            }
+                        },
                     )
                     SettingRow(
                         Icons.Filled.Delete, "Delete downloaded messages from the chain",
@@ -316,10 +342,10 @@ private fun <T> ChoiceDialog(title: String, help: String, options: List<T>, sele
 @Composable
 private fun SettingRow(
     icon: ImageVector, title: String, subtitle: String?, onClick: (() -> Unit)? = null,
-    trailing: (@Composable () -> Unit)? = null,
+    modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null,
 ) {
     Row(
-        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else modifier)
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -337,6 +363,17 @@ private fun SettingRow(
         }
     }
 }
+
+/** A setting turned on and off: a tap anywhere on the row toggles it, and TalkBack reads the row
+ *  as one switch. With [onClick], a tap on the row does that instead; the switch still toggles. */
+@Composable
+private fun SwitchRow(
+    icon: ImageVector, title: String, subtitle: String?, checked: Boolean, onChange: (Boolean) -> Unit,
+    enabled: Boolean = true, onClick: (() -> Unit)? = null,
+) = SettingRow(
+    icon, title, subtitle, onClick,
+    Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
+) { Switch(checked = checked, onCheckedChange = if (onClick == null) null else onChange, enabled = enabled) }
 
 @Composable
 private fun SendCredits(vm: AppViewModel) {

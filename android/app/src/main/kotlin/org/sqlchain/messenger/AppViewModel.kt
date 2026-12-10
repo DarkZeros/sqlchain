@@ -1,14 +1,15 @@
 package org.sqlchain.messenger
 
 import android.app.Application
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -57,12 +58,17 @@ data class Conversation(val peerAcc: Long, val title: String, val last: ChatMess
 
 /**
  * The app's state and everything it does with the chain. Chain calls run one at a time on
- * [chainThread], so nonces are used in order; the UI reads the Compose state below.
+ * [chainThread], so nonces are used in order; the UI reads the Compose state below. One per
+ * process ([MessengerApp]), for the screen and the background service alike: it syncs while
+ * either wants it ([screenShown], [setBackground]).
  */
-class AppViewModel(app: Application) : AndroidViewModel(app) {
+class AppViewModel(private val app: Application) {
+    /** Its coroutines: on the main thread, for as long as the process lives. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val secrets = SecretStore(app)
     private val store = LocalStore(app)
     private val chainThread = ChainThread()
+    private val notifier = Notifier(app)
 
     var route: Route by mutableStateOf(Route.Welcome); private set
     var key: Key? by mutableStateOf(null); private set
@@ -98,15 +104,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  it less often ([syncEveryMs]). */
     var live: Boolean by mutableStateOf(false); private set
     /** How often the app asks its node now. */
-    val syncEveryMs: Long get() = syncEveryMs(checkEveryMs, live)
+    val syncEveryMs: Long get() = syncEveryMs(checkEveryMs, live, onScreen)
     /** How long downloaded messages stay on the chain (InboxSync.kt). */
     var deleteAfterMs: Long by mutableStateOf(store.deleteAfterMs); private set
     var connectionError: String? by mutableStateOf(null); private set
     var busy: String? by mutableStateOf(null); private set
     /** A one-off message for the snackbar. */
     var notice: String? by mutableStateOf(null)
+    /** Whether the app is on screen (MainActivity started). Off screen it syncs only while the
+     *  background service runs (MessageService), and notifies of new messages. */
+    var onScreen: Boolean by mutableStateOf(false); private set
+    /** Notifications of new messages: on in the app (Account → Inbox), and allowed by Android. */
+    var notificationsOn: Boolean by mutableStateOf(store.notifications); private set
+    var notificationsAllowed: Boolean by mutableStateOf(notifier.allowed()); private set
+    /** Whether the background service should run ([backgroundWanted]). */
+    val backgroundWanted: Boolean get() = backgroundWanted(key != null, notificationsOn, notificationsAllowed)
 
     private var wallet: Wallet? = null
+    /** Whether the background service runs. */
+    private var inBackground = false
     private var syncJob: Job? = null
     private var listenJob: Job? = null
     /** The open GET /events, if any: closed to stop listening (its reads block). */
@@ -174,16 +190,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         key = Key.fromMnemonic(m, index)
         resetChainState()
         route = Route.Home
-        startSync()
+        updateSync()
+        updateBackground()
         if (faucet) requestFaucet()
         return null
     }
 
+    /** Forget the key and everything of it, on this phone: as a fresh install. */
     fun forgetKey() {
         stopSync()
+        searchJob?.cancel()
+        vaultJob?.cancel()
+        deleteJob?.cancel()
         secrets.clear()
         store.clear()
         key = null
+        notifier.cancelAll()
+        updateBackground()
+        knownKeys.clear()
+        failures = 0
+        lastFullFetch = 0
+        connectionError = null
+        notice = null
+        checkEveryMs = store.checkEveryMs
+        deleteAfterMs = store.deleteAfterMs
+        notificationsOn = store.notifications
         contacts = emptyList()
         profile = Profile()
         vaultRemoved = emptySet()
@@ -230,9 +261,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun markRead(peer: Long) {
+        notifier.cancel(peer)
         val last = messages.filter { it.peerAcc == peer }.maxOfOrNull { it.localId } ?: return
         lastRead = lastRead + (peer to last)
         store.lastRead = lastRead
+    }
+
+    /** The conversation with [peer], from its notification. */
+    fun openChat(peer: Long) {
+        if (key != null) open(Route.Chat(peer))
     }
 
     fun conversations(): List<Conversation> = messages.groupBy { it.peerAcc }.map { (peer, ms) ->
@@ -289,7 +326,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         lastSearch = System.currentTimeMillis()
         val search = ++searches
-        searchJob = viewModelScope.launch {
+        searchJob = scope.launch {
             searching = true
             try {
                 val net = network
@@ -353,19 +390,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return wallet?.takeIf { it.api.url == nodeUrl && it.key === k } ?: Wallet(Api(nodeUrl), k).also { wallet = it }
     }
 
-    fun startSync() {
+    /** The app comes on screen, or leaves it. On screen it syncs; off screen only while the
+     *  background service runs, then less often ([syncEveryMs]) and with fewer pings from the
+     *  node ([listenPingS]). */
+    fun screenShown(on: Boolean) {
+        if (on == onScreen) return
+        onScreen = on
+        if (on) {
+            (route as? Route.Chat)?.let { markRead(it.peerAcc) }
+            notificationsAllowed = notifier.allowed()       // perhaps changed in Android's settings
+            updateBackground()
+            if (syncJob?.isActive == true) searchIfDue()    // kept on by the background service
+        }
+        updateSync()
+        // Kept on by the background service: listen again with the other ping, and check now.
+        if (inBackground) eventStream.get()?.close()
+        wake.trySend(Unit)
+    }
+
+    /** The background service starts, or stops (MessageService). */
+    fun setBackground(on: Boolean) {
+        inBackground = on
+        updateSync()
+    }
+
+    private fun updateSync() {
+        if (onScreen || inBackground) startSync() else stopSync()
+    }
+
+    /** Start or stop the background service, as [backgroundWanted]. */
+    private fun updateBackground() = MessageService.update(app, backgroundWanted)
+
+    fun changeNotifications(on: Boolean) {
+        store.notifications = on
+        notificationsOn = on
+        if (!on) notifier.cancelAll()
+        updateBackground()
+    }
+
+    /** Ask Android for its permission to notify? Once, when the inbox exists (Android 13 on). */
+    val askForNotifications: Boolean
+        get() = Build.VERSION.SDK_INT >= 33 && key != null && hasInbox == true && notificationsOn &&
+            !notificationsAllowed && !store.askedNotifications
+
+    /** The permission request is shown ([askForNotifications]): not again. */
+    fun askingForNotifications() {
+        store.askedNotifications = true
+    }
+
+    /** Android's answer to the permission request. */
+    fun notificationsAnswered() {
+        notificationsAllowed = notifier.allowed()
+        updateBackground()
+    }
+
+    private fun startSync() {
         if (syncJob?.isActive == true || key == null) return
-        if (nodeUrl.isEmpty() || System.currentTimeMillis() - lastSearch > RESEARCH_EVERY_MS) findNodes()
-        syncJob = viewModelScope.launch {
+        searchIfDue()
+        syncJob = scope.launch {
             while (isActive) {
                 refreshNow(fetch = false)
                 withTimeoutOrNull(syncEveryMs) { wake.receive() }
             }
         }
-        listenJob = viewModelScope.launch(Dispatchers.IO) { listen() }
+        listenJob = scope.launch(Dispatchers.IO) { listen() }
     }
 
-    fun stopSync() {
+    /** Look for nodes again: without one, and every [RESEARCH_EVERY_MS] when the app starts
+     *  syncing or comes on screen. */
+    private fun searchIfDue() {
+        if (key != null && (nodeUrl.isEmpty() || System.currentTimeMillis() - lastSearch > RESEARCH_EVERY_MS)) findNodes()
+    }
+
+    private fun stopSync() {
         syncJob?.cancel()
         syncJob = null
         listenJob?.cancel()
@@ -375,11 +472,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * While the app is on screen, a connection to the node that tells it what changes as it
-     * happens (GET /events): a message to this account coming into the pool, a new block. Each
-     * one wakes the sync loop, which reads what changed as usual. Opened again after a pause
-     * when lost ([listenRetryMs]), and for another node or account. Without it the app asks
-     * every [checkEveryMs].
+     * While the app syncs, a connection to the node that tells it what changes as it happens
+     * (GET /events): a message to this account coming into the pool, a new block. Each one wakes
+     * the sync loop, which reads what changed as usual. Opened again after a pause when lost
+     * ([listenRetryMs]), and at once for another node, account or ping ([listenPingS]: the app
+     * came on screen or left it). Without it the app asks every [checkEveryMs].
      */
     private suspend fun listen() {
         var failures = 0
@@ -395,12 +492,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 failures = 0
                 lastUrl = url
             }
+            val ping = listenPingS(onScreen)
             var stream: EventStream? = null
             val pause = try {
-                stream = Api(url).events(kind = "exec", contains = Inbox.sendCall(id))
+                stream = Api(url).events(kind = "exec", contains = Inbox.sendCall(id), pingS = ping)
                 // Set before the check: stopSync() either closes it or has cancelled this already.
                 eventStream.set(stream)
-                while (currentCoroutineContext().isActive && url == nodeUrl && id == accId) {
+                while (currentCoroutineContext().isActive && url == nodeUrl && id == accId && ping == listenPingS(onScreen)) {
                     val e = stream.next() ?: break
                     if (e.event == "hello") {
                         failures = 0
@@ -417,13 +515,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 stream?.close()
                 eventStream.compareAndSet(stream, null)        // not a newer listener's
             }
+            if (ping != listenPingS(onScreen)) continue        // closed for the other ping: still live
             withMain { live = false }
             delay(pause)
         }
     }
 
     fun refresh(fetch: Boolean = true) {
-        viewModelScope.launch { refreshNow(fetch) }
+        scope.launch { refreshNow(fetch) }
     }
 
     /** Status and balance; the inbox if the log hints at new messages, if [fetch], or every few
@@ -437,10 +536,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // Not at every tick: a query that fails at the node is still paid for.
         val since = System.currentTimeMillis() - lastVaultSync
         val due = fetch || (!vaultLoaded && since > VAULT_RETRY_MS) || (vaultWaiting > 0 && since > FULL_FETCH_EVERY_MS)
-        if (due && vaultJob?.isActive != true) vaultJob = viewModelScope.launch { syncVault() }
+        if (due && vaultJob?.isActive != true) vaultJob = scope.launch { syncVault() }
         if (hasInbox == true && deleteJob?.isActive != true) {
             deletionDue(store.downloaded, deleteAfterMs, System.currentTimeMillis())?.let { upTo ->
-                deleteJob = viewModelScope.launch { deleteDownloaded(upTo) }
+                deleteJob = scope.launch { deleteDownloaded(upTo) }
             }
         }
     }
@@ -472,7 +571,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val settled = mutableMapOf<String, JSONObject?>()
                 if (id != null && known == true) {
                     val inbox = Inbox(w)
-                    var due = fetch || System.currentTimeMillis() - lastFullFetch > FULL_FETCH_EVERY_MS
+                    var due = fetch || timedFetchDue(onScreen, System.currentTimeMillis() - lastFullFetch)
                     if (store.nextLogSeq < 0) {
                         store.nextLogSeq = st.getLong("last_seq") + 1
                         due = true
@@ -590,10 +689,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun nextLocalId(): Long = maxOf(System.currentTimeMillis() * 1000, (messages.maxOfOrNull { it.localId } ?: 0) + 1)
 
     private fun replaceMessages(ms: List<ChatMessage>) {
+        val before = messages
         messages = ms
         store.saveMessages(messages)
         val route = route
-        if (route is Route.Chat) markRead(route.peerAcc)
+        if (onScreen && route is Route.Chat) markRead(route.peerAcc)
+        if (notificationsOn) {
+            val unread = { peer: Long -> unreadIn(messages, peer, lastRead[peer] ?: 0) }
+            conversationsToNotify(before, messages, onScreen, route).forEach { notifier.conversation(it, titleOf(it), unread(it)) }
+            notifier.prune(unread)
+        }
     }
 
     private fun updateMessage(localId: Long, f: (ChatMessage) -> ChatMessage) {
@@ -693,7 +798,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Read the chain's copy now and store what this phone has newer (Account → Contacts and notes). */
     fun syncVaultNow() {
-        if (vaultJob?.isActive != true) vaultJob = viewModelScope.launch { syncVault() }
+        if (vaultJob?.isActive != true) vaultJob = scope.launch { syncVault() }
     }
 
     private fun setRemoved(names: Set<String>) {
@@ -731,7 +836,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  sync stores them). */
     private fun storeOnChain(put: Map<String, JSONObject> = emptyMap(), remove: Set<String> = emptySet()) {
         if (account == null) return
-        viewModelScope.launch {
+        scope.launch {
             try {
                 store(chainThread.run { wallet() }, put, remove)
                 vaultError = null
@@ -770,7 +875,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         messages = messages + msg
         store.saveMessages(messages)
         markRead(peer)
-        viewModelScope.launch {
+        scope.launch {
             try {
                 // Signed and pooled on the chain thread (nonces in order) …
                 val (w, pending) = chainThread.run {
@@ -800,6 +905,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteConversation(peer: Long) {
+        notifier.cancel(peer)
         messages = messages.filter { it.peerAcc != peer }
         store.saveMessages(messages)
         route = Route.Home
@@ -812,7 +918,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * node of the network that does. Creates the account. Waits until a block includes it.
      */
     fun requestFaucet() {
-        viewModelScope.launch {
+        scope.launch {
             if (nodeUrl.isEmpty()) {
                 busy = "Looking for a node"
                 findNodes()
@@ -868,7 +974,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun act(what: String, f: suspend (Wallet) -> String) {
         if (busy != null) return
         busy = what
-        viewModelScope.launch {
+        scope.launch {
             notice = try {
                 chainThread.run { f(wallet()) }
             } catch (e: Exception) {
@@ -905,16 +1011,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         else -> error
     }
 
-    override fun onCleared() {
-        eventStream.get()?.close()
-        chainThread.close()
-    }
-
     companion object {
         /** Look for (better) nodes again when the app comes back after this long. */
         const val RESEARCH_EVERY_MS = 10 * 60_000L
-        /** Paid fetches without a hint: catches messages the log hint cannot see. */
-        const val FULL_FETCH_EVERY_MS = 5 * 60_000L
         /** Read the contacts on the chain again after a failure. */
         const val VAULT_RETRY_MS = 60_000L
     }

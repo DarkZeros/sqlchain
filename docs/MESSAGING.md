@@ -145,7 +145,9 @@ it, and two once a block includes it.
 and `block` at each new block. The events carry no message, only its `tx_hash`: the app then reads
 the pool and its inbox as above, with the same checks. A message reaches the recipient's node
 through gossip, every half second, so it shows about a second after it was sent, without the app
-asking every few seconds.
+asking every few seconds. The app keeps the connection while closed too, and notifies new messages
+(ANDROID.md §6); `ping` sets how often the node sends its keep-alive line (5 to 300 s, default 15),
+which a phone in the background asks for once a minute.
 
 References: `pooled_messages` in [`sqlchaind/messaging.py`](../sqlchaind/messaging.py) and
 `Inbox.pooled` in the Android core library. Tests:
@@ -173,4 +175,4 @@ regenerates the file, and the test suite checks that it is current.
 - Messages to groups: one body per member, or a shared group key distributed with v1 messages.
 - Forward secrecy: prekeys published in a table in the account's schema, as in X3DH.
 - Hiding who writes to whom: a shared mailbox and trial decryption.
-- Push notifications (ANDROID.md §8).
+- Push without a lasting connection from each phone (ANDROID.md §8).

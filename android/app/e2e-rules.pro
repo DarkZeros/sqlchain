@@ -15,3 +15,8 @@
 -keep,allowobfuscation class kotlin.** { *; }
 -keep,allowobfuscation class kotlinx.** { *; }
 -keep,allowobfuscation class androidx.** { *; }
+
+# The app's state lives as long as its process, across tests: they forget it as the user would.
+-keep,allowobfuscation class org.sqlchain.messenger.MessengerApp { *; }
+-keep,allowobfuscation class org.sqlchain.messenger.MessengerAppKt { *; }
+-keep,allowobfuscation class org.sqlchain.messenger.AppViewModel { *; }

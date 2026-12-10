@@ -603,6 +603,30 @@ def test_events_find_what_others_pool(api):
     listener.close()
 
 
+def test_events_ping_as_asked(api):
+    """A client may ask for the keep-alive line less (or more) often than PING, within bounds: a
+    phone in the background asks for fewer, as each line wakes its radio."""
+    for bad in (live.MIN_PING - 1, live.MAX_PING + 1):
+        assert httpx.get(api.url + "/events", params={"ping": bad}, timeout=10).status_code == 422
+    lines: list[tuple[str, float]] = []
+
+    def read():
+        with httpx.stream("GET", api.url + "/events", params={"ping": live.MIN_PING}, timeout=30) as r:
+            for line in r.iter_lines():
+                lines.append((line, time.monotonic()))
+                if line == ": ping":
+                    return
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(live.MIN_PING + 5)
+    hello = next(json.loads(l[6:]) for l, _ in lines if l.startswith("data: "))
+    assert hello["ping"] == live.MIN_PING
+    pings = [t for l, t in lines if l == ": ping"]
+    assert len(pings) == 1 and live.MIN_PING - 1 < pings[0] - lines[0][1] < live.MIN_PING + 2
+    assert wait_for(lambda: not api.api_node.events.listeners, timeout=5)
+
+
 def test_server_sent_events_are_parsed():
     lines = ["event: hello", 'data: {"height": 3}', "", ": ping", "", "event: pool\r", 'data: {"a":', "data: 1}",
              "id: 7", "", "data: {}", "", "event: cut"]

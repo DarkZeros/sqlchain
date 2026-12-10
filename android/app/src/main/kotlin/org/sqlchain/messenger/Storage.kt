@@ -215,6 +215,17 @@ class LocalStore(context: Context) {
         get() = prefs.getLong("check_every_ms", DEFAULT_CHECK_EVERY_MS)
         set(v) = prefs.edit().putLong("check_every_ms", v).apply()
 
+    /** Notifications of new messages, also while the app is closed (Account → Inbox): on unless
+     *  turned off. */
+    var notifications: Boolean
+        get() = prefs.getBoolean("notifications", true)
+        set(v) = prefs.edit().putBoolean("notifications", v).apply()
+
+    /** Whether Android's permission to notify was asked for (once, when the inbox exists). */
+    var askedNotifications: Boolean
+        get() = prefs.getBoolean("asked_notifications", false)
+        set(v) = prefs.edit().putBoolean("asked_notifications", v).apply()
+
     /** Inbox rows downloaded and saved here that are still on the chain. */
     var downloaded: List<Downloaded>
         get() = prefs.getString("downloaded@$space", null)?.let { s ->

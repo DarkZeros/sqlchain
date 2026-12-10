@@ -131,13 +131,17 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T70 Messaging SQL kit (inbox, contacts) tested on the server.
 - [x] T71 Encryption spec (ECIES secp256k1 + AES-GCM), Python reference and test vectors.
 - [x] T72 App: keys, node setting, activation, send and receive, contacts (`android/`, docs/ANDROID.md).
-- [ ] T73 App: background delivery (WorkManager, or a foreground service on GET /events), Keystore user authentication,
+- [ ] T73 App: push without a lasting connection (a relay, UnifiedPush), Keystore user authentication,
   QR scanning, several devices per account (docs/ANDROID.md §8). A message whose block the app
   was waiting for when it was closed stays "sending…": resume waiting after a restart.
 - [x] T74 Messages before their block: `GET /mempool?full` serves the signed pooled transactions
   and whether a block would take them; the app shows messages read there, checked like their block
   will (MESSAGING.md §3), within one check instead of after the block. Bubbles show the time, not
   the block number.
+- [x] T75 App: notifications of new messages, also while the app is closed: a foreground service
+  keeps `GET /events` open (pinged once a minute, `?ping=60`) and the sync running, one
+  notification per conversation, tapped to open it (docs/ANDROID.md §6). Asked for once on Android
+  13 and later; Account → Inbox → *Notifications* turns it off.
 
 ## M7: Public testnet
 
@@ -187,7 +191,8 @@ What v1 does not do, or does not protect against. Details are in the linked sect
 - No TLS, authentication or rate limits. `POST /peers` makes a node contact any announced URL.
   Local PostgreSQL uses `trust` authentication (T45, NETWORK.md §9).
 - A peer that pushes bad blocks is not marked bad; only pulls are (T46).
-- `GET /events` streams only while a client is connected: there is no push to a closed app (T73).
+- `GET /events` streams only while a client is connected: a closed app is told of messages
+  through its own connection, kept by a foreground service; no push wakes a phone (T73).
 
 **Accounts and apps**
 - Shared tables must be written through the owner's `SECURITY DEFINER` functions, with a fixed

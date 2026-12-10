@@ -22,7 +22,11 @@ android/
     Vault.kt      the account's own encrypted records on the chain (contacts, notes), §5
   app/    the Android app: Jetpack Compose, one activity
     Storage.kt       recovery words in the Android Keystore; per network: contacts, profile, messages, cursors
+    MessengerApp.kt  the process: its one AppViewModel, for the screen and the background service
     AppViewModel.kt  state, chain calls (one at a time, for nonces), sync loop, node search, faucet
+    InboxSync.kt     the rules of receiving: intervals, merging messages, what to notify
+    MessageService.kt  the background service (§6): keeps the sync running off screen
+    Notifier.kt      notifications: a conversation's new messages, the service's own
     VaultSync.kt     how the phone's contacts and profile merge with their copy on the chain
     ui/              Theme (colours, light and dark), Icons, Common (avatars, wallpaper, formats),
                      KeyScreens (welcome, backup, import), HomeScreen (chats, contacts),
@@ -277,13 +281,14 @@ With `genesis/test.json`'s prices: storing a contact costs about 1,700 credits (
 
 ## 6. Receiving
 
-While the app is on screen it keeps a connection open to its node, `GET /events` (MESSAGING.md
-§3): the node says when a transaction that may be a message to this account comes into its pool,
-and when a new block comes. Each event has the app check at once (the steps below); a burst of them
-makes one check. Meanwhile it asks on its own once a minute only. Without that connection (a node
-older than it, a lost connection: opened again after 1 s, doubling to a minute; a node without it is
-asked again after 10 minutes), it asks every 10 seconds (Account → Inbox → *Check for new
-messages*: 5 s, 10 s, 30 s, 1 minute or 5 minutes). Each time it:
+While the app is on screen, and while it runs in the background (below), it keeps a connection
+open to its node, `GET /events` (MESSAGING.md §3): the node says when a transaction that may be a
+message to this account comes into its pool, and when a new block comes. Each event has the app
+check at once (the steps below); a burst of them makes one check. Meanwhile it asks on its own once
+a minute only. Without that connection (a node older than it, a lost connection: opened again after
+1 s, doubling to a minute; a node without it is asked again after 10 minutes), it asks every 10
+seconds (Account → Inbox → *Check for new messages*: 5 s, 10 s, 30 s, 1 minute or 5 minutes). Each
+time it:
 
 1. reads `/status` and its account (balance, rent);
 2. reads the log since the last position (`GET /log?from_seq=…&kind=exec`, free) and looks for
@@ -310,6 +315,40 @@ messages*: 5 s, 10 s, 30 s, 1 minute or 5 minutes). Each time it:
    says where it went: in a block, its inbox row completes it (step 3, matched by sender and
    `sha256(body)`); failed or dropped, the app removes it. A node without `full` lists nothing,
    and messages come with their block as before.
+
+**In the background, and notifications.** When the app leaves the screen it keeps running, so
+that new messages are notified as they come (`MessageService`, `Notifier`):
+
+- One state per process (`MessengerApp`): the screen and the service share the key, the messages
+  and the sync. It outlives the app's screens: a notice (the bar at the bottom) shows once, taken
+  as it shows, and one given while the app was away shows when it comes back.
+- The connection to the node stays open, in a foreground service of type `remoteMessaging`:
+  Android stops other background work within minutes, and shows such a service with a
+  notification of its own, *Receiving messages*, on the quietest channel (*Connection to your
+  node*: users can hide it in Android's settings).
+- Off screen the app asks the node for a ping every 60 s instead of 15 s (`GET /events?ping=60`),
+  checks on its own every 5 minutes at most, and makes no paid download without a hint from the
+  log or an event: each line from the node wakes the phone's radio, each download costs credits.
+  It listens again with the other ping as it comes on screen or leaves it.
+- Each conversation with new incoming messages gets one notification (*Messages* channel), with its
+  unread messages (the last 8) and the contact's name; on the lock screen only *New message*,
+  unless the user lets Android show everything. Not for what the app shows: on screen, the chat
+  list (its *Chats* badge counts them) or that conversation. Tapping one opens the conversation;
+  reading it, on this phone, takes the notification away. A swiped notification does not come
+  back for the same messages.
+- On by default, it runs with a key and while notifications are on in the app (Account → Inbox →
+  *Notifications*) and allowed by Android. Android 13 and later ask the user once, when the inbox
+  exists; refused, the setting says so and opens Android's settings for the app. Without it, sync
+  stops off screen, as before.
+- Started when the app comes on screen, and after a reboot or an update of the app
+  (`StartReceiver`). Android lets an app start such a service only from the foreground: one that
+  Android stopped for good comes back when the app is opened.
+
+A message needs a connection from the phone to its node: Doze, a battery saver or a lost network
+delays it until the phone wakes or reconnects (§8 has push without a lasting connection).
+`EndToEndTest.aNewUserGetsCreditsAndChats` closes the app, has the other side write, and checks the
+notification within 30 s (the app checks every 5 minutes), its text, that tapping it opens the
+conversation and takes it away, and that turning the setting off stops the service.
 
 Version 0.3.0 deleted the rows as soon as it downloaded them, moved its cursor first, and showed
 the messages only once a block included the delete. With blocks minutes apart, a message
@@ -364,10 +403,10 @@ reads, and again only on *Refresh*.
 
 ## 8. Not done yet
 
-- **Background delivery:** syncing stops when the app leaves the screen. Next steps:
-  - `WorkManager` polling;
-  - push through a `/subscribe` WebSocket (T44) with a relay;
-  - or UnifiedPush.
+- **Push without a lasting connection:** in the background the app keeps its own connection to
+  its node (§6), with a notification Android requires, and Doze can delay it. A relay or
+  UnifiedPush distributor holding `GET /events` for many phones, waking them with a push, would
+  do without both.
 - Keystore protection with user authentication; biometric unlock.
 - Scanning QR codes (the app shows one but cannot read one yet); a checksummed address format (D6).
 - Several devices for one account. The `lastInboxId` cursor and deletion assume a single reader. The

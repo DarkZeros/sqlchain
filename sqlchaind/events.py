@@ -27,6 +27,7 @@ log = logging.getLogger("sqlchaind.events")
 
 PERIOD = 0.5                # seconds between reads while someone listens
 PING = 15.0                 # a comment line this often: keeps the connection, and proxies, open
+MIN_PING, MAX_PING = 5.0, 300.0   # what a client may ask for instead (a phone in the background: fewer)
 OVERLAP = 2.0               # seconds that pool rows are read again (late commits)
 MAX_LISTENERS = 1000        # streams open at once on one node
 QUEUE = 500                 # events waiting for a slow client; past that its stream is closed

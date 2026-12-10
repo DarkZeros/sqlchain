@@ -284,7 +284,7 @@ container checks at each start that chmod works in `sqlchain/`, and stops with a
 | `GET /tx/{hash}` | where a transaction is: in a block (confirmations, `final`), in the pool, or unknown (never seen, or dropped) |
 | `POST /read` | free read-only SQL, if the node allows it |
 | `GET /mempool?limit&kind&acc_id&contains&full` | the node's pool; with `full`, each transaction as signed, the sender's key, and `ready` (a block built now would take it) |
-| `GET /events?kind&acc_id&contains` | what changes, as it happens (Server-Sent Events): `hello` {height, pow_hash, ping}, then `pool` {tx_hash, kind, acc_id, nonce} for each new pooled transaction that matches the filters, and `block` {height, pow_hash} for each new tip; a comment line every 15 s. 503 `busy` past 1000 streams |
+| `GET /events?kind&acc_id&contains&ping` | what changes, as it happens (Server-Sent Events): `hello` {height, pow_hash, ping}, then `pool` {tx_hash, kind, acc_id, nonce} for each new pooled transaction that matches the filters, and `block` {height, pow_hash} for each new tip; a comment line every `ping` seconds (5 to 300, default 15: a phone in the background asks for 60). 503 `busy` past 1000 streams |
 | `GET /mining/template?miner_pub`, `POST /mining/submit` | for miners: a block built and signed by this node; its proof of work |
 | `POST /p2p/block`, `POST /p2p/tx`, `POST /p2p/hello`, `GET /p2p/nodes?target`, `GET/POST /peers` | between nodes: blocks, the pool, discovery |
 | `GET /faucet`, `POST /faucet {"pub"}` | the node's faucet, if it runs one: its budget; credits for a new key (202 `pending`) |

@@ -42,10 +42,14 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
         get("/mempool", mapOf("full" to true, "kind" to kind, "contains" to contains, "limit" to limit)) as JSONArray
 
     /** What changes on the node, as it happens: GET /events, filtered as [mempool]. Throws
-     *  [ApiException] if the node refuses (404 on nodes older than it, 503 "busy"). Nothing, not
-     *  even a ping (every 15 s), for [readTimeoutMs] ends the stream with a "network" error. */
-    fun events(kind: String? = null, contains: String? = null, readTimeoutMs: Int = 45_000): EventStream {
-        val q = query(mapOf("kind" to kind, "contains" to contains))
+     *  [ApiException] if the node refuses (404 on nodes older than it, 503 "busy"). The node
+     *  pings every [pingS] seconds (its default, 15, if null; older nodes always use theirs).
+     *  Nothing, not even a ping, for [readTimeoutMs] ends the stream with a "network" error. */
+    fun events(
+        kind: String? = null, contains: String? = null, pingS: Int? = null,
+        readTimeoutMs: Int = maxOf(45_000, 3_000 * (pingS ?: 15)),
+    ): EventStream {
+        val q = query(mapOf("kind" to kind, "contains" to contains, "ping" to pingS))
         val conn = connection("GET", if (q.isEmpty()) "/events" else "/events?$q")
         try {
             conn.readTimeout = readTimeoutMs

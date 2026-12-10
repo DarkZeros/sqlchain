@@ -94,8 +94,9 @@ class Inbox(val wallet: Wallet) {
 
     /** The node's events for this account: each transaction that may be a message to it, as it
      *  comes into the pool, and every new block ([Api.events]). Read [pooled] or the inbox when
-     *  told. */
-    fun events(myAccId: Long): EventStream = wallet.api.events(kind = "exec", contains = sendCall(myAccId))
+     *  told. [pingS]: as [Api.events]. */
+    fun events(myAccId: Long, pingS: Int? = null): EventStream =
+        wallet.api.events(kind = "exec", contains = sendCall(myAccId), pingS = pingS)
 
     /** Delete messages up to [upToId] (stops their rent). With [wait], returns when a block
      *  includes it; otherwise the node's answer (see [Wallet.send]). */

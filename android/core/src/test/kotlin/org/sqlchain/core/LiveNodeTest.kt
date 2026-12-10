@@ -3,6 +3,8 @@ package org.sqlchain.core
 import org.junit.Assume.assumeTrue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -89,6 +91,35 @@ class LiveNodeTest {
         while (!cond()) {
             check(System.currentTimeMillis() < end) { "timed out: $what" }
             Thread.sleep(1000)
+        }
+    }
+
+    /** Off screen the app asks for fewer pings (one a minute): the node pings as often as asked,
+     *  which keeps a stream with a short read timeout open, and refuses what it does not allow. */
+    @Test
+    fun eventsPingAsAsked() {
+        assumeTrue("set SQLCHAIN_API to run against a node", !url.isNullOrEmpty())
+        val api = Api(url!!)
+        assertEquals(422, assertFailsWith<ApiException> { api.events(pingS = 4) }.status)
+        assertEquals(422, assertFailsWith<ApiException> { api.events(pingS = 301) }.status)
+        val stream = api.events(pingS = 5, readTimeoutMs = 8_000)
+        val closed = AtomicBoolean(false)
+        val failure = AtomicReference<Throwable?>(null)
+        try {
+            assertEquals(5.0, assertNotNull(stream.next()).data.getDouble("ping"))
+            // Without its pings (every 5 s), 12 s of nothing would end the stream after 8 s.
+            val reader = thread(isDaemon = true) {
+                try {
+                    while (stream.next() != null) Unit                 // blocks, perhaps
+                } catch (e: Exception) {
+                    if (!closed.get()) failure.set(e)
+                }
+            }
+            reader.join(12_000)
+            assertNull(failure.get(), "the stream ended: no pings?")
+        } finally {
+            closed.set(true)
+            stream.close()
         }
     }
 

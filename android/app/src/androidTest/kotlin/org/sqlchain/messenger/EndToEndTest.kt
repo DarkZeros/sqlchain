@@ -1,6 +1,13 @@
 package org.sqlchain.messenger
 
+import android.Manifest
+import android.app.ActivityOptions
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.os.Build
+import android.service.notification.StatusBarNotification
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -18,12 +25,15 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.isSelectable
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.core.app.NotificationCompat
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -73,8 +83,13 @@ class EndToEndTest {
         assumeTrue("pass -Pandroid.testInstrumentationRunnerArguments.node=URL", node.isNotEmpty())
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         check(ctx.packageName == "org.sqlchain.messenger.e2e") { "these tests delete the app's key: e2e build only" }
-        SecretStore(ctx).clear()
-        LocalStore(ctx).clear()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        // Notifications allowed, as the user would: else Android's request covers the app (13 on).
+        if (Build.VERSION.SDK_INT >= 33) {
+            instrumentation.uiAutomation.grantRuntimePermission(ctx.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
+        // The app's state lives as long as its process, across tests: forgotten, key and data.
+        instrumentation.runOnMainSync { ctx.messenger.forgetKey() }
         app = ActivityScenario.launch(MainActivity::class.java)
     }
 
@@ -152,6 +167,34 @@ class EndToEndTest {
         assertEquals("Bob", bobThere.getString("name"))
         // The reply was shown without deleting it from the chain: that waits a day by default.
         assertEquals(listOf(reply), Inbox(me).fetch(0).map { it.message?.text })
+
+        // The reply came while the app showed it: no notification.
+        assertTrue(chatNotifications(bobAcc).isEmpty())
+        // Closed, the app stays in touch with its node (a service, with its own notification), and
+        // notifies Bob's next message as it comes: else it would check 5 minutes on.
+        app.moveToState(Lifecycle.State.CREATED)
+        poll("the background service runs", seconds = 30) { notifications().firstOrNull { it.notification.channelId == Notifier.CONNECTION } }
+        val more = "Are you there? Bob at ${System.currentTimeMillis()}"
+        Inbox(bob).send(got.senderAcc, assertNotNull(got.senderPub), more)
+        val shown = poll("a notification of Bob's message", seconds = 30) {
+            chatNotifications(bobAcc).firstOrNull { it.notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == more }
+        }
+        assertEquals(Notifier.MESSAGES, shown.notification.channelId)
+        val style = assertNotNull(NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(shown.notification))
+        assertEquals(listOf(more), style.messages.map { it.text.toString() })        // only what is unread
+        assertEquals("Bob", style.messages.single().person?.name?.toString())
+        // Tapped, it opens the conversation, and goes away.
+        tap(assertNotNull(shown.notification.contentIntent))
+        waitFor("account #$bobAcc · end-to-end encrypted")
+        waitFor(more)
+        waitUntil("the notification goes away", 30) { chatNotifications(bobAcc).isEmpty() }
+
+        // Turned off in the app, the service stops.
+        ui.onNode(hasContentDescription("Back") and hasClickAction()).performClick()
+        ui.onNode(isSelectable() and hasText("Account")).performClick()
+        ui.onNode(isToggleable() and hasText("Notifications")).scrolledTo().performClick()
+        waitFor("Off: new messages show when you open the app")
+        waitUntil("the background service stops", 30) { notifications().none { it.notification.channelId == Notifier.CONNECTION } }
     }
 
     /** "I have recovery words" brings an account back; credits go to any address the chain takes. */
@@ -196,6 +239,18 @@ class EndToEndTest {
         // A malformed key is not.
         sendCredits("04" + offCurve.drop(2), 1000)
         waitFor("A public key starts with 02 or 03.")
+
+        // A notice shows once: another screen of the app (here recreated, as opened from a
+        // notification) does not show it again. The app's state outlives its screens.
+        app.recreate()
+        ui.waitForIdle()
+        assertTrue(ui.onAllNodes(hasText("A public key starts with 02 or 03.")).fetchSemanticsNodes().isEmpty(), "shown again")
+        // One given while the app was away shows when it comes back.
+        app.moveToState(Lifecycle.State.CREATED)
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { ctx.messenger.notice = "Given while away" }
+        app.moveToState(Lifecycle.State.RESUMED)
+        waitFor("Given while away")
     }
 
     /** Another address entered while the app still searches the last one: the app uses the new one. */
@@ -239,6 +294,22 @@ class EndToEndTest {
     }
 
     /** Wait until the button (or other clickable) with this text is on screen and enabled; click it. */
+    /** The app's notifications, as Android shows them. */
+    private fun notifications(): List<StatusBarNotification> =
+        ApplicationProvider.getApplicationContext<Context>().getSystemService(NotificationManager::class.java).activeNotifications.toList()
+
+    private fun chatNotifications(peer: Long) = notifications().filter { it.tag == "chat-$peer" }
+
+    /** As a tap on a notification. The app is not on screen: Android 14 on starts its screen only
+     *  if the sender allows it. */
+    private fun tap(intent: PendingIntent) {
+        val options = if (Build.VERSION.SDK_INT >= 34) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED).toBundle()
+        } else null
+        intent.send(ApplicationProvider.getApplicationContext(), 0, null, null, null, null, options)
+    }
+
     private fun click(text: String, seconds: Int = 30) {
         val m = hasText(text) and hasClickAction() and isEnabled()
         waitUntil("an enabled \"$text\"", seconds) { ui.onAllNodes(m).fetchSemanticsNodes().isNotEmpty() }
@@ -282,7 +353,8 @@ class EndToEndTest {
         val c = n.config
         val own = (c.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
             c.getOrNull(SemanticsProperties.ContentDescription).orEmpty()).joinToString(" | ")
-        val mark = if (c.contains(SemanticsActions.OnClick)) " [click]" else ""
+        val mark = (if (c.contains(SemanticsActions.OnClick)) " [click]" else "") +
+            (c.getOrNull(SemanticsProperties.ToggleableState)?.let { " [$it]" } ?: "")
         return listOfNotNull(own.takeIf { it.isNotEmpty() }?.plus(mark)) + n.children.flatMap(::texts)
     }
 

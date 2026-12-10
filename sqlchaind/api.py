@@ -330,14 +330,18 @@ def create_app(node: Node) -> FastAPI:
 
     @app.get("/events")
     async def events(request: Request, kind: str | None = None, acc_id: int | None = None,
-                     contains: str | None = Query(None, min_length=1, max_length=256)):
+                     contains: str | None = Query(None, min_length=1, max_length=256),
+                     ping: float | None = Query(None, ge=live.MIN_PING, le=live.MAX_PING)):
         """What changes on this node, as it happens (Server-Sent Events, T44): `hello` {height,
         pow_hash} first, then `pool` {tx_hash, kind, acc_id, nonce} for each transaction new in
         the pool that matches the filters (as GET /mempool's), and `block` {height, pow_hash}
-        when the tip changes. A comment line every `ping` seconds keeps the connection open. The
+        when the tip changes. A comment line every `ping` seconds keeps the connection open: PING,
+        or what the client asks for (a phone in the background, whose radio each line wakes, asks
+        for fewer). The
         events name what changed; a client reads it as usual (GET /mempool, /log). None are kept
         for later: after a reconnection, read everything once again. A node streams to at most
         MAX_LISTENERS clients (503 busy past that)."""
+        every = live.PING if ping is None else ping
         listener = node.events.listen(kind, acc_id, contains)
         try:
             tip = await node.events.tip()
@@ -353,10 +357,10 @@ def create_app(node: Node) -> FastAPI:
             # The client going away is noticed at once, not at the next write (ASGI 2.4).
             left, get = asyncio.ensure_future(gone()), None
             try:
-                yield sse("hello", {**(tip or {}), "period": live.PERIOD, "ping": live.PING})
+                yield sse("hello", {**(tip or {}), "period": live.PERIOD, "ping": every})
                 while not listener.closed:
                     get = get or asyncio.ensure_future(listener.queue.get())
-                    done, _ = await asyncio.wait((get, left), timeout=live.PING,
+                    done, _ = await asyncio.wait((get, left), timeout=every,
                                                  return_when=asyncio.FIRST_COMPLETED)
                     if left in done:
                         break

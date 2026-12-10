@@ -29,8 +29,29 @@ fun checkIntervalLabel(ms: Long): String = when {
  *  at most once a minute: an event has it ask at once. */
 const val LIVE_CHECK_EVERY_MS = 60_000L
 
-fun syncEveryMs(checkEveryMs: Long, live: Boolean): Long =
-    if (live) maxOf(checkEveryMs, LIVE_CHECK_EVERY_MS) else checkEveryMs
+/** Off screen, while the background service runs (MessageService), the app asks at most this
+ *  often: an event has it ask at once, and without events (an older node) a message waits until
+ *  then. */
+const val BACKGROUND_CHECK_EVERY_MS = 5 * 60_000L
+
+fun syncEveryMs(checkEveryMs: Long, live: Boolean, onScreen: Boolean = true): Long = when {
+    !onScreen -> maxOf(checkEveryMs, BACKGROUND_CHECK_EVERY_MS)
+    live -> maxOf(checkEveryMs, LIVE_CHECK_EVERY_MS)
+    else -> checkEveryMs
+}
+
+/** Paid downloads without a hint from the log, to catch messages the hint cannot see: this often,
+ *  and only on screen. Off screen the app downloads when the log or an event says so. */
+const val FULL_FETCH_EVERY_MS = 5 * 60_000L
+
+fun timedFetchDue(onScreen: Boolean, sinceLastMs: Long): Boolean = onScreen && sinceLastMs > FULL_FETCH_EVERY_MS
+
+/** The keep-alive line the app asks its node for while listening ([org.sqlchain.core.Api.events]):
+ *  the node's own (every 15 s) on screen; off screen every [BACKGROUND_PING_S] s, as each line
+ *  wakes the phone's radio. */
+const val BACKGROUND_PING_S = 60
+
+fun listenPingS(onScreen: Boolean): Int? = if (onScreen) null else BACKGROUND_PING_S
 
 /** A node without GET /events (older than it) is asked again after this long. */
 const val NO_EVENTS_RETRY_MS = 10 * 60_000L
@@ -144,3 +165,28 @@ fun settlePooled(existing: List<ChatMessage>, txHash: String, entry: JSONObject?
         existing.filterIndexed { j, _ -> j != i }
     }
 }
+
+/*
+ * Notifications (Notifier.kt): a conversation's new messages, also while the app is closed, as long
+ * as the background service keeps the app in touch with its node (MessageService).
+ */
+
+/** Whether the background service should run: a key, and notifications on in the app and allowed
+ *  by Android. */
+fun backgroundWanted(hasKey: Boolean, notificationsOn: Boolean, allowed: Boolean): Boolean =
+    hasKey && notificationsOn && allowed
+
+/**
+ * The conversations to notify of: those with incoming messages new in [after] (not in [before]),
+ * unless the app shows them: on screen, the chat list or that conversation.
+ */
+fun conversationsToNotify(before: List<ChatMessage>, after: List<ChatMessage>, onScreen: Boolean, route: Route): Set<Long> {
+    val had = before.mapTo(HashSet()) { it.localId }
+    return after.asSequence().filter { !it.outgoing && it.localId !in had }.map { it.peerAcc }
+        .filter { peer -> !(onScreen && (route == Route.Home || route == Route.Chat(peer))) }.toSet()
+}
+
+/** What a conversation's notification lists: its incoming messages after [lastRead] (local ids),
+ *  the last [max] of them, oldest first. */
+fun unreadIn(messages: List<ChatMessage>, peer: Long, lastRead: Long, max: Int = 8): List<ChatMessage> =
+    messages.filter { it.peerAcc == peer && !it.outgoing && it.localId > lastRead }.sortedBy { it.localId }.takeLast(max)
