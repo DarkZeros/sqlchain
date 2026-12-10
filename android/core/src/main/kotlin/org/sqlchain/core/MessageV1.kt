@@ -31,6 +31,8 @@ class Message(val senderPub: ByteArray, val sentMs: Long, val kind: Int, val con
 object MessageV1 {
     const val VERSION = 1
     const val KIND_TEXT = 1
+    /** An invitation to a room: int8 owner || int8 room || UTF-8 note ([inviteContent]). */
+    const val KIND_INVITE = 2
     val BUCKETS = intArrayOf(256, 512, 1024, 2048, 4096)
     const val HEADER = 1 + 33 + 12
     const val TAG = 16
@@ -58,6 +60,18 @@ object MessageV1 {
 
     fun sealText(sender: Key, recipientPub: ByteArray, text: String, sentMs: Long = System.currentTimeMillis()) =
         seal(sender, recipientPub, text.toByteArray(Charsets.UTF_8), sentMs)
+
+    /** The content of a [KIND_INVITE] request: the room ([owner], [room]) and a note. */
+    fun inviteContent(owner: Long, room: Long, note: String = ""): ByteArray =
+        i64(owner) + i64(room) + note.toByteArray(Charsets.UTF_8)
+
+    /** (owner, room, note) of an invitation's content. Only a hint: the room itself says whether
+     *  the recipient is in it (room_state). */
+    fun parseInvite(content: ByteArray): Triple<Long, Long, String> {
+        if (content.size < 16) throw MessageException("not an invitation")
+        val b = ByteBuffer.wrap(content)
+        return Triple(b.long, b.long, String(content, 16, content.size - 16, Charsets.UTF_8))
+    }
 
     /** Decrypt a body sent to [recipient]; throws [MessageException] if it is not one. */
     fun open(recipient: Key, body: ByteArray): Message {

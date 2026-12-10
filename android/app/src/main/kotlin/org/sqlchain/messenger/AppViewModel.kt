@@ -495,7 +495,7 @@ class AppViewModel(private val app: Application) {
             val ping = listenPingS(onScreen)
             var stream: EventStream? = null
             val pause = try {
-                stream = Api(url).events(kind = "exec", contains = Inbox.sendCall(id), pingS = ping)
+                stream = Api(url).events(kind = "exec", contains = listOf(Inbox.sendCall(id)), pingS = ping)
                 // Set before the check: stopSync() either closes it or has cancelled this already.
                 eventStream.set(stream)
                 while (currentCoroutineContext().isActive && url == nodeUrl && id == accId && ping == listenPingS(onScreen)) {

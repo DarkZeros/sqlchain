@@ -1,6 +1,6 @@
 """A throwaway network for the clients' live tests (android/e2e.sh): up to three nodes on
 temporary clusters, a faucet on the first, a miner that mines whenever the first node's pool is
-not empty, and the development keys 1 and 2 funded (the Kotlin LiveNodeTest uses them). Runs
+not empty, free reads on, and the development keys 1 and 2 funded (the Kotlin LiveNodeTest uses them). Runs
 until interrupted, then deletes everything it made.
 
     python tests/live_network.py [--nodes 3] [--ready-file F]
@@ -79,7 +79,8 @@ def main() -> None:
             n.init(doc, node_key=key)
             a = C.Api(n, key)
             apis.append(a)
-            a.configure(public_url=a.url, seeds=apis[0].url if i else "")
+            # Free reads: the app reads others' posts, profiles and items with them (MESSAGING.md §3.4).
+            a.configure(public_url=a.url, seeds=apis[0].url if i else "", free_reads="on")
             a.net(discover_every=5, pull_every=1)
         # 10^9 credits a request, at most 10 requests a minute.
         apis[0].api_node.faucet = Faucet(apis[0].chain, FAUCET, 10**9, 10**10)

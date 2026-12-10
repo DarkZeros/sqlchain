@@ -41,15 +41,20 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
     fun mempool(kind: String? = null, contains: String? = null, limit: Int = 100): JSONArray =
         get("/mempool", mapOf("full" to true, "kind" to kind, "contains" to contains, "limit" to limit)) as JSONArray
 
-    /** What changes on the node, as it happens: GET /events, filtered as [mempool]. Throws
-     *  [ApiException] if the node refuses (404 on nodes older than it, 503 "busy"). The node
-     *  pings every [pingS] seconds (its default, 15, if null; older nodes always use theirs).
-     *  Nothing, not even a ping, for [readTimeoutMs] ends the stream with a "network" error. */
+    /** What changes on the node, as it happens: GET /events. "pool" events for pooled
+     *  transactions of [kind] whose payload has any of [contains] (at most 64), "rows" events for
+     *  blocks that wrote to any of [tables] ("schema_<id>.<table>", at most 256; a stream with only
+     *  tables gets no pool events), and "block" events. Throws [ApiException] if the node refuses
+     *  (404 on nodes older than it, 400 for bad filters, 503 "busy"). The node pings every [pingS]
+     *  seconds (its default, 15, if null; older nodes always use theirs). Nothing, not even a ping,
+     *  for [readTimeoutMs] ends the stream with a "network" error. */
     fun events(
-        kind: String? = null, contains: String? = null, pingS: Int? = null,
-        readTimeoutMs: Int = maxOf(45_000, 3_000 * (pingS ?: 15)),
+        kind: String? = null, contains: List<String> = emptyList(), pingS: Int? = null,
+        readTimeoutMs: Int = maxOf(45_000, 3_000 * (pingS ?: 15)), tables: List<String> = emptyList(),
     ): EventStream {
-        val q = query(mapOf("kind" to kind, "contains" to contains, "ping" to pingS))
+        val q = (listOf(query(mapOf("kind" to kind, "ping" to pingS,
+            "tables" to tables.takeIf { it.isNotEmpty() }?.joinToString(","))))
+            + contains.map { "contains=" + URLEncoder.encode(it, "UTF-8") }).filter { it.isNotEmpty() }.joinToString("&")
         val conn = connection("GET", if (q.isEmpty()) "/events" else "/events?$q")
         try {
             conn.readTimeout = readTimeoutMs

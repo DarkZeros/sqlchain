@@ -28,7 +28,8 @@ class Pooled(val txHash: String, val senderAcc: Long, val senderPub: ByteArray, 
     val bodyHash: String get() = sha256(body).toHex()
 }
 
-class InboxInfo(val version: Int, val open: Boolean, val maxBodyBytes: Int)
+/** inbox_info(): the kit's [version] ("1.1"), whether everyone may write, and the body size limit. */
+class InboxInfo(val version: String, val open: Boolean, val maxBodyBytes: Int)
 
 /**
  * The messaging kit (apps/messaging/inbox.sql, docs/MESSAGING.md §1), for one wallet: the SQL is
@@ -41,20 +42,14 @@ class Inbox(val wallet: Wallet) {
     fun info(accId: Long): InboxInfo? {
         val sql = "SELECT * FROM schema_$accId.inbox_info()"
         val rows: List<JSONArray> = try {
-            if (wallet.status(refresh = false).optBoolean("free_reads")) {
-                val r = wallet.api.read(sql)
-                val a = r.getJSONArray("rows")
-                List(a.length()) { a.getJSONArray(it) }
-            } else {
-                wallet.query(sql).rows()
-            }
+            wallet.readOnly(sql)
         } catch (e: Exception) {
             val msg = (e as? TxFailed)?.message ?: (e as? ApiException)?.message ?: throw e
             if ("does not exist" in msg || "permission denied for schema" in msg) return null
             throw e
         }
         val r = rows.firstOrNull() ?: return null
-        return InboxInfo(r.getInt(0), r.getBoolean(1), r.getInt(2))
+        return InboxInfo(r.get(0).toString(), r.getBoolean(1), r.getInt(2))
     }
 
     /** Create this account's inbox (once). With [wait], returns when a block includes it;
@@ -67,6 +62,12 @@ class Inbox(val wallet: Wallet) {
     fun send(toAcc: Long, toPub: ByteArray, text: String, sentMs: Long = System.currentTimeMillis(),
              wait: Boolean = false): JSONObject =
         wallet.exec(sendSql(toAcc, MessageV1.sealText(wallet.key, toPub, text, sentMs)), wait)
+
+    /** Tell account [toAcc] that it was added to room ([owner], [room]): an invitation request. */
+    fun invite(toAcc: Long, toPub: ByteArray, owner: Long, room: Long, note: String = "",
+               sentMs: Long = System.currentTimeMillis(), wait: Boolean = false): JSONObject =
+        wallet.exec(sendSql(toAcc, MessageV1.seal(wallet.key, toPub, MessageV1.inviteContent(owner, room, note), sentMs,
+            MessageV1.KIND_INVITE)), wait)
 
     /** Messages with id > [afterId], decrypted and checked (docs/MESSAGING.md §2, "Receiving"). */
     fun fetch(afterId: Long, limit: Int = 100): List<Received> =
@@ -96,7 +97,7 @@ class Inbox(val wallet: Wallet) {
      *  comes into the pool, and every new block ([Api.events]). Read [pooled] or the inbox when
      *  told. [pingS]: as [Api.events]. */
     fun events(myAccId: Long, pingS: Int? = null): EventStream =
-        wallet.api.events(kind = "exec", contains = sendCall(myAccId), pingS = pingS)
+        wallet.api.events(kind = "exec", contains = listOf(sendCall(myAccId)), pingS = pingS)
 
     /** Delete messages up to [upToId] (stops their rent). With [wait], returns when a block
      *  includes it; otherwise the node's answer (see [Wallet.send]). */
@@ -132,11 +133,7 @@ class Inbox(val wallet: Wallet) {
     }
 
     companion object {
-        val INSTALL_SQL: String by lazy {
-            // By absolute path: in a minified app (R8) this class may have another name and package.
-            (Inbox::class.java.getResourceAsStream("/org/sqlchain/core/inbox.sql") ?: error("inbox.sql is missing from the resources"))
-                .bufferedReader().use { it.readText() }
-        }
+        val INSTALL_SQL: String get() = Kit.INBOX.sql
 
         fun sendSql(toAcc: Long, body: ByteArray) = "SELECT schema_$toAcc.send('\\x${body.toHex()}'::bytea)"
 
@@ -150,6 +147,9 @@ class Inbox(val wallet: Wallet) {
             return acc to m.groupValues[2].hexToBytes()
         }
 
+        /** What a payload that sends to [accId]'s inbox has in it (the pool and log filters). */
+        fun sendCall(accId: Long): String = "schema_$accId.send("
+
         /**
          * The messages to account [myAccId] (key [key]) among pool entries (GET /mempool?full=true),
          * as sqlchaind/messaging.py's pooled_messages() keeps them: those a block would take now
@@ -158,8 +158,6 @@ class Inbox(val wallet: Wallet) {
          * (check 3 of MESSAGING.md §2). The node is not trusted for these: it cannot make up a
          * message. The others come with their block, through the inbox.
          */
-        /** What a payload that sends to [accId]'s inbox has in it (the pool and log filters). */
-        fun sendCall(accId: Long): String = "schema_$accId.send("
 
         fun pooledFrom(entries: JSONArray, key: Key, myAccId: Long, chainId: ByteArray): List<Pooled> {
             val out = mutableListOf<Pooled>()

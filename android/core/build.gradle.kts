@@ -21,9 +21,12 @@ dependencies {
     testImplementation(kotlin("test"))
 }
 
-// The messaging kit is apps/messaging/inbox.sql: one copy, packaged as a resource.
+// The messaging kits are apps/messaging/*.sql: one copy, packaged as resources.
 tasks.processResources {
-    from(rootProject.file("../apps/messaging/inbox.sql")) { into("org/sqlchain/core") }
+    from(rootProject.file("../apps/messaging")) {
+        include("inbox.sql", "posts.sql", "rooms.sql", "profile.sql", "data.sql")
+        into("org/sqlchain/core")
+    }
 }
 
 tasks.test {
