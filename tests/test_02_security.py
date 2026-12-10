@@ -659,3 +659,19 @@ def test_maintain_cannot_be_granted(alice, sql):
     alice.exec("CREATE TABLE t(x int); CREATE MATERIALIZED VIEW m AS SELECT 1 AS x")
     fails(alice, sql.format(s=f"schema_{alice.acc_id}"), "MAINTAIN cannot be granted")
     assert alice.exec("GRANT SELECT, INSERT, UPDATE, DELETE ON t TO PUBLIC")["status"] == "ok"
+
+
+def test_deferred_triggers_never_run_outside_the_sandbox(node, alice):
+    """A deferred constraint trigger would fire at the block's commit, after the sandbox: as the
+    node's role, without the owner check. PostgreSQL refuses to fire it inside the sandbox's
+    security-restricted operation, so the transaction that queues it fails, on every node."""
+    alice.exec("""
+      CREATE TABLE seen(who text); CREATE TABLE t(x int);
+      CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO seen VALUES (current_user); RETURN NULL; END $$;
+      CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION f();""")
+    fails(alice, "INSERT INTO t VALUES (1)", "cannot fire deferred trigger")
+    fails(alice, "SET CONSTRAINTS ALL DEFERRED; INSERT INTO t VALUES (1)")
+    node.mine()
+    assert alice.rows("SELECT (SELECT count(*) FROM seen), (SELECT count(*) FROM t)") == [[0, 0]]
