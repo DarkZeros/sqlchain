@@ -19,7 +19,7 @@ REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sqlchain, sqlchain_exec FROM PUBLIC;
 
 -- For account SQL and everyone: pure helpers and the transaction context.
 GRANT EXECUTE ON FUNCTION
-  sqlchain.block_height(), sqlchain.tx_account(),
+  sqlchain.block_height(), sqlchain.tx_account(), sqlchain.caller(),
   sqlchain.hex(text), sqlchain.to_hex(bytea), sqlchain.zero_pub(), sqlchain.zero_hash(),
   sqlchain.utf8(text), sqlchain.hash_number(bytea), sqlchain.meets_difficulty(bytea, bigint),
   sqlchain.valid_pub(bytea), sqlchain.verify_signature(bytea, bytea, bytea),
@@ -215,6 +215,20 @@ BEGIN
       RAISE EXCEPTION 'sequences must use CACHE 1 in transactions';
     END IF;
   END LOOP;
+  -- MAINTAIN lets another role REFRESH, REINDEX, CLUSTER or ANALYZE a table, which PostgreSQL
+  -- runs as the table's owner without calling a function: sqlchain.caller() could not tell who
+  -- started the owner's code (the expressions of its views and indexes). No other account has it.
+  IF tg_tag IN ('GRANT', 'ALTER DEFAULT PRIVILEGES') AND (
+       EXISTS (SELECT 1 FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+                WHERE c.relnamespace IN (SELECT oid FROM pg_namespace
+                                          WHERE nspname = 'schema_' || sqlchain_exec.sandbox_account())
+                  AND a.privilege_type = 'MAINTAIN' AND a.grantee <> c.relowner)
+    OR EXISTS (SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+                WHERE d.defaclrole IN (SELECT oid FROM pg_roles
+                                        WHERE rolname = 'role_' || sqlchain_exec.sandbox_account())
+                  AND a.privilege_type = 'MAINTAIN' AND a.grantee <> d.defaclrole)) THEN
+    RAISE EXCEPTION 'MAINTAIN cannot be granted in transactions: name the privileges instead of ALL';
+  END IF;
   -- Identity and serial columns create their sequences as part of CREATE/ALTER TABLE.
   IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() d
                JOIN pg_depend dep ON dep.refobjid = d.objid AND dep.refclassid = 'pg_class'::regclass

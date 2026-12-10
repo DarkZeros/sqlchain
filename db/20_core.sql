@@ -167,12 +167,23 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
   SELECT open_height FROM sqlchain.chain_state
 $$;
 
--- Account that signed the running transaction (NULL outside transactions). Unlike current_user,
--- it does not change inside SECURITY DEFINER functions, so an account can expose a function
--- that knows who called it (e.g. a message inbox).
+-- Account that signed the running transaction (NULL outside transactions). It does not change
+-- inside SECURITY DEFINER functions: a function that the signer calls, and every function that
+-- one calls, sees the same account. Not for deciding what a caller may do: see caller().
 CREATE FUNCTION sqlchain.tx_account() RETURNS bigint
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
   SELECT sqlchain_exec.sandbox_account()
+$$;
+
+-- Account whose code called the running SECURITY DEFINER function: the signer when the
+-- transaction's own SQL (or a function of the signer's) called it, the owner of the calling
+-- function when another account's function did. NULL for free reads, when a chain function
+-- called, and inside foreign key checks and actions. A function that acts for its caller (an
+-- inbox, a room) checks this account: with tx_account(), any account whose function the signer
+-- calls could call it again in the signer's name.
+CREATE FUNCTION sqlchain.caller() RETURNS bigint
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT sqlchain_exec.caller()
 $$;
 
 -- Accounts -------------------------------------------------------------------------------------

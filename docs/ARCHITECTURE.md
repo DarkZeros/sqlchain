@@ -75,8 +75,21 @@ rent deletes the account when they run out. Faucets refuse such keys (`sqlchaind
 nothing else needs to.
 
 **Contracts come for free.** A `SECURITY DEFINER` function that `role_2` creates and grants to others
-runs with `role_2`'s rights. Inside it, `current_user` is `role_2`, so `sqlchain.tx_account()` exists to
-say which account signed the running transaction. A mailbox can therefore record the real sender.
+runs with `role_2`'s rights. Inside it, `current_user` is `role_2`, so the chain says who is on the
+other side:
+
+- `sqlchain.caller()`: the account whose code called the running function. That is the signer when
+  its own SQL calls it, directly or through the signer's own functions, and the owner of the calling
+  function when another account's function calls it. NULL when nobody is: in free reads, and inside
+  foreign key actions, which PostgreSQL runs as the table owner without a function call. A contract
+  authorizes with `caller()`. A mailbox records it as the sender.
+- `sqlchain.tx_account()`: the account that signed the transaction, wherever the code runs. It is not
+  for authorization: when Bob calls Mallory's function, which calls Carol's, Carol's function would
+  see Bob in `tx_account()`, and Mallory could act in his name (a confused deputy). With `caller()`,
+  Carol sees Mallory.
+
+The extension keeps the record of calls (`sqlchain_exec.caller()`): the current user at each function
+call it checks inside the sandbox (§5), dropped when the call ends or fails.
 
 ---
 
@@ -232,7 +245,11 @@ pgrx function that does the following:
   Anything else is refused: "function … belongs to another account and is not SECURITY DEFINER".
   Postgres does not inline functions that the hook covers, so inlined SQL functions are checked too.
   Shared code is therefore written as `SECURITY DEFINER` with a fixed `search_path`
-  (`apps/messaging/inbox.sql` is an example).
+  (`apps/messaging/inbox.sql` is an example). The same hook records who each such call runs as,
+  for `sqlchain.caller()` (§3).
+- **Does not grant `MAINTAIN`** (`GRANT ALL` includes it): with it another account could run
+  `REFRESH MATERIALIZED VIEW`, `REINDEX`, `CLUSTER` or `ANALYZE` on a table, which run its owner's
+  code without a function call, so `caller()` could not tell who started them.
 - For state-changing SQL, installs a **post-parse-analysis hook** that rejects values that differ
   between nodes:
   - system columns (`xmin`, `ctid`, …);
@@ -553,10 +570,16 @@ Every node must compute exactly what the block's builder computed. Besides the s
 - **Shared tables.** The sandbox refuses another account's code unless it runs as its owner (§5).
   A table that grants writes to others therefore cannot have invoker triggers or defaults. The
   pattern for shared data is the owner's `SECURITY DEFINER` functions, which identify the caller
-  with `sqlchain.tx_account()`, as in the messaging kit (docs/MESSAGING.md). A `SECURITY DEFINER`
+  with `sqlchain.caller()` (§3), as in the messaging kits (docs/MESSAGING.md). A `SECURITY DEFINER`
   function must set its own `search_path`. Otherwise, the caller's schema can shadow the names it
   uses; the owner check then refuses the caller's functions, but tables and operators of the
   caller's schema can still be picked up.
+- **Expressions of others' tables run as part of your statement.** A view, a column default, a
+  generated column or a policy of another account's table calls functions from your statement, not
+  from a function of its owner: a `SECURITY DEFINER` function it calls sees you as `caller()`. So
+  a contract's functions must not read other accounts' tables (a hostile table could make it call
+  third parties in its caller's name), and a client reads others' tables in a read-only query or a
+  free read, never in an `exec` that also writes.
 - **The builder chooses order and inclusion.** Importing nodes check every outcome by replaying,
   but the node that builds a block decides which pooled transactions go in, and in what order. It
   can leave some out; another node's block includes them later.

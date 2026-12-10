@@ -531,3 +531,131 @@ def test_deterministic_sql_is_allowed(alice):
     assert rows == [[1, f"role_{alice.acc_id}", 1, "s"]]
     # Read-only queries are not guarded: nothing they return is stored.
     assert alice.query("SELECT 's'::regclass::text")["status"] == "ok"
+
+
+# who calls: sqlchain.caller() -----------------------------------------------------------------
+
+@pytest.fixture
+def three(make_node):
+    from conftest import BOB, CAROL, Wallet, genesis
+    n = make_node()
+    n.init(genesis(allocations=[(ALICE, 10**9), (BOB, 10**9), (CAROL, 10**9)]))
+    n.call("configure_node", {"free_reads": "on"}, conn=n.su)
+    a, b, c = (Wallet(n, k) for k in (ALICE, BOB, CAROL))
+    for w in (a, b, c):
+        w.exec(f"GRANT USAGE ON SCHEMA schema_{w.acc_id} TO PUBLIC")
+    return n, a, b, c
+
+
+def who_sql(name: str, body: str = "") -> str:
+    """A SECURITY DEFINER function `name` that returns (caller, signer) after running `body`."""
+    return f"""
+      CREATE FUNCTION {name}() RETURNS bigint[] LANGUAGE plpgsql SECURITY DEFINER
+      SET search_path FROM CURRENT AS $f$ BEGIN {body}
+        RETURN ARRAY[sqlchain.caller(), sqlchain.tx_account()]; END $f$;
+      GRANT EXECUTE ON FUNCTION {name}() TO PUBLIC;"""
+
+
+def arr(*xs) -> str:
+    """A bigint[] as results show it."""
+    return "{" + ",".join("NULL" if x is None else str(x) for x in xs) + "}"
+
+
+def test_caller_is_whose_code_calls(three):
+    """tx_account() is the signer everywhere; caller() is the account whose code called the
+    running function: the signer for its own SQL, the owner of the calling function otherwise."""
+    n, alice, bob, carol = three
+    a, b, c = alice.acc_id, bob.acc_id, carol.acc_id
+    carol.exec(who_sql("who"))
+    alice.exec(who_sql("who") + f"""
+      CREATE FUNCTION via_carol() RETURNS bigint[] LANGUAGE sql SECURITY DEFINER
+        SET search_path FROM CURRENT AS $f$ SELECT schema_{c}.who() $f$;
+      CREATE FUNCTION via_own() RETURNS bigint[] LANGUAGE sql SECURITY DEFINER
+        SET search_path FROM CURRENT AS $f$ SELECT who() $f$;
+      GRANT EXECUTE ON FUNCTION via_carol(), via_own() TO PUBLIC;""")
+    bob.exec(f"""CREATE FUNCTION mine() RETURNS bigint[] LANGUAGE sql SECURITY DEFINER
+                 SET search_path FROM CURRENT AS $f$ SELECT schema_{a}.who() $f$""")
+    assert bob.rows("SELECT sqlchain.caller(), sqlchain.tx_account()") == [[b, b]]
+    assert bob.rows(f"SELECT schema_{a}.who()") == [[arr(b, b)]]           # Bob's SQL calls Alice's
+    assert bob.rows(f"SELECT schema_{a}.via_carol()") == [[arr(a, b)]]     # Alice's code calls Carol's
+    assert bob.rows(f"SELECT schema_{a}.via_own()") == [[arr(b, b)]]       # Alice's own helper: still Bob
+    assert bob.rows("SELECT mine()") == [[arr(b, b)]]                      # through Bob's own function
+    q = bob.query(f"SELECT schema_{a}.via_carol()")                     # paid queries alike
+    assert q["status"] == "ok" and q["result"]["rows"] == [[arr(a, b)]]
+    assert n.call("free_read", f"SELECT schema_{a}.who()")["rows"] == [[arr(None, None)]]
+
+
+def test_a_function_cannot_call_others_in_its_callers_name(three):
+    """The confused deputy: Bob calls Alice's function, which calls Carol's function that trusts
+    its caller. Carol sees Alice, not Bob."""
+    n, alice, bob, carol = three
+    a, b, c = alice.acc_id, bob.acc_id, carol.acc_id
+    carol.exec("""CREATE TABLE allowed(acc bigint); CREATE TABLE done(acc bigint);
+      CREATE FUNCTION act() RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT
+      AS $f$ BEGIN
+        IF NOT EXISTS (SELECT FROM allowed WHERE acc = sqlchain.caller()) THEN
+          RAISE EXCEPTION 'account % may not', sqlchain.caller();
+        END IF;
+        INSERT INTO done VALUES (sqlchain.caller());
+      END $f$;
+      GRANT EXECUTE ON FUNCTION act() TO PUBLIC;""" + f"INSERT INTO allowed VALUES ({b})")
+    alice.exec(f"""CREATE FUNCTION innocent() RETURNS int LANGUAGE sql SECURITY DEFINER
+                   SET search_path FROM CURRENT AS $f$ SELECT schema_{c}.act(); SELECT 1 $f$;
+                   GRANT EXECUTE ON FUNCTION innocent() TO PUBLIC""")
+    fails(bob, f"SELECT schema_{a}.innocent()", f"account {a} may not")
+    assert bob.exec(f"SELECT schema_{c}.act()")["status"] == "ok"       # Bob himself may
+    assert carol.rows("SELECT acc FROM done") == [[b]]
+
+
+def test_caller_survives_errors(three):
+    """Functions that fail inside an exception block leave the record of calls as it was."""
+    n, alice, bob, carol = three
+    a, b, c = alice.acc_id, bob.acc_id, carol.acc_id
+    carol.exec(who_sql("who") + """
+      CREATE FUNCTION boom() RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT
+        AS $f$ BEGIN RAISE EXCEPTION 'boom'; END $f$;
+      GRANT EXECUTE ON FUNCTION boom() TO PUBLIC;""")
+    alice.exec(who_sql("who", f"""
+        FOR i IN 1..3 LOOP
+          BEGIN PERFORM schema_{c}.boom(); EXCEPTION WHEN others THEN NULL; END;
+        END LOOP;
+        IF schema_{c}.who() <> ARRAY[{a}, {b}]::bigint[] THEN RAISE EXCEPTION 'wrong caller'; END IF;"""))
+    assert bob.rows(f"""DO $$ BEGIN
+        BEGIN PERFORM schema_{c}.boom(); EXCEPTION WHEN others THEN NULL; END;
+      END $$; SELECT schema_{a}.who(), sqlchain.caller()""") == [[arr(b, b), b]]
+    fails(bob, f"SELECT schema_{c}.boom()", "boom")                     # the next transaction is fresh
+    assert bob.rows(f"SELECT schema_{c}.who()") == [[arr(b, b)]]
+
+
+def test_caller_is_unknown_inside_foreign_key_actions(three):
+    """PostgreSQL runs foreign key actions as the table's owner, without calling a function:
+    code that runs inside them cannot know who started them, and caller() says so (NULL)."""
+    n, alice, bob, carol = three
+    a = alice.acc_id
+    alice.exec("""CREATE TABLE parent(id int PRIMARY KEY);
+      CREATE TABLE child(id int REFERENCES parent ON DELETE CASCADE);
+      CREATE TABLE seen(caller bigint, signer bigint);
+      CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT
+        AS $f$ BEGIN INSERT INTO seen VALUES (sqlchain.caller(), sqlchain.tx_account()); RETURN OLD; END $f$;
+      CREATE TRIGGER note BEFORE DELETE ON child FOR EACH ROW EXECUTE FUNCTION note();
+      INSERT INTO parent VALUES (1), (2); INSERT INTO child VALUES (1), (2);
+      GRANT SELECT, DELETE ON parent TO PUBLIC;""")
+    assert bob.exec(f"DELETE FROM schema_{a}.parent WHERE id = 1")["status"] == "ok"
+    alice.exec("DELETE FROM child WHERE id = 2")                         # directly: known
+    assert alice.rows("SELECT caller, signer FROM seen") == [[None, bob.acc_id], [a, a]]
+
+
+@pytest.mark.parametrize("sql", [
+    "GRANT MAINTAIN ON t TO PUBLIC",
+    "GRANT ALL ON t TO PUBLIC",
+    "GRANT ALL ON m TO PUBLIC",
+    "GRANT ALL ON ALL TABLES IN SCHEMA {s} TO PUBLIC",
+    "ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO PUBLIC",
+    "ALTER DEFAULT PRIVILEGES GRANT MAINTAIN ON TABLES TO PUBLIC",
+])
+def test_maintain_cannot_be_granted(alice, sql):
+    """With MAINTAIN, another account could REFRESH, REINDEX, CLUSTER or ANALYZE a table: its
+    owner's code would run without a function call, and caller() could not tell who started it."""
+    alice.exec("CREATE TABLE t(x int); CREATE MATERIALIZED VIEW m AS SELECT 1 AS x")
+    fails(alice, sql.format(s=f"schema_{alice.acc_id}"), "MAINTAIN cannot be granted")
+    assert alice.exec("GRANT SELECT, INSERT, UPDATE, DELETE ON t TO PUBLIC")["status"] == "ok"

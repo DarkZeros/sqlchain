@@ -16,6 +16,10 @@
 //!   PostgreSQL, triggers, column defaults, views, policies and functions of another role run
 //!   with the privileges of whoever uses them, so one account could make another run its code
 //!   as that account ("trojan horse"). Here such code can only ever act as its owner.
+//! * `caller()` tells a `SECURITY DEFINER` function which account's code called it: the signer
+//!   when the transaction's own SQL did, the owner of the calling function otherwise. Unlike the
+//!   signer (`sandbox_account()`), it cannot be borrowed: an account whose function the signer
+//!   calls cannot call a third account's functions in the signer's name.
 //!
 //! For consensus, every node must compute the same result from the same transaction:
 //!
@@ -93,6 +97,13 @@ const FIXED_SETTINGS: &[(&str, &str)] = &[
 static SANDBOX_ACCOUNT: AtomicI64 = AtomicI64::new(i64::MIN);
 /// True while state-changing account SQL runs: the determinism guard is active.
 static DETERMINISTIC: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// While account SQL runs: the role that `run()` runs it as, then the user that each function
+    /// running through `fmgr_security_definer` (SECURITY DEFINER functions, functions with SET
+    /// clauses, and account functions, see `needs_owner_check`) runs as, innermost last.
+    static FRAMES: std::cell::RefCell<Vec<pg_sys::Oid>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 static mut PREV_POST_PARSE_ANALYZE_HOOK: pg_sys::post_parse_analyze_hook_type = None;
 static mut PREV_NEEDS_FMGR_HOOK: pg_sys::needs_fmgr_hook_type = None;
 static mut PREV_FMGR_HOOK: pg_sys::fmgr_hook_type = None;
@@ -162,7 +173,14 @@ unsafe extern "C-unwind" fn owner_check(
     if let Some(prev) = PREV_FMGR_HOOK {
         prev(event, flinfo, arg);
     }
-    if event != pg_sys::FmgrHookEventType::FHET_START || SANDBOX_ACCOUNT.load(Ordering::Relaxed) == i64::MIN {
+    if SANDBOX_ACCOUNT.load(Ordering::Relaxed) == i64::MIN {
+        return;
+    }
+    // FHET_END, or FHET_ABORT while an error unwinds, follows each FHET_START that did not fail:
+    // FHET_START comes after PostgreSQL has switched to the function's user, outside the PG_TRY
+    // that sends FHET_ABORT.
+    if event != pg_sys::FmgrHookEventType::FHET_START {
+        FRAMES.with(|f| f.borrow_mut().pop());
         return;
     }
     let fn_oid = (*flinfo).fn_oid;
@@ -176,6 +194,59 @@ unsafe extern "C-unwind" fn owner_check(
             );
         }
     }
+    let user = pg_sys::GetUserId();
+    FRAMES.with(|f| f.borrow_mut().push(user));
+}
+
+/// The account of role `role_<id>`; None for any other role (superusers, `anonymous`).
+unsafe fn role_account(role: pg_sys::Oid) -> Option<i64> {
+    let name = pg_sys::GetUserNameFromId(role, true);
+    if name.is_null() {
+        return None;
+    }
+    let name = cstring(name);
+    let id = name.strip_prefix("role_")?;
+    if id.is_empty() || id.len() > 18 || id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+/// The account whose code called the account code that is running (see `caller()`).
+///
+/// The frames are the users the sandbox's SQL ran as, outermost first: `run()`'s role, then one
+/// per function call that went through `fmgr_security_definer`. Leaving out the chain's own
+/// functions on top (`sqlchain.caller()` itself is a superuser's SECURITY DEFINER function), the
+/// running code is that of the last frame's user; its caller is the nearest frame below with
+/// another user, or the signer when there is none (the transaction's own SQL is running). None
+/// when that frame is not an account's (a chain function, or `anonymous` for free reads), and
+/// inside foreign key checks and actions: PostgreSQL runs them as the owner of a table without
+/// calling a function, so the frames cannot tell who started them.
+unsafe fn current_caller() -> Option<i64> {
+    if SANDBOX_ACCOUNT.load(Ordering::Relaxed) == i64::MIN {
+        return None;
+    }
+    let mut user = pg_sys::InvalidOid;
+    let mut context: c_int = 0;
+    pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
+    if context & pg_sys::SECURITY_NOFORCE_RLS as c_int != 0 {
+        return None;
+    }
+    FRAMES.with(|f| {
+        let frames = f.borrow();
+        if frames.last() != Some(&user) {
+            return None; // not where the frames say: unknown
+        }
+        let mut top = frames.len();
+        while top > 1 && pg_sys::superuser_arg(frames[top - 1]) {
+            top -= 1;
+        }
+        let running = frames[top - 1];
+        match frames[..top].iter().rposition(|u| *u != running) {
+            None | Some(0) => sandbox_account(),
+            Some(i) => role_account(frames[i]),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -537,6 +608,11 @@ fn run(
         }
         SANDBOX_ACCOUNT.store(account_id.unwrap_or(i64::MIN + 1), Ordering::Relaxed);
         DETERMINISTIC.store(!read_only, Ordering::Relaxed);
+        FRAMES.with(|f| {
+            let mut f = f.borrow_mut();
+            f.clear();
+            f.push(role);
+        });
         pg_sys::SetUserIdAndSecContext(
             role,
             save_sec_context
@@ -558,6 +634,7 @@ fn run(
                 }
                 SANDBOX_ACCOUNT.store(i64::MIN, Ordering::Relaxed);
                 DETERMINISTIC.store(false, Ordering::Relaxed);
+                FRAMES.with(|f| f.borrow_mut().clear());
                 ResetSequenceCaches();
                 if now_ms > 0 {
                     set_start_timestamps(save_xact_ts, save_stmt_ts);
@@ -592,6 +669,15 @@ unsafe fn set_start_timestamps(xact_ts: pg_sys::TimestampTz, stmt_ts: pg_sys::Ti
 #[pg_extern]
 fn in_sandbox() -> bool {
     unsafe { pg_sys::InSecurityRestrictedOperation() }
+}
+
+/// The account whose code called the running account code: the signer when the transaction's
+/// own SQL did (directly, or through the signer's own functions), the owner of the calling
+/// function when another account's function did. NULL outside the sandbox, for free reads, when
+/// a chain function called, and inside foreign key checks and actions. `sqlchain.caller()`.
+#[pg_extern]
+fn caller() -> Option<i64> {
+    unsafe { current_caller() }
 }
 
 /// The account whose transaction is running, or NULL outside the sandbox (and for free reads).

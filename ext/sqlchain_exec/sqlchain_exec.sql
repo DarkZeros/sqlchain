@@ -16,6 +16,13 @@ CREATE FUNCTION row_bytes(record) RETURNS bigint
 /* </end connected objects> */
 
 /* <begin connected objects> */
+CREATE  FUNCTION "caller"() RETURNS bigint /* core::option::Option<i64> */
+STRICT
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'caller_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
 CREATE  FUNCTION "holds_node_local"(
 	"t" oid /* pgrx_pg_sys::submodules::oids::Oid */
 ) RETURNS bool /* bool */

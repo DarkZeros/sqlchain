@@ -23,7 +23,7 @@ the chain with the most work.
 | `query` transaction | Read-only SQL, answered at once by the node it is sent to. Paid to that node (`fee_to`). The receipt goes into a block, but the rows only go back to the caller. |
 | `transfer` transaction | Moves credits to a public key, creating that account if needed. |
 | Free read | Optional per node: read-only SQL as the role `anonymous`, without a signature or fee. |
-| Sharing data | Plain Postgres grants, run as `exec`: `GRANT SELECT ON notes TO role_2`. `SECURITY DEFINER` functions act as contracts, and `sqlchain.tx_account()` tells them who signed the transaction. |
+| Sharing data | Plain Postgres grants, run as `exec`: `GRANT SELECT ON notes TO role_2`. `SECURITY DEFINER` functions act as contracts, and `sqlchain.caller()` tells them whose code calls them. |
 | Log | `sqlchain.tx_log`: every entry in execution order. Each block's `tx_root` is a running hash over its entries. |
 | Block | `sqlchain.blocks`: `prev_hash`, `tx_root`, `ledger_hash` (the state hash), timestamp, difficulty, the keys of the node that built it and of the miner. The node signs it, and the miner finds the proof of work. |
 | Storage rent | Every block, accounts pay per KiB of their schema's *logical* size. Accounts that can no longer pay are deleted with everything they own. |
