@@ -2,16 +2,19 @@
 their network daemons (blocks and transactions spread, a partition heals, messages)."""
 
 import json
+import socket
 import subprocess
 import sys
+import threading
 import time
 
 import httpx
 import pytest
 
-from conftest import (ALICE, BOB, CAROL, MINER, ROOT, SERVER, SERVER2, SERVER3, TEST_CONFIG, genesis,
+from conftest import (ALICE, BOB, CAROL, MINER, ROOT, SERVER, SERVER2, SERVER3, TEST_CONFIG, Wallet, genesis,
                       mining, reseal, running, wait_for)
-from sqlchaind.client import ApiError, Client
+from sqlchaind import events as live
+from sqlchaind.client import ApiError, Client, parse_sse
 from sqlchaind.keys import Key, valid_pub, verify
 from sqlchaind.messaging import fetch_sql, install_sql, open_message, pooled_messages, seal, send_sql
 from sqlchaind.miner import Miner, solve
@@ -504,6 +507,122 @@ def test_messages_are_read_from_the_pool_before_their_block(api):
         sorted([(bob_id, True), (carol_id, True), (bob_id, False)])
     assert pooled_messages(ALICE, alice_id, c.chain_id,
                            c.mempool(full=True, kind="exec", contains=f"schema_{alice_id}.send(")) == []
+
+
+# live changes (GET /events) -------------------------------------------------------------------
+
+class Listening:
+    """GET /events, read in a thread as Client.events does: what came, and when (monotonic).
+    close() drops the connection, as a phone that goes off the network."""
+
+    def __init__(self, url: str, **filters):
+        self.got: list[tuple[str, dict, float]] = []
+        self.error: Exception | None = None
+        self.response: httpx.Response | None = None
+        threading.Thread(target=self._read, args=(url, filters), daemon=True).start()
+        assert wait_for(lambda: self.got or self.error) and not self.error, self.error
+
+    def _read(self, url: str, filters: dict) -> None:
+        try:
+            with httpx.stream("GET", url + "/events", params=filters, timeout=30) as r:
+                self.response = r
+                for event, data in parse_sse(r.iter_lines()):
+                    self.got.append((event, data, time.monotonic()))
+        except Exception as e:                       # also when close() ends the connection
+            self.error = e
+
+    def of(self, event: str) -> list[dict]:
+        return [d for e, d, _ in self.got if e == event]
+
+    def close(self) -> None:
+        self.response.extensions["network_stream"].get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+
+
+def test_events_tell_listeners_what_changes_at_once(api, monkeypatch):
+    """A client is told as it happens that a transaction matching its filters came into the pool,
+    and that the tip moved. What this process stores (a client's transaction, a peer's, a block)
+    is told at once, not at the next periodic read; nothing is told twice. The hub reads the
+    database only while someone listens."""
+    monkeypatch.setattr(live, "PERIOD", 30.0)            # only the wake-ups can be quick here
+    alice, bob = Client(api.url, ALICE), Client(api.url, BOB)
+    alice.exec(install_sql())
+    api.mine()
+    alice_id, bob_id = alice.account()["id"], bob.account()["id"]
+    status = Client(api.url).status()
+    to_alice = Listening(api.url, kind="exec", contains=f"schema_{alice_id}.send(")
+    everything = Listening(api.url)
+    assert to_alice.got[0][:2] == ("hello", {"height": status["height"], "pow_hash": status["tip_hash"],
+                                             "period": 30.0, "ping": live.PING})
+
+    t0 = time.monotonic()
+    sent = bob.exec(send_sql(alice_id, seal(BOB, ALICE.pub, "at once", sent_ms=1)))
+    paid = bob.transfer(CAROL.pub, 5)
+    gossiped = Wallet(api.node, CAROL).tx("transfer", to_pub=ALICE.pub, amount=1)
+    Client(api.url).post("/p2p/tx", [gossiped.to_json()])          # as a peer sends it
+    assert wait_for(lambda: len(everything.of("pool")) == 3, timeout=5)
+    assert everything.got[-1][2] - t0 < 5
+    assert [e["tx_hash"] for e in everything.of("pool")] == [sent["tx_hash"], paid["tx_hash"],
+                                                             gossiped.tx_hash(api.node.chain_id).hex()]
+    assert to_alice.of("pool") == [{"tx_hash": sent["tx_hash"], "kind": "exec", "acc_id": bob_id,
+                                    "nonce": bob.account()["nonce"] + 1}]
+
+    api.mine()
+    tip = Client(api.url).status()
+    for l in (to_alice, everything):
+        assert wait_for(lambda: l.of("block"), timeout=5)
+        assert l.of("block") == [{"height": tip["height"], "pow_hash": tip["tip_hash"]}]
+    assert len(to_alice.of("pool")) == 1 and len(everything.of("pool")) == 3
+
+    hub = api.api_node.events
+    to_alice.close()
+    everything.close()
+    assert wait_for(lambda: not hub.listeners and hub._task is None, timeout=5)
+
+
+def test_events_find_what_others_pool(api):
+    """Rows pooled by another process (the network daemon, another API on the same database) are
+    found by the periodic read, also one whose transaction commits a second after its
+    `received_at`; none is told twice once it is out of the window read again."""
+    listener = Listening(api.url)
+    carol = Wallet(api.node, CAROL)
+    t0 = time.monotonic()
+    first = carol.tx("transfer", to_pub=ALICE.pub, amount=1)
+    carol.submit(first)                                        # straight into the database
+    assert wait_for(lambda: listener.of("pool"), timeout=5)
+    assert listener.got[-1][2] - t0 < 3 * live.PERIOD + 1
+
+    late = carol.tx("transfer", to_pub=ALICE.pub, amount=2)
+    with api.node.connect("root") as conn, conn.transaction():
+        conn.execute("INSERT INTO node.mempool (tx_hash, tx, kind, acc_id, nonce) VALUES (%s, %s, 'transfer', %s, %s)",
+                     [late.tx_hash(api.node.chain_id), json.dumps(late.to_json()), late.acc_id, late.nonce])
+        time.sleep(4 * live.PERIOD)                            # dated now, seen only at commit
+    assert wait_for(lambda: len(listener.of("pool")) == 2, timeout=5)
+    time.sleep(live.OVERLAP + 4 * live.PERIOD)
+    assert [e["tx_hash"] for e in listener.of("pool")] == \
+        [first.tx_hash(api.node.chain_id).hex(), late.tx_hash(api.node.chain_id).hex()]
+    listener.close()
+
+
+def test_server_sent_events_are_parsed():
+    lines = ["event: hello", 'data: {"height": 3}', "", ": ping", "", "event: pool\r", 'data: {"a":', "data: 1}",
+             "id: 7", "", "data: {}", "", "event: cut"]
+    assert list(parse_sse(lines)) == [("hello", {"height": 3}), ("pool", {"a": 1}), ("message", {})]
+
+
+def test_events_listeners_are_limited(api, monkeypatch):
+    """Past MAX_LISTENERS open streams a node answers 503 busy; a client that goes away frees its
+    place."""
+    monkeypatch.setattr(live, "MAX_LISTENERS", 1)
+    first = Listening(api.url)
+    with pytest.raises(ApiError) as e:
+        next(Client(api.url).events())
+    assert (e.value.status, e.value.code) == (503, "busy")
+    first.close()
+    assert wait_for(lambda: not api.api_node.events.listeners, timeout=5)
+    events = Client(api.url).events(acc_id=1)
+    assert next(events)[0] == "hello"
+    events.close()
+    assert wait_for(lambda: not api.api_node.events.listeners, timeout=5)
 
 
 # bad peers ------------------------------------------------------------------------------------

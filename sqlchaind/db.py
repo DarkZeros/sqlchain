@@ -31,6 +31,7 @@ HTTP_STATUS = {
     "no_faucet": 404,      # this node runs no faucet
     "rate_limited": 429,   # the faucet's budget per minute, or per key or address, is spent
     "faucet_empty": 503,   # the faucet's key has too few credits
+    "busy": 503,           # too many clients listen to GET /events
 }
 
 

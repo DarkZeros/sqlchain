@@ -84,7 +84,10 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T40 FastAPI service: `/status`, `/account`, `/tx`, `/read`, `/blocks`, `/log`, `/mempool`, `/mining/*`.
 - [x] T42 Signed paid queries end to end.
 - [x] T43 CLI wallet: keygen, address, balance, exec, query, transfer, read.
-- [ ] T44 `/subscribe` WebSocket: new heads, and log entries for an account (live updates in the app).
+- [x] T44 Live updates: `GET /events` (Server-Sent Events) tells a client of each new tip and of
+  each transaction new in the pool that matches its filters (`sqlchaind/events.py`). The app keeps
+  it open while on screen: a message shows about half a second after it was sent, and the app
+  asks its node once a minute instead of every 10 s. Log entries for an account are read as before.
 - [ ] T45 Hardening for the internet: TLS (reverse proxy), rate limits and body size limits per
   client, authenticated or verified `POST /peers`, a password or socket auth for local PostgreSQL.
 - [ ] T46 Peers that push bad blocks are marked bad too (a pushed block names only an IP today); a
@@ -128,7 +131,7 @@ sqlchain.py          local tool: build, create nodes, run daemons
 - [x] T70 Messaging SQL kit (inbox, contacts) tested on the server.
 - [x] T71 Encryption spec (ECIES secp256k1 + AES-GCM), Python reference and test vectors.
 - [x] T72 App: keys, node setting, activation, send and receive, contacts (`android/`, docs/ANDROID.md).
-- [ ] T73 App: background delivery (WorkManager, then push via T44), Keystore user authentication,
+- [ ] T73 App: background delivery (WorkManager, or a foreground service on GET /events), Keystore user authentication,
   QR scanning, several devices per account (docs/ANDROID.md §8). A message whose block the app
   was waiting for when it was closed stays "sending…": resume waiting after a restart.
 - [x] T74 Messages before their block: `GET /mempool?full` serves the signed pooled transactions
@@ -184,7 +187,7 @@ What v1 does not do, or does not protect against. Details are in the linked sect
 - No TLS, authentication or rate limits. `POST /peers` makes a node contact any announced URL.
   Local PostgreSQL uses `trust` authentication (T45, NETWORK.md §9).
 - A peer that pushes bad blocks is not marked bad; only pulls are (T46).
-- No `/subscribe`: clients poll (T44).
+- `GET /events` streams only while a client is connected: there is no push to a closed app (T73).
 
 **Accounts and apps**
 - Shared tables must be written through the owner's `SECURITY DEFINER` functions, with a fixed

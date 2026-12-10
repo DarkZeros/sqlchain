@@ -180,7 +180,8 @@ fun AccountTab(vm: AppViewModel) {
                     ) { Switch(checked = vm.inboxOpen, onCheckedChange = vm::changeInboxOpen, enabled = vm.busy == null) }
                     SettingRow(
                         Icons.Filled.Refresh, "Check for new messages",
-                        checkIntervalLabel(vm.checkEveryMs) + ", free; then a paid download when there are some",
+                        (if (vm.live) "As they come, told by your node" else checkIntervalLabel(vm.checkEveryMs)) +
+                            ", free; then a paid download when there are some",
                         onClick = { choosingCheck = true },
                     )
                     SettingRow(
@@ -244,7 +245,8 @@ fun AccountTab(vm: AppViewModel) {
             "Check for new messages",
             "How often the app asks its node for the latest block, and reads its log for messages to you: free. " +
                 "It downloads them when there are some, and every 5 minutes anyway (a paid query). " +
-                "Only while the app is open.",
+                "Only while the app is open. A node that tells the app of new messages and blocks as they come " +
+                "is asked once a minute at most.",
             CHECK_INTERVALS, vm.checkEveryMs, { checkIntervalLabel(it) + if (it == DEFAULT_CHECK_EVERY_MS) " (default)" else "" },
             vm::changeCheckEvery,
         ) { choosingCheck = false }

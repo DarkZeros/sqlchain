@@ -86,4 +86,22 @@ class ConnectionLogicTest {
             CHECK_INTERVALS.map(::checkIntervalLabel))
         assertEquals(10_000L, DEFAULT_CHECK_EVERY_MS)
     }
+
+    /** Asking every few seconds was slow and wasteful: while the node tells the app what changes,
+     *  it asks once a minute (or as rarely as chosen), and "online" waits as long. */
+    @Test
+    fun whileLiveTheAppAsksOnceAMinute() {
+        assertEquals(listOf(10_000L, 60_000L, 300_000L), listOf(
+            syncEveryMs(10_000, live = false), syncEveryMs(10_000, live = true), syncEveryMs(300_000, live = true)))
+        assertTrue(isOnline(0, false, syncEveryMs(10_000, live = true), 65_000))
+    }
+
+    /** A lost stream is opened again soon, then more slowly; a node without GET /events is not
+     *  asked again for 10 minutes. */
+    @Test
+    fun listeningAgainAfterAFailure() {
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 32_000L, 60_000L, 60_000L),
+            listOf(0, 1, 2, 5, 6, 40).map { listenRetryMs(it, unsupported = false) })
+        assertEquals(10 * 60_000L, listenRetryMs(0, unsupported = true))
+    }
 }

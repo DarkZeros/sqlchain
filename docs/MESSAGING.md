@@ -140,11 +140,19 @@ out of the list. So:
 The sender's app shows one tick once the node has pooled the message and its dry run delivered
 it, and two once a block includes it.
 
+**Told as it comes.** `GET /events?kind=exec&contains=schema_<acc>.send(` keeps a connection open
+(Server-Sent Events) on which the node says `pool` as each such transaction comes into its pool,
+and `block` at each new block. The events carry no message, only its `tx_hash`: the app then reads
+the pool and its inbox as above, with the same checks. A message reaches the recipient's node
+through gossip, every half second, so it shows about a second after it was sent, without the app
+asking every few seconds.
+
 References: `pooled_messages` in [`sqlchaind/messaging.py`](../sqlchaind/messaging.py) and
 `Inbox.pooled` in the Android core library. Tests:
 `test_pool_lists_signed_transactions_and_which_a_block_would_take` and
-`test_messages_are_read_from_the_pool_before_their_block` (`tests/test_05_daemons.py`),
-`PooledTest.kt`, and `InboxLogicTest.kt` in the app.
+`test_messages_are_read_from_the_pool_before_their_block` and the `test_events_*` tests
+(`tests/test_05_daemons.py`), `PooledTest.kt`, `EventsTest.kt`, `LiveNodeTest.messagesEndToEnd`,
+and `InboxLogicTest.kt` in the app.
 
 ## 4. Test vectors
 

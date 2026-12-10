@@ -89,8 +89,13 @@ class Inbox(val wallet: Wallet) {
     /** Messages to this account (number [myAccId]) still in the node's pool: shown before their
      *  block, which then puts them in the inbox. A free read of the pool. */
     fun pooled(myAccId: Long): List<Pooled> =
-        pooledFrom(wallet.api.mempool(kind = "exec", contains = "schema_$myAccId.send(", limit = 500),
+        pooledFrom(wallet.api.mempool(kind = "exec", contains = sendCall(myAccId), limit = 500),
             wallet.key, myAccId, wallet.chainId)
+
+    /** The node's events for this account: each transaction that may be a message to it, as it
+     *  comes into the pool, and every new block ([Api.events]). Read [pooled] or the inbox when
+     *  told. */
+    fun events(myAccId: Long): EventStream = wallet.api.events(kind = "exec", contains = sendCall(myAccId))
 
     /** Delete messages up to [upToId] (stops their rent). With [wait], returns when a block
      *  includes it; otherwise the node's answer (see [Wallet.send]). */
@@ -116,7 +121,7 @@ class Inbox(val wallet: Wallet) {
         val entries = wallet.api.log(fromSeq, limit = 1000, kind = "exec")
         var next = fromSeq
         var found = false
-        val needle = "schema_$myAccId.send("
+        val needle = sendCall(myAccId)
         for (i in 0 until entries.length()) {
             val e = entries.getJSONObject(i)
             next = maxOf(next, e.getLong("seq") + 1)
@@ -152,6 +157,9 @@ class Inbox(val wallet: Wallet) {
          * (check 3 of MESSAGING.md §2). The node is not trusted for these: it cannot make up a
          * message. The others come with their block, through the inbox.
          */
+        /** What a payload that sends to [accId]'s inbox has in it (the pool and log filters). */
+        fun sendCall(accId: Long): String = "schema_$accId.send("
+
         fun pooledFrom(entries: JSONArray, key: Key, myAccId: Long, chainId: ByteArray): List<Pooled> {
             val out = mutableListOf<Pooled>()
             for (i in 0 until entries.length()) {

@@ -41,6 +41,27 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
     fun mempool(kind: String? = null, contains: String? = null, limit: Int = 100): JSONArray =
         get("/mempool", mapOf("full" to true, "kind" to kind, "contains" to contains, "limit" to limit)) as JSONArray
 
+    /** What changes on the node, as it happens: GET /events, filtered as [mempool]. Throws
+     *  [ApiException] if the node refuses (404 on nodes older than it, 503 "busy"). Nothing, not
+     *  even a ping (every 15 s), for [readTimeoutMs] ends the stream with a "network" error. */
+    fun events(kind: String? = null, contains: String? = null, readTimeoutMs: Int = 45_000): EventStream {
+        val q = query(mapOf("kind" to kind, "contains" to contains))
+        val conn = connection("GET", if (q.isEmpty()) "/events" else "/events?$q")
+        try {
+            conn.readTimeout = readTimeoutMs
+            conn.setRequestProperty("Accept", "text/event-stream")
+            val code = conn.responseCode
+            if (code >= 400) throw failure(code, conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "")
+            return EventStream(conn, conn.inputStream.bufferedReader(Charsets.UTF_8), url)
+        } catch (e: IOException) {
+            conn.disconnect()
+            throw ApiException(0, "network", "cannot reach $url: ${e.message}")
+        } catch (e: Exception) {
+            conn.disconnect()
+            throw e
+        }
+    }
+
     /** Free read-only SQL, if the node allows it ("free_reads" in /status). */
     fun read(sql: String): JSONObject = post("/read", JSONObject().put("sql", sql)) as JSONObject
 
@@ -53,23 +74,36 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
     fun nodes(limit: Int = 32): JSONArray = get("/p2p/nodes", mapOf("limit" to limit)) as JSONArray
 
     fun get(path: String, params: Map<String, Any?> = emptyMap()): Any {
-        val q = params.filterValues { it != null }
-            .map { (k, v) -> "$k=" + URLEncoder.encode(v.toString(), "UTF-8") }.joinToString("&")
+        val q = query(params)
         return request("GET", if (q.isEmpty()) path else "$path?$q", null)
     }
 
     fun post(path: String, body: JSONObject): Any = request("POST", path, body.toString())
 
-    private fun request(method: String, path: String, body: String?): Any {
+    private fun query(params: Map<String, Any?>): String = params.filterValues { it != null }
+        .map { (k, v) -> "$k=" + URLEncoder.encode(v.toString(), "UTF-8") }.joinToString("&")
+
+    private fun connection(method: String, path: String): HttpURLConnection {
         val conn = try {
             (URL(url + path).openConnection() as HttpURLConnection)
         } catch (e: Exception) {
             throw ApiException(0, "network", "bad node URL $url: ${e.message}")
         }
+        conn.requestMethod = method
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
+        return conn
+    }
+
+    private fun failure(code: Int, text: String): ApiException {
+        val err = (runCatching { JSONTokener(text).nextValue() }.getOrNull() as? JSONObject)?.optJSONObject("error")
+        return if (err != null) ApiException(code, err.optString("code", "?"), err.optString("message"))
+        else ApiException(code, "http", text.take(200))
+    }
+
+    private fun request(method: String, path: String, body: String?): Any {
+        val conn = connection(method, path)
         try {
-            conn.requestMethod = method
-            conn.connectTimeout = timeoutMs
-            conn.readTimeout = timeoutMs
             conn.setRequestProperty("Accept", "application/json")
             if (body != null) {
                 conn.doOutput = true
@@ -79,13 +113,9 @@ class Api(baseUrl: String, private val timeoutMs: Int = 15_000) {
             val code = conn.responseCode
             val stream = if (code >= 400) conn.errorStream else conn.inputStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            val json = runCatching { JSONTokener(text).nextValue() }.getOrNull()
-            if (code >= 400) {
-                val err = (json as? JSONObject)?.optJSONObject("error")
-                if (err != null) throw ApiException(code, err.optString("code", "?"), err.optString("message"))
-                throw ApiException(code, "http", text.take(200))
-            }
-            return json ?: throw ApiException(code, "http", "not JSON: ${text.take(200)}")
+            if (code >= 400) throw failure(code, text)
+            return runCatching { JSONTokener(text).nextValue() }.getOrNull()
+                ?: throw ApiException(code, "http", "not JSON: ${text.take(200)}")
         } catch (e: IOException) {
             throw ApiException(0, "network", "cannot reach $url: ${e.message}")
         } finally {

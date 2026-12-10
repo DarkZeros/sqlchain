@@ -24,6 +24,21 @@ fun checkIntervalLabel(ms: Long): String = when {
     ms % 60_000L == 0L -> "Every ${ms / 60_000} minutes"
     else -> "Every ${ms / 1000} s"
 }
+
+/** While the node tells the app what changes as it happens (GET /events, "live"), the app asks
+ *  at most once a minute: an event has it ask at once. */
+const val LIVE_CHECK_EVERY_MS = 60_000L
+
+fun syncEveryMs(checkEveryMs: Long, live: Boolean): Long =
+    if (live) maxOf(checkEveryMs, LIVE_CHECK_EVERY_MS) else checkEveryMs
+
+/** A node without GET /events (older than it) is asked again after this long. */
+const val NO_EVENTS_RETRY_MS = 10 * 60_000L
+
+/** The pause before listening to the node again, after [failures] lost or refused connections
+ *  in a row: a second, doubling up to a minute. */
+fun listenRetryMs(failures: Int, unsupported: Boolean): Long =
+    if (unsupported) NO_EVENTS_RETRY_MS else minOf(60_000L, 1_000L shl minOf(failures, 6))
 private const val HOUR_MS = 3_600_000L
 private const val DAY_MS = 24 * HOUR_MS
 

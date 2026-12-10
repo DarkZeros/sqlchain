@@ -360,4 +360,7 @@ On another machine: `./sqlchain.py init --join http://host:8400 --public-url htt
   send `GET /status` and `GET /peers` to a URL (limited to `http(s)`, 100 pending).
 - No fast sync: a new node replays from genesis (T56). `ledger_hash` already commits to every
   account's content, so a snapshot of block H could be checked against H's header.
-- No `/subscribe` WebSocket for new heads and log entries; clients poll (T44).
+- `GET /events` (T44) keeps no events: a client that reconnects reads everything once again. The
+  hub reads the pool and the tip every half second while anyone listens, and at once when its
+  own process pooled a transaction or stored a block; a row that commits more than 2 s after its
+  `received_at` is not announced (the client's own checks find it).

@@ -1,6 +1,9 @@
 package org.sqlchain.core
 
 import org.junit.Assume.assumeTrue
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -36,21 +39,39 @@ class LiveNodeTest {
 
         val seq = api.status().getLong("last_seq") + 1
         val before = aliceInbox.fetch(0).lastOrNull()?.id ?: 0
+        // Alice listens to her node: it tells her of the message as it comes, then of its block.
+        val stream = aliceInbox.events(aliceAcc)
+        assertEquals("hello", assertNotNull(stream.next()).event)
+        val events = LinkedBlockingQueue<NodeEvent>()
+        val reader = thread(isDaemon = true) {
+            while (true) events.add(runCatching { stream.next() }.getOrNull() ?: break)
+        }
+        val seen = mutableListOf<NodeEvent>()
+        fun told(seconds: Long, cond: (NodeEvent) -> Boolean): NodeEvent? = seen.firstOrNull(cond)
+            ?: generateSequence { events.poll(seconds, TimeUnit.SECONDS) }.onEach { seen.add(it) }.firstOrNull(cond)
         val text = "hello from Kotlin at ${System.nanoTime()} ✓"
         val alicePub = api.account(aliceAcc.toString())!!.getString("pub").hexToBytes()
         val pending = bobInbox.send(aliceAcc, alicePub, text)
         assertEquals("pending", pending.getString("status"))
         assertEquals("ok", pending.getJSONObject("dry_run").getString("status"))
-        // Before its block, from the pool (free, checked here); unless a block took it already.
         val hash = pending.getString("tx_hash")
+        val inPool = told(10) { it.event == "pool" && it.data.optString("tx_hash") == hash }
+        // Before its block, from the pool (free, checked here); unless a block took it already.
         val pooled = aliceInbox.pooled(aliceAcc).filter { it.txHash == hash }
         if (pooled.isEmpty()) {
             assertEquals("block", api.txStatus(hash).getString("in"), "neither listed as ready in the pool nor in a block")
         } else {
+            assertNotNull(inPool, "the pool had it, but no event said so")
             assertEquals(text, pooled.single().message.text)
             assertEquals(bobAcc, pooled.single().senderAcc)
         }
-        assertEquals("ok", bob.waitFor(hash).getString("status"))
+        val entry = bob.waitFor(hash)
+        assertEquals("ok", entry.getString("status"))
+        assertNotNull(told(30) { it.event == "block" && it.data.getLong("height") >= entry.getLong("height") },
+            "no event for the block of the message")
+        stream.close()
+        reader.join(5_000)
+        assertTrue(!reader.isAlive, "close() ends the stream")
 
         // A free hint from the node's log, then a paid fetch from the same node.
         waitFor("the log shows a send to Alice") { aliceInbox.hint(aliceAcc, seq).first }

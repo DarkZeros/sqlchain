@@ -8,6 +8,7 @@ network daemon in the same process).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import threading
@@ -15,13 +16,15 @@ import time
 from typing import Any
 
 from fastapi import Body, FastAPI, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from psycopg.types.json import Jsonb
 
 from . import __version__
 from .consensus import Consensus
 from .db import Chain, ChainError
 from .discovery import distance, hello_message, url_at, valid_url
+from . import events as live
+from .events import Events, sse
 from .faucet import Faucet
 from .keys import Key
 from .tx import pow_hash, seal_message
@@ -58,13 +61,15 @@ class Node:
     """What the handlers need: the database, node settings (cached briefly), the node key (signs
     the blocks this node builds; without it the node hands out no templates) and the block store
     (consensus.py). `on_block` is called when a block was stored (the network daemon of the same
-    process wakes up)."""
+    process wakes up). `events` tells the clients listening to GET /events what changed
+    (events.py)."""
 
     TEMPLATE_MAX_AGE = 30.0          # seconds; a template is rebuilt sooner when the tip or the pool changes
 
     def __init__(self, chain: Chain, key: Key | None = None, on_block=None, faucet: Faucet | None = None):
         self.chain, self.key, self.on_block, self.faucet = chain, key, on_block, faucet
         self.consensus = Consensus(chain)
+        self.events = Events(chain)
         self._settings: dict[str, str] = {}
         self._settings_at = 0.0
         self._lock = threading.Lock()
@@ -80,8 +85,10 @@ class Node:
 
     def store(self, block: dict, source: str) -> dict:
         r = self.consensus.add(block, source, apply=True)
-        if r.get("stored") and self.on_block is not None:
-            self.on_block()
+        if r.get("stored"):
+            self.events.kick()
+            if self.on_block is not None:
+                self.on_block()
         return r
 
     def template(self, miner_pub: bytes) -> dict:
@@ -249,7 +256,9 @@ def create_app(node: Node) -> FastAPI:
         when a block includes it."""
         if tx.get("kind") == "query":
             return chain.call("serve_query", tx)
-        return JSONResponse(chain.call("submit_tx", tx), status_code=202)
+        r = chain.call("submit_tx", tx)
+        node.events.kick()
+        return JSONResponse(r, status_code=202)
 
     @app.get("/tx/{tx_hash}")
     def tx_status(tx_hash: str):
@@ -319,6 +328,52 @@ def create_app(node: Node) -> FastAPI:
             "FROM m LEFT JOIN a ON a.id = m.acc_id ORDER BY m.received_at",
             *args, limit))
 
+    @app.get("/events")
+    async def events(request: Request, kind: str | None = None, acc_id: int | None = None,
+                     contains: str | None = Query(None, min_length=1, max_length=256)):
+        """What changes on this node, as it happens (Server-Sent Events, T44): `hello` {height,
+        pow_hash} first, then `pool` {tx_hash, kind, acc_id, nonce} for each transaction new in
+        the pool that matches the filters (as GET /mempool's), and `block` {height, pow_hash}
+        when the tip changes. A comment line every `ping` seconds keeps the connection open. The
+        events name what changed; a client reads it as usual (GET /mempool, /log). None are kept
+        for later: after a reconnection, read everything once again. A node streams to at most
+        MAX_LISTENERS clients (503 busy past that)."""
+        listener = node.events.listen(kind, acc_id, contains)
+        try:
+            tip = await node.events.tip()
+        except BaseException:
+            node.events.leave(listener)
+            raise
+
+        async def gone():
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        async def stream():
+            # The client going away is noticed at once, not at the next write (ASGI 2.4).
+            left, get = asyncio.ensure_future(gone()), None
+            try:
+                yield sse("hello", {**(tip or {}), "period": live.PERIOD, "ping": live.PING})
+                while not listener.closed:
+                    get = get or asyncio.ensure_future(listener.queue.get())
+                    done, _ = await asyncio.wait((get, left), timeout=live.PING,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if left in done:
+                        break
+                    if get in done:
+                        event, get = get.result(), None
+                        yield event
+                    else:
+                        yield ": ping\n\n"
+            finally:
+                for t in (left, get):
+                    if t is not None:
+                        t.cancel()
+                node.events.leave(listener)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     # mining ----------------------------------------------------------------------------------
 
     @app.get("/mining/template")
@@ -355,13 +410,16 @@ def create_app(node: Node) -> FastAPI:
     def p2p_tx(tx: dict | list = Body(...)):
         """Transactions from another node's pool (one, or a list): checked and pooled here."""
         if isinstance(tx, dict):
-            return chain.call("pool_add", tx)
+            r = chain.call("pool_add", tx)
+            node.events.kick()
+            return r
         out = []
         for t in tx[:500]:
             try:
                 out.append(chain.call("pool_add", t))
             except ChainError as e:
                 out.append(e.to_json())
+        node.events.kick()
         return out
 
     @app.post("/p2p/hello")
@@ -421,6 +479,7 @@ def create_app(node: Node) -> FastAPI:
             raise ChainError("no_faucet", "this node runs no faucet")
         pub = unhex(str(body.get("pub", "")), "pub", 33)
         r = node.faucet.fund(pub, request.client.host if request.client else "?")
+        node.events.kick()
         return JSONResponse(r, status_code=202)
 
     @app.get("/peers")

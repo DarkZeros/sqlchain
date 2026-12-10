@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import org.sqlchain.core.Network
 import org.sqlchain.core.NodeInfo
 import org.sqlchain.messenger.AppViewModel
+import org.sqlchain.messenger.checkIntervalLabel
 
 /**
  * Which network the app is on (main, test, or a node at an address the person enters), the node
@@ -170,6 +171,8 @@ private fun ConnectionCard(vm: AppViewModel) {
             if (st != null) {
                 Detail("Block", formatCount(st.optLong("height")) + (vm.latencyMs?.let { " · answers in $it ms" } ?: ""))
                 Detail("Peers", "${st.optInt("peers")} nodes")
+                Detail("Updates", if (vm.live) "as they happen: the node tells the app"
+                    else checkIntervalLabel(vm.checkEveryMs).lowercase() + ": the app asks the node")
                 Detail("Chain", short(st.optString("chain_id"), 8), mono = true)
                 Detail("Faucet", if (st.has("faucet")) "this node gives ${formatCredits(st.getJSONObject("faucet").optLong("amount"))} to new accounts"
                     else if (vm.nodes.any { it.faucet }) "on another node of this network" else "none found")

@@ -1,22 +1,27 @@
 package org.sqlchain.messenger
 
 import android.content.Context
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
@@ -94,9 +99,21 @@ class EndToEndTest {
         ui.onNode(isSelectable() and hasText("Chats")).assertIsSelected()
         click("Create my inbox", seconds = 120)
         waitFor("No messages yet")
+        // A notice says so. Swiped away: over the settings below, it takes their taps while it shows.
+        dismissNotice("Your inbox is ready")
         // The top line says whether the node answers, not the block it last reported.
         assertTrue(ui.onAllNodes(hasText(" · online", substring = true)).fetchSemanticsNodes().isNotEmpty())
         assertTrue(ui.onAllNodes(hasText(" · block ", substring = true)).fetchSemanticsNodes().isEmpty())
+        // The node tells the app what changes (GET /events). With checks 5 minutes apart, Bob's
+        // reply below still shows within seconds.
+        ui.onNode(isSelectable() and hasText("Account")).performClick()
+        waitUntil("the node tells the app what changes", 60) {
+            ui.onAllNodes(hasText("As they come, told by your node", substring = true)).fetchSemanticsNodes().isNotEmpty()
+        }
+        click("Check for new messages")
+        click("Every 5 minutes")
+        ui.onNode(isSelectable() and hasText("Chats")).performClick()
+        waitFor("No messages yet")
 
         ui.onNode(hasContentDescription("New chat") and hasClickAction()).performClick()
         ui.onNode(hasSetTextAction() and hasText("Name")).performTextInput("Bob")
@@ -115,7 +132,8 @@ class EndToEndTest {
         assertTrue(got.ok, got.problem)
         val reply = "Hi, this is Bob at ${System.currentTimeMillis()}"
         val sent = Inbox(bob).send(got.senderAcc, assertNotNull(got.senderPub), reply)
-        waitFor(reply, seconds = 120)                   // from the pool, or from its block in the inbox
+        // Told by the node, from the pool or from its block: not at the next check, 5 minutes on.
+        waitFor(reply, seconds = 30)
         assertEquals("ok", bob.waitFor(sent.getString("tx_hash")).getString("status"))
         waitUntil("the reply is shown in a block", 120) {
             ui.onAllNodes(hasContentDescription("Not in a block yet"), useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
@@ -237,8 +255,35 @@ class EndToEndTest {
         try {
             ui.waitUntil(seconds * 1000L) { cond() }
         } catch (e: ComposeTimeoutException) {
-            throw AssertionError("timed out after $seconds s waiting for $what", e)
+            // What was on screen instead: the texts of each window (the activity, a dialog).
+            val screen = runCatching {
+                ui.onAllNodes(isRoot()).fetchSemanticsNodes().joinToString("\n--- window\n") { texts(it).joinToString("\n") } +
+                    ui.onAllNodes(isNotice, useUnmergedTree = true).fetchSemanticsNodes().joinToString("") {
+                        "\n--- notice\n" + texts(it).joinToString("\n")
+                    }
+            }.getOrElse { "($it)" }
+            throw AssertionError("timed out after $seconds s waiting for $what; on screen:\n$screen", e)
         }
+    }
+
+    /** A snackbar: it announces itself and can be swiped away. */
+    private val isNotice = SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion) and
+        SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)
+
+    /** Wait for the notice that says [text]; swipe it away, as one does to reach what it covers. */
+    private fun dismissNotice(text: String) {
+        val notice = isNotice and hasAnyDescendant(hasText(text, substring = true))
+        waitUntil("the notice \"$text\"", 60) { ui.onAllNodes(notice, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(notice, useUnmergedTree = true).performSemanticsAction(SemanticsActions.Dismiss)
+        waitUntil("the notice \"$text\" gone", 10) { ui.onAllNodes(notice, useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
+    }
+
+    private fun texts(n: SemanticsNode): List<String> {
+        val c = n.config
+        val own = (c.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
+            c.getOrNull(SemanticsProperties.ContentDescription).orEmpty()).joinToString(" | ")
+        val mark = if (c.contains(SemanticsActions.OnClick)) " [click]" else ""
+        return listOfNotNull(own.takeIf { it.isNotEmpty() }?.plus(mark)) + n.children.flatMap(::texts)
     }
 
     /** Ask until [f] returns something (off the UI: the chain). */

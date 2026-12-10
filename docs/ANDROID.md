@@ -197,7 +197,9 @@ key is the same on every network: the same words give the same address, and a di
 The app has four tabs (Chats, Contacts, Network, Account) under a top bar with the network, a
 status dot, the connection and the credits available. The connection reads *online* while the
 node answers; when a check fails, or one is more than 10 s late, it reads *last connected 25 s
-ago* (whole seconds, minutes, hours or days). The Network tab shows each node's block height.
+ago* (whole seconds, minutes, hours or days). The Network tab shows each node's block height, and
+*Updates*: *as they happen* while the node tells the app what changes (§6), or how often the app
+asks.
 
 Amounts of credits are shown in the unit that keeps them short, with at most three significant
 digits, rounded down: `950 cr`, `1.5 kcr`, `12.3 Mcr`, `1 Gcr` (k, M, G, T, P, E: powers of 1000).
@@ -275,8 +277,13 @@ With `genesis/test.json`'s prices: storing a contact costs about 1,700 credits (
 
 ## 6. Receiving
 
-While the app is on screen, every 10 seconds (Account → Inbox → *Check for new messages*: 5 s,
-10 s, 30 s, 1 minute or 5 minutes) it:
+While the app is on screen it keeps a connection open to its node, `GET /events` (MESSAGING.md
+§3): the node says when a transaction that may be a message to this account comes into its pool,
+and when a new block comes. Each event has the app check at once (the steps below); a burst of them
+makes one check. Meanwhile it asks on its own once a minute only. Without that connection (a node
+older than it, a lost connection: opened again after 1 s, doubling to a minute; a node without it is
+asked again after 10 minutes), it asks every 10 seconds (Account → Inbox → *Check for new
+messages*: 5 s, 10 s, 30 s, 1 minute or 5 minutes). Each time it:
 
 1. reads `/status` and its account (balance, rent);
 2. reads the log since the last position (`GET /log?from_seq=…&kind=exec`, free) and looks for
@@ -298,8 +305,8 @@ While the app is on screen, every 10 seconds (Account → Inbox → *Check for n
    stored: the inbox refuses a sender with `max_pending` (50) stored messages;
 7. reads the messages to it that wait in the pool for their block (`GET /mempool?full=true`, free;
    MESSAGING.md §3) and shows those a block would take and the inbox would accept, checked like the
-   block will (signature, payload, sender key), marked with a small clock. A message shows within
-   one check of being sent, instead of after its block. When one leaves the pool, `GET /tx/{hash}`
+   block will (signature, payload, sender key), marked with a small clock. A message shows about
+   a second after it was sent (told by the node), or within one check, instead of after its block. When one leaves the pool, `GET /tx/{hash}`
    says where it went: in a block, its inbox row completes it (step 3, matched by sender and
    `sha256(body)`); failed or dropped, the app removes it. A node without `full` lists nothing,
    and messages come with their block as before.

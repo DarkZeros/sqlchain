@@ -6,15 +6,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.sqlchain.core.Api
 import org.sqlchain.core.ApiException
 import org.sqlchain.core.Bip39
+import org.sqlchain.core.EventStream
 import org.sqlchain.core.Inbox
 import org.sqlchain.core.InboxInfo
 import org.sqlchain.core.Key
@@ -35,6 +41,7 @@ import org.sqlchain.core.rows
 import org.sqlchain.core.seedUrl
 import org.sqlchain.core.toHex
 import org.sqlchain.messenger.ui.formatCredits
+import java.util.concurrent.atomic.AtomicReference
 
 sealed interface Route {
     data object Welcome : Route
@@ -87,6 +94,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** How often to check the node (InboxSync.kt), and when it last answered. */
     var checkEveryMs: Long by mutableStateOf(store.checkEveryMs); private set
     var lastOkMs: Long? by mutableStateOf(null); private set
+    /** Whether the node tells the app what changes as it happens ([listen]): the app then asks
+     *  it less often ([syncEveryMs]). */
+    var live: Boolean by mutableStateOf(false); private set
+    /** How often the app asks its node now. */
+    val syncEveryMs: Long get() = syncEveryMs(checkEveryMs, live)
     /** How long downloaded messages stay on the chain (InboxSync.kt). */
     var deleteAfterMs: Long by mutableStateOf(store.deleteAfterMs); private set
     var connectionError: String? by mutableStateOf(null); private set
@@ -96,6 +108,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var wallet: Wallet? = null
     private var syncJob: Job? = null
+    private var listenJob: Job? = null
+    /** The open GET /events, if any: closed to stop listening (its reads block). */
+    private val eventStream = AtomicReference<EventStream?>(null)
+    /** The node told of a change: the sync loop asks now, not at its next tick. */
+    private val wake = Channel<Unit>(Channel.CONFLATED)
     private var searchJob: Job? = null
     /** Searches started; the latest is the one [searching] shows. */
     private var searches = 0
@@ -182,6 +199,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun resetChainState() {
         wallet = null
+        eventStream.get()?.close()
         pendingFetch = false
         readAfterHeight = 0
         status = null
@@ -306,6 +324,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.nodeUrl = url
         nodeUrl = url
         wallet = null
+        eventStream.get()?.close()
         failures = 0
         connectionError = null
         if (!quiet) notice = "Using $url"
@@ -340,14 +359,67 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         syncJob = viewModelScope.launch {
             while (isActive) {
                 refreshNow(fetch = false)
-                delay(checkEveryMs)
+                withTimeoutOrNull(syncEveryMs) { wake.receive() }
             }
         }
+        listenJob = viewModelScope.launch(Dispatchers.IO) { listen() }
     }
 
     fun stopSync() {
         syncJob?.cancel()
         syncJob = null
+        listenJob?.cancel()
+        listenJob = null
+        eventStream.get()?.close()
+        live = false
+    }
+
+    /**
+     * While the app is on screen, a connection to the node that tells it what changes as it
+     * happens (GET /events): a message to this account coming into the pool, a new block. Each
+     * one wakes the sync loop, which reads what changed as usual. Opened again after a pause
+     * when lost ([listenRetryMs]), and for another node or account. Without it the app asks
+     * every [checkEveryMs].
+     */
+    private suspend fun listen() {
+        var failures = 0
+        var lastUrl = ""
+        while (currentCoroutineContext().isActive) {
+            val url = nodeUrl
+            val id = accId
+            if (key == null || url.isEmpty() || id == null) {
+                delay(1_000)
+                continue
+            }
+            if (url != lastUrl) {
+                failures = 0
+                lastUrl = url
+            }
+            var stream: EventStream? = null
+            val pause = try {
+                stream = Api(url).events(kind = "exec", contains = Inbox.sendCall(id))
+                // Set before the check: stopSync() either closes it or has cancelled this already.
+                eventStream.set(stream)
+                while (currentCoroutineContext().isActive && url == nodeUrl && id == accId) {
+                    val e = stream.next() ?: break
+                    if (e.event == "hello") {
+                        failures = 0
+                        withMain { live = true }
+                    }
+                    wake.trySend(Unit)
+                }
+                1_000L
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {                           // also a malformed event: not a crash
+                listenRetryMs(failures++, unsupported = e is ApiException && e.status == 404)
+            } finally {
+                stream?.close()
+                eventStream.compareAndSet(stream, null)        // not a newer listener's
+            }
+            withMain { live = false }
+            delay(pause)
+        }
     }
 
     fun refresh(fetch: Boolean = true) {
@@ -834,6 +906,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        eventStream.get()?.close()
         chainThread.close()
     }
 

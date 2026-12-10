@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import httpx
@@ -109,6 +111,19 @@ class Client:
         each signed transaction, its sender's key and whether a block would take it now)."""
         return self.get("/mempool", **params)
 
+    def events(self, read_timeout: float = 60, **params) -> Iterator[tuple[str, dict]]:
+        """GET /events: (event, data) as the node sends them (`hello` first, then `pool` and
+        `block`), until the connection ends or the caller closes the generator. The filters are
+        GET /mempool's (`kind`, `acc_id`, `contains`). Raises ApiError if the node refuses, and
+        httpx.ReadTimeout if nothing, not even a ping, comes for `read_timeout` seconds."""
+        params = {k: v for k, v in params.items() if v is not None}
+        with self.http.stream("GET", self.url + "/events", params=params,
+                              timeout=httpx.Timeout(10, read=read_timeout)) as r:
+            if r.status_code >= 400:
+                r.read()
+                self._check(r)
+            yield from parse_sse(r.iter_lines())
+
     def read(self, sql: str) -> dict:
         return self.post("/read", {"sql": sql})
 
@@ -197,3 +212,24 @@ class Client:
 
     def submit_block(self, block_hash: str, nonce: int) -> dict:
         return self.post("/mining/submit", {"block_hash": block_hash, "nonce": nonce})
+
+
+def parse_sse(lines: Iterable[str]) -> Iterator[tuple[str, dict]]:
+    """Server-Sent Events from their lines: (event, JSON data) for each one. Comment lines
+    (pings) and fields other than event and data are skipped."""
+    event, data = None, []
+    for line in lines:
+        line = line.rstrip("\r")
+        if line == "":
+            if event is not None or data:
+                yield event or "message", json.loads("\n".join(data) or "{}")
+            event, data = None, []
+        elif line.startswith(":"):
+            continue
+        else:
+            name, _, value = line.partition(":")
+            value = value.removeprefix(" ")
+            if name == "event":
+                event = value
+            elif name == "data":
+                data.append(value)

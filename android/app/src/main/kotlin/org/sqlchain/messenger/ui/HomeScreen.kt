@@ -180,13 +180,13 @@ private fun NetworkLine(vm: AppViewModel) {
         StatusDot(
             when {
                 failed -> StatusKind.DOWN
-                isOnline(vm.lastOkMs, false, vm.checkEveryMs, now) -> StatusKind.UP
+                isOnline(vm.lastOkMs, false, vm.syncEveryMs, now) -> StatusKind.UP
                 else -> StatusKind.SEARCHING
             },
         )
         Spacer(Modifier.width(6.dp))
         Text(
-            vm.networkLabel + " · " + connectionLabel(vm.lastOkMs, failed, vm.checkEveryMs, now),
+            vm.networkLabel + " · " + connectionLabel(vm.lastOkMs, failed, vm.syncEveryMs, now),
             style = MaterialTheme.typography.labelMedium, color = chat.onBar.copy(alpha = 0.8f),
         )
     }
