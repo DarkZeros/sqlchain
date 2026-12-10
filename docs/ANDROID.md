@@ -47,10 +47,15 @@ echo "sdk.dir=$HOME/Android/Sdk" > local.properties     # or set ANDROID_HOME
 ./gradlew :app:assembleStaging          # app/build/outputs/apk/staging/app-staging.apk
 ```
 
-**Staging** is the release build (not debuggable, so it runs at full speed) signed with the debug
-key. It updates a debug install in place, keeping its key and data, with `adb install -r`.
-`release` has no signing key in the repository: its APK is unsigned, and a phone with a debug
-install would have to uninstall it, and lose its data, to take one signed with another key.
+**Staging** is the release build signed with the debug key. Both are minified by R8 (shrunk,
+optimized, renamed; unused resources removed: about 3 MB instead of 10) and not debuggable, so
+they run at full speed. Staging updates a debug install in place, keeping its key and data, with
+`adb install -r`. `release` has no signing key in the repository: its APK is unsigned, and a phone
+with a debug install would have to uninstall it, and lose its data, to take one signed with
+another key. R8's rules are in `app/proguard-rules.pro`. The app needs none of its own so far: it
+has no reflection, and the core's resources (`inbox.sql`, the BIP39 word list) are loaded by
+absolute path, because R8 moves the classes to other packages. `e2e.sh` tests a minified build
+(below).
 
 Android Studio opens `android/` as a project.
 
@@ -104,7 +109,14 @@ The test does what the app does, through a node that has no miner of its own:
 1. starts a throwaway network (`tests/live_network.py`): three nodes on temporary clusters, a
    faucet, and a miner;
 2. runs `LiveNodeTest` against it;
-3. runs the app's `EndToEndTest` on the device, which reaches every node through `adb reverse`.
+3. runs the app's `EndToEndTest` on the device, which reaches every node through `adb reverse`,
+   twice: on the debug build, then on a minified one, built as staging and release are
+   (`-Psqlchain.e2e.minified=true`: R8, not debuggable). A rule R8 is missing breaks the second.
+   The test APK runs in the app's process and calls code R8 would remove from the app, so
+   `app/e2e-rules.pro` keeps it, in that build only (still renamed): the core library, the app's
+   stores, and the libraries the test runner and Compose's test rules share with the app (Kotlin,
+   coroutines, AndroidX). The app's own code, BouncyCastle and the QR library are shrunk as in
+   staging. `app/e2e-test-rules.pro` is for the test APK, which R8 renames to follow the app.
 
 ```bash
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
@@ -113,7 +125,7 @@ android/e2e.sh --app-only     # only the app's tests
 ANDROID_SERIAL=emulator-5554 android/e2e.sh    # with more than one device connected
 ```
 
-The tests run in their own build of the app, `org.sqlchain.messenger.e2e` (build type `e2e`),
+The tests run in their own builds of the app, `org.sqlchain.messenger.e2e` (build type `e2e`),
 which the script installs and removes. A messenger installed on the device, and its key, are not
 touched: each test starts by clearing the app's data, and refuses to run in any other build.
 

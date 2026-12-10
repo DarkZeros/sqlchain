@@ -9,7 +9,8 @@ import java.text.Normalizer
 /** BIP39 mnemonics (English word list), as the Python `mnemonic` package and eth-account use them. */
 object Bip39 {
     val words: List<String> by lazy {
-        val stream = Bip39::class.java.getResourceAsStream("bip39-english.txt")
+        // By absolute path: in a minified app (R8) this class may have another name and package.
+        val stream = Bip39::class.java.getResourceAsStream("/org/sqlchain/core/bip39-english.txt")
             ?: error("bip39-english.txt is missing from the resources")
         stream.bufferedReader().use { r -> r.readLines().map { it.trim() }.filter { it.isNotEmpty() } }
             .also { check(it.size == 2048) { "the word list must have 2048 words" } }

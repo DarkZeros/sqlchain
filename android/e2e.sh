@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end tests (docs/ANDROID.md §2): a throwaway network of three nodes with a faucet and a
 # miner (tests/live_network.py), the core library's live tests against it, then the app's tests
-# on one device or emulator, which reaches the nodes through `adb reverse`.
+# on one device or emulator, which reaches the nodes through `adb reverse`. The app's tests run
+# twice: on the debug build, and on a minified one, built as staging and release are (R8).
 #
 #     android/e2e.sh                  everything
 #     android/e2e.sh --app-only       the network and the app's tests
@@ -80,10 +81,16 @@ if [ -z "$node" ]; then
     fi
 fi
 
-(cd "$here" && ./gradlew :app:assembleE2e :app:assembleE2eAndroidTest)
-adb install -r -t "$here/app/build/outputs/apk/e2e/app-e2e.apk" >/dev/null
-adb install -r -t "$here/app/build/outputs/apk/androidTest/e2e/app-e2e-androidTest.apk" >/dev/null
-echo "app tests on $serial against $node"
-out=$(adb shell am instrument -w -e node "$node" "$app.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r')
-printf '%s\n' "$out"
-grep -q '^OK (' <<<"$out"
+# The app's tests, on a build: $1 is the Gradle option that makes it, $2 what it is.
+app_tests() {
+    (cd "$here" && ./gradlew $1 :app:assembleE2e :app:assembleE2eAndroidTest)
+    adb install -r -t "$here/app/build/outputs/apk/e2e/app-e2e.apk" >/dev/null
+    adb install -r -t "$here/app/build/outputs/apk/androidTest/e2e/app-e2e-androidTest.apk" >/dev/null
+    echo "app tests on $serial against $node: $2"
+    out=$(adb shell am instrument -w -e node "$node" "$app.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r')
+    printf '%s\n' "$out"
+    grep -q '^OK (' <<<"$out"
+}
+app_tests "" "debug build"
+# Then as staging and release are built: R8 (shrunk, optimized, renamed) and not debuggable.
+app_tests "-Psqlchain.e2e.minified=true" "minified build"

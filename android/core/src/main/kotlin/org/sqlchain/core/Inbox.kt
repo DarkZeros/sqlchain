@@ -127,7 +127,8 @@ class Inbox(val wallet: Wallet) {
 
     companion object {
         val INSTALL_SQL: String by lazy {
-            (Inbox::class.java.getResourceAsStream("inbox.sql") ?: error("inbox.sql is missing from the resources"))
+            // By absolute path: in a minified app (R8) this class may have another name and package.
+            (Inbox::class.java.getResourceAsStream("/org/sqlchain/core/inbox.sql") ?: error("inbox.sql is missing from the resources"))
                 .bufferedReader().use { it.readText() }
         }
 

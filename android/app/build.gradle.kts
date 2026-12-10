@@ -4,6 +4,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// The end-to-end tests against the minified build (android/e2e.sh).
+val minifiedE2e = providers.gradleProperty("sqlchain.e2e.minified").orNull == "true"
+
 android {
     namespace = "org.sqlchain.messenger"
     compileSdk = 34
@@ -23,8 +26,12 @@ android {
     }
 
     buildTypes {
+        // R8 shrinks, optimizes and renames the code, and unused resources go too. What it must
+        // keep is in proguard-rules.pro; the libraries bring their own rules.
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         // The release build, signed with the debug key: not debuggable, so Compose and the crypto
         // run at full speed, and it updates a debug install of org.sqlchain.messenger in place,
@@ -37,11 +44,18 @@ android {
         }
         // The end-to-end tests clear the app's key and data, and the app is uninstalled after them:
         // they run against this copy, its own app (org.sqlchain.messenger.e2e), never against an
-        // installed messenger.
+        // installed messenger. With -Psqlchain.e2e.minified=true (e2e.sh does both) it is built
+        // as staging is: R8, not debuggable. e2e-rules.pro keeps what only the tests call.
         create("e2e") {
-            initWith(getByName("debug"))
+            if (minifiedE2e) {
+                initWith(getByName("staging"))
+                proguardFile("e2e-rules.pro")
+                testProguardFile("e2e-test-rules.pro")
+            } else {
+                initWith(getByName("debug"))
+            }
             applicationIdSuffix = ".e2e"
-            matchingFallbacks += "debug"
+            matchingFallbacks += if (minifiedE2e) "release" else "debug"
         }
     }
     testBuildType = "e2e"
