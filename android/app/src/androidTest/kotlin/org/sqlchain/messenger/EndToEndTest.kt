@@ -73,6 +73,7 @@ import org.sqlchain.messenger.ui.requestTag
 import java.security.SecureRandom
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -224,7 +225,8 @@ class EndToEndTest {
         ui.onNode(hasContentDescription("More") and hasClickAction()).performClick()
         click("Delete chat")
         click("Delete")
-        waitFor("Deleted. Each member's app deletes their own messages of it.")
+        // Swiped away: it would cover the Notifications row, scrolled to the bottom, below.
+        dismissNotice("Deleted. Each member's app deletes their own messages of it.")
         poll("the room is gone for Bob") { Rooms(bob).roomsOf(listOf(myAcc))[myAcc]?.takeIf { it.isEmpty() } }
         assertFailsWith<TxFailed> { Rooms(bob).state(myAcc, room) }
         poll("the app deletes its own posts of the room") { countPosts(me, myAcc, myAcc, room).takeIf { it == 0L } }
@@ -292,6 +294,8 @@ class EndToEndTest {
         Inbox(bob).invite(myAcc, me.key.pub, bobAcc, room, "join us")
         waitFor("Invites you to a chat: “join us”", seconds = 60)
         click("Join")
+        // The notice shows above the composer: over it, it took the tap on Send (an e2e run).
+        noticeLeavesClear("You joined", hasContentDescription("Send"))
         waitFor("Trip to the lake")                     // the room's name, encrypted for its members
         waitFor("2 members · end-to-end encrypted")
 
@@ -503,7 +507,18 @@ class EndToEndTest {
     private fun createKit(k: Kit, seconds: Int = 60) {
         val m = hasTestTag(kitTag(k)) and isEnabled()
         waitUntil("the button that creates the ${k.table} table", seconds) { ui.onAllNodes(m).fetchSemanticsNodes().isNotEmpty() }
+        // A notice from before (seconds old) may cover it, over the tab's lower part: swiped away,
+        // as one does. Else the tap is the notice's (a minified run, faster, caught it).
+        dismissNotices()
         ui.onNode(m).scrolledTo().performClick()
+    }
+
+    /** Swipe away the notice showing, if one does (one shows at a time). */
+    private fun dismissNotices() {
+        runCatching {
+            val shown = ui.onAllNodes(isNotice, useUnmergedTree = true)
+            if (shown.fetchSemanticsNodes().isNotEmpty()) shown[0].performSemanticsAction(SemanticsActions.Dismiss)
+        }
     }
 
     private fun sendCredits(to: String, amount: Long) {
@@ -588,8 +603,15 @@ class EndToEndTest {
         }
 
     private fun waitUntil(what: String, seconds: Int, cond: () -> Boolean) {
+        // The notices shown while waiting: one that says what went wrong shows for seconds only.
+        val notices = linkedSetOf<String>()
         try {
-            ui.waitUntil(seconds * 1000L) { cond() }
+            ui.waitUntil(seconds * 1000L) {
+                runCatching {
+                    ui.onAllNodes(isNotice, useUnmergedTree = true).fetchSemanticsNodes().forEach { notices += texts(it).joinToString(" ") }
+                }
+                cond()
+            }
         } catch (e: ComposeTimeoutException) {
             // What was on screen instead: the texts of each window (the activity, a dialog).
             val screen = runCatching {
@@ -598,7 +620,8 @@ class EndToEndTest {
                         "\n--- notice\n" + texts(it).joinToString("\n")
                     }
             }.getOrElse { "($it)" }
-            throw AssertionError("timed out after $seconds s waiting for $what; on screen:\n$screen", e)
+            val shown = if (notices.isEmpty()) "" else "\n--- notices shown meanwhile\n" + notices.joinToString("\n")
+            throw AssertionError("timed out after $seconds s waiting for $what; on screen:\n$screen$shown", e)
         }
     }
 
@@ -612,6 +635,16 @@ class EndToEndTest {
         waitUntil("the notice \"$text\"", 120) { ui.onAllNodes(notice, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         ui.onNode(notice, useUnmergedTree = true).performSemanticsAction(SemanticsActions.Dismiss)
         waitUntil("the notice \"$text\" gone", 10) { ui.onAllNodes(notice, useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
+    }
+
+    /** Wait for the notice that says [text], and check that it leaves [button] uncovered: a notice
+     *  takes the taps on what it covers while it shows. */
+    private fun noticeLeavesClear(text: String, button: SemanticsMatcher) {
+        val notice = isNotice and hasAnyDescendant(hasText(text, substring = true))
+        waitUntil("the notice \"$text\"", 60) { ui.onAllNodes(notice, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        val n = ui.onNode(notice, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val b = ui.onNode(button).fetchSemanticsNode().boundsInRoot
+        assertFalse(n.overlaps(b), "the notice \"$text\" ($n) covers the button ($b)")
     }
 
     private fun texts(n: SemanticsNode): List<String> {

@@ -16,6 +16,15 @@
 -keep,allowobfuscation class kotlinx.** { *; }
 -keep,allowobfuscation class androidx.** { *; }
 
+# What the tests look for: the test tags of the buttons that create a table and of a request's
+# row, a room's key, and its notification's tag. Small enough that R8 inlines them otherwise.
+-keep,allowobfuscation class org.sqlchain.messenger.ui.HomeScreenKt {
+    java.lang.String kitTag(org.sqlchain.core.Kit);
+    java.lang.String requestTag(long);
+}
+-keep,allowobfuscation class org.sqlchain.messenger.StorageKt { java.lang.String roomKey(long, long); }
+-keep,allowobfuscation class org.sqlchain.messenger.Notifier$Companion { java.lang.String tag(java.lang.String); }
+
 # The app's state lives as long as its process, across tests: they forget it as the user would.
 -keep,allowobfuscation class org.sqlchain.messenger.MessengerApp { *; }
 -keep,allowobfuscation class org.sqlchain.messenger.MessengerAppKt { *; }

@@ -3,6 +3,9 @@ package org.sqlchain.messenger
 import org.sqlchain.messenger.ui.ChatItem
 import org.sqlchain.messenger.ui.chatItems
 import org.sqlchain.messenger.ui.showFaucetButton
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import java.util.Calendar
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -72,5 +75,35 @@ class AppLogicTest {
         assertTrue(showFaucetButton(faucetAvailable = false, nodesFound = false))
         assertTrue(showFaucetButton(faucetAvailable = true, nodesFound = true))
         assertFalse(showFaucetButton(faucetAvailable = false, nodesFound = true))
+    }
+
+    /** Asked again while it runs, a job runs once more after, with what changed meanwhile. The
+     *  Data tab was read before the restored contacts came, and the read asked for when they came
+     *  was dropped: what they share never showed (an e2e run). */
+    @Test
+    fun aJobAskedAgainWhileItRunsRunsOnceMoreAfter() = runBlocking {
+        var contacts = 0
+        val seen = mutableListOf<Int>()
+        val release = Channel<Unit>(Channel.UNLIMITED)
+        val load = Coalesced(this) { seen += contacts; release.receive() }
+        load.request()
+        yield()
+        assertEquals(listOf(0), seen, "read with no contacts yet")
+        contacts = 1; load.request()                    // the restored contacts come while it reads
+        contacts = 2; load.request()                    // asked twice meanwhile: one run more
+        release.send(Unit)
+        repeat(3) { yield() }
+        assertEquals(listOf(0, 2), seen, "read again, with what came meanwhile")
+        release.send(Unit)
+        repeat(3) { yield() }
+        assertEquals(listOf(0, 2), seen, "and no more")
+        // Idle, it runs when asked; cancelled, the run ends and none is left due.
+        load.request()
+        yield()
+        assertEquals(listOf(0, 2, 2), seen)
+        load.request()
+        load.cancel()
+        repeat(3) { yield() }
+        assertEquals(listOf(0, 2, 2), seen)
     }
 }

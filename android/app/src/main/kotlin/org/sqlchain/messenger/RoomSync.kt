@@ -59,6 +59,10 @@ fun updateRooms(known: List<RoomInfo>, answered: Map<Long, List<RoomRef>>, now: 
     return RoomsUpdate(out, toRead, gone)
 }
 
+/** [rooms] with room [r], made here, unless the sync listed it first while its block came: the
+ *  sync's keeps what it read (a room is listed once: its key is the list's). */
+fun withRoom(rooms: List<RoomInfo>, r: RoomInfo): List<RoomInfo> = if (rooms.any { it.key == r.key }) rooms else rooms + r
+
 /** [r] with what its state says: its members, epoch, this account's role, and its name ([name],
  *  from its metadata, null if it has none this member can read). */
 fun applyState(r: RoomInfo, state: RoomState, name: String?): RoomInfo = r.copy(

@@ -99,28 +99,32 @@ fun RoomScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHost
     val group = info.kind != "direct"
     val title = vm.titleOf(info)
 
+    // Notices show over the messages, above the composer: over it, they would take the taps
+    // meant for Send while they show.
     Scaffold(
         topBar = { RoomBar(vm, info, title, subtitle = roomSubtitle(info)) },
-        snackbarHost = { SnackbarHost(snackbar) },
         contentWindowInsets = WindowInsets(0),
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().wallpaper(chat.wallpaper, chat.doodle).navigationBarsPadding().imePadding()) {
-            LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
-                state = list,
-                reverseLayout = true,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.Bottom),
-            ) {
-                items(items.size, key = { items[it].key }) {
-                    when (val r = items[it]) {
-                        is ChatItem.Message -> Bubble(r.m, first = r.first, author = if (group && r.first && !r.m.outgoing) vm.nameOf(r.m.author) else null) {
-                            vm.retry(r.m)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    state = list,
+                    reverseLayout = true,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.Bottom),
+                ) {
+                    items(items.size, key = { items[it].key }) {
+                        when (val r = items[it]) {
+                            is ChatItem.Message -> Bubble(r.m, first = r.first, author = if (group && r.first && !r.m.outgoing) vm.nameOf(r.m.author) else null) {
+                                vm.retry(r.m)
+                            }
+                            is ChatItem.Day -> DayChip(r.timeMs)
+                            ChatItem.Note -> EncryptionNote(group)
                         }
-                        is ChatItem.Day -> DayChip(r.timeMs)
-                        ChatItem.Note -> EncryptionNote(group)
                     }
                 }
+                SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
             }
             when {
                 info.gone -> GoneBar(vm, info)
@@ -550,9 +554,9 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
                 }
             }
         },
-        snackbarHost = { SnackbarHost(snackbar) },
         contentWindowInsets = WindowInsets(0),
     ) { pad ->
+        // Notices over the document, above "Save version" (as in a chat, above Send).
         Column(Modifier.padding(pad).fillMaxSize().navigationBarsPadding().imePadding()) {
             if (info.gone) GoneBar(vm, info)
             if (!vm.has(Kit.POSTS) && vm.kits != null && !info.gone) {
@@ -564,16 +568,23 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
                     }
                 }
             }
+            val bytes = text.toByteArray().size
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (editing) {
+                    OutlinedTextField(
+                        text, { text = it }, modifier = Modifier.fillMaxSize().padding(12.dp),
+                        label = { Text(title) },
+                        supportingText = {
+                            Text("$bytes / ${RoomCrypto.MAX_CONTENT} bytes",
+                                color = if (bytes > RoomCrypto.MAX_CONTENT) MaterialTheme.colorScheme.error else Color.Unspecified)
+                        },
+                    )
+                } else {
+                    DocVersion(vm, latest, canWrite)
+                }
+                SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
+            }
             if (editing) {
-                val bytes = text.toByteArray().size
-                OutlinedTextField(
-                    text, { text = it }, modifier = Modifier.weight(1f).fillMaxWidth().padding(12.dp),
-                    label = { Text(title) },
-                    supportingText = {
-                        Text("$bytes / ${RoomCrypto.MAX_CONTENT} bytes",
-                            color = if (bytes > RoomCrypto.MAX_CONTENT) MaterialTheme.colorScheme.error else Color.Unspecified)
-                    },
-                )
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = { editing = false }) { Text("Cancel") }
                     Spacer(Modifier.width(8.dp))
@@ -582,30 +593,34 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
                         enabled = bytes <= RoomCrypto.MAX_CONTENT && text != (latest?.text ?: ""),
                     ) { Text("Save version") }
                 }
-            } else {
-                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                    if (latest == null) {
-                        Text(
-                            "Empty. " + if (canWrite) "Tap the pencil to write its first version." else "",
-                            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        Text(
-                            "Version by ${vm.nameOf(latest.author)} · ${formatTime(latest.timeMs)}" +
-                                when (latest.state) {
-                                    MsgState.SENDING, MsgState.POOLED -> " · saving"
-                                    MsgState.FAILED -> " · not saved: ${latest.error ?: "error"}"
-                                    else -> ""
-                                },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (latest.state == MsgState.FAILED) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.size(12.dp))
-                        Text(latest.text, style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
             }
+        }
+    }
+}
+
+/** A document's newest version ([latest], null: none yet), who saved it and when. */
+@Composable
+private fun DocVersion(vm: AppViewModel, latest: ChatMessage?, canWrite: Boolean) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        if (latest == null) {
+            Text(
+                "Empty. " + if (canWrite) "Tap the pencil to write its first version." else "",
+                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Text(
+                "Version by ${vm.nameOf(latest.author)} · ${formatTime(latest.timeMs)}" +
+                    when (latest.state) {
+                        MsgState.SENDING, MsgState.POOLED -> " · saving"
+                        MsgState.FAILED -> " · not saved: ${latest.error ?: "error"}"
+                        else -> ""
+                    },
+                style = MaterialTheme.typography.labelMedium,
+                color = if (latest.state == MsgState.FAILED) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.size(12.dp))
+            Text(latest.text, style = MaterialTheme.typography.bodyLarge)
         }
     }
 }

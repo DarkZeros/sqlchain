@@ -431,7 +431,8 @@ class LocalStore(context: Context) {
      *  not read. */
     fun loadMessages(): List<ChatMessage> = readArray(file("posts")).map { ChatMessage.fromJson(it) }
     fun saveMessages(ms: List<ChatMessage>) = writeArray(file("posts"), ms.map { it.toJson() })
-    fun loadRooms(): List<RoomInfo> = readArray(file("rooms")).map { RoomInfo.fromJson(it) }
+    /** Each room once (a list saved with one twice would crash the chat list, keyed by room). */
+    fun loadRooms(): List<RoomInfo> = readArray(file("rooms")).map { RoomInfo.fromJson(it) }.distinctBy { it.key }
     fun saveRooms(rs: List<RoomInfo>) = writeArray(file("rooms"), rs.map { it.toJson() })
     fun loadRequests(): List<Request> = readArray(file("requests")).map { Request.fromJson(it) }
     fun saveRequests(rs: List<Request>) = writeArray(file("requests"), rs.map { it.toJson() })

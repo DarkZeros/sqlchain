@@ -83,6 +83,23 @@ class RoomLogicTest {
         assertEquals(listOf("8/3"), updateRooms(known, mapOf(8L to emptyList()), 0).gone)
     }
 
+    /** A room made here is listed by the sync while its block comes (an e2e run caught it twice,
+     *  and the chat list, keyed by room, crashed): it stays once, as the sync read it. */
+    @Test
+    fun aRoomMadeHereThatTheSyncListedFirstIsListedOnce() {
+        val made = info(me, 4, members = listOf(me, 9), kind = "direct", role = "owner")
+        val synced = updateRooms(listOf(info(7, 1)), mapOf(me to listOf(ref(me, 4, 2, role = "owner", kind = "direct"))), now = 50).rooms
+        val rs = withRoom(synced, made)
+        assertEquals(listOf("7/1", "$me/4"), rs.map { it.key })
+        assertEquals(2L, rs.last().lastSeq, "the sync's, with what it read")
+        // Not listed yet: added.
+        assertEquals(listOf("7/1", "$me/4"), withRoom(listOf(info(7, 1)), made).map { it.key })
+        // The chat list has one row each.
+        val rows = chatRows(rs, emptyList(), emptyMap(), { it.key }).map { it.room.key }
+        assertEquals(setOf("7/1", "$me/4"), rows.toSet())
+        assertEquals(rows.size, rows.toSet().size)
+    }
+
     // history and pool ----------------------------------------------------------------------------
 
     @Test

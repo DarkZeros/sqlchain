@@ -173,7 +173,7 @@ class AppViewModel(private val app: Application) {
     private var vaultJob: Job? = null
     private var deleteJob: Job? = null
     private var cleanUpJob: Job? = null
-    private var dataJob: Job? = null
+    private val dataLoad = Coalesced(scope) { readData() }
     /** A fetch is wanted (hint, refresh, timer) but not done yet. */
     private var pendingFetch = false
     /** The node must have this block before reading the inbox from it: a follower's state is up
@@ -253,7 +253,7 @@ class AppViewModel(private val app: Application) {
         vaultJob?.cancel()
         deleteJob?.cancel()
         cleanUpJob?.cancel()
-        dataJob?.cancel()
+        dataLoad.cancel()
         secrets.clear()
         store.clear()
         key = null
@@ -972,8 +972,10 @@ class AppViewModel(private val app: Application) {
     private fun nextRequestId(): Long = maxOf(System.currentTimeMillis() * 1000, (requests.maxOfOrNull { it.localId } ?: 0) + 1)
 
     private fun replaceRooms(rs: List<RoomInfo>) {
-        rooms = rs
-        store.saveRooms(rs)
+        // Once each: the chat list keys its rows by room (a room twice would crash it).
+        val once = rs.distinctBy { it.key }
+        rooms = once
+        store.saveRooms(once)
     }
 
     private fun replaceMessages(ms: List<ChatMessage>) {
@@ -1286,7 +1288,7 @@ class AppViewModel(private val app: Application) {
             val info = RoomInfo(me, room, kind, "owner", 1, roomName,
                 listOf(Member(me, "owner")) + people.map { Member(it.first, "member") }, sinceMs = System.currentTimeMillis())
             withMain {
-                replaceRooms(rooms + info)
+                replaceRooms(withRoom(rooms, info))
                 roomsDue = true
                 open(if (kind == "doc") Route.Doc(me, room) else Route.Room(me, room))
             }
@@ -1529,42 +1531,46 @@ class AppViewModel(private val app: Application) {
     }
 
     /** Read the Data tab's contents from the chain (free reads): this account's profile and
-     *  items, and what its contacts share with it. */
+     *  items, and what its contacts share with it. Asked while a read runs (the contacts came, a
+     *  table was made), it reads again after. */
     fun loadData() {
-        if (dataJob?.isActive == true || accId == null) return
-        dataJob = scope.launch {
-            dataLoading = true
-            try {
-                val me = accId ?: return@launch
-                val cs = contacts
-                val got = chainThread.run {
-                    val w = wallet()
-                    val sh = Shared(w)
-                    val own = if (has(Kit.PROFILE)) ownProfile(w, me) else null
-                    val mine = if (has(Kit.DATA)) ownItems(w, me) else null
-                    val shared = cs.flatMap { c ->
-                        runCatching { sh.itemsOf(c.accId, c.pub.hexToBytes()).map { SharedItem(c.accId, it) } }.getOrDefault(emptyList())
-                    }
-                    val profs = cs.mapNotNull { c ->
-                        runCatching { sh.profileOf(c.accId, c.pub.hexToBytes()) }.getOrNull()?.takeIf { it.length() > 0 }?.let { c.accId to it }
-                    }.toMap()
-                    listOf(own, mine, shared, profs)
+        if (accId != null) dataLoad.request()
+    }
+
+    private suspend fun readData() {
+        val me = accId ?: return
+        dataLoading = true
+        try {
+            val cs = contacts
+            val got = chainThread.run {
+                val w = wallet()
+                val sh = Shared(w)
+                val own = if (has(Kit.PROFILE)) ownProfile(w, me) else null
+                val mine = if (has(Kit.DATA)) ownItems(w, me) else null
+                val shared = cs.flatMap { c ->
+                    runCatching { sh.itemsOf(c.accId, c.pub.hexToBytes()).map { SharedItem(c.accId, it) } }.getOrDefault(emptyList())
                 }
-                @Suppress("UNCHECKED_CAST")
-                run {
-                    (got[0] as SharedProfile?)?.let { if (sharedProfile.onChain) keepSharedProfile(it) }
-                    (got[1] as List<MyItem>?)?.let { chain ->
-                        val pending = items.filter { !it.onChain && chain.none { c -> c.id == it.id && c.version >= it.version } }
-                        keepItems(chain.filter { c -> pending.none { it.id == c.id } } + pending)
-                    }
-                    sharedWithMe = got[2] as List<SharedItem>
-                    profiles = profiles + (got[3] as Map<Long, JSONObject>)
-                }
-            } catch (e: Exception) {
-                notice = describe(e)
-            } finally {
-                dataLoading = false
+                val profs = cs.mapNotNull { c ->
+                    runCatching { sh.profileOf(c.accId, c.pub.hexToBytes()) }.getOrNull()?.takeIf { it.length() > 0 }?.let { c.accId to it }
+                }.toMap()
+                listOf(own, mine, shared, profs)
             }
+            @Suppress("UNCHECKED_CAST")
+            run {
+                (got[0] as SharedProfile?)?.let { if (sharedProfile.onChain) keepSharedProfile(it) }
+                (got[1] as List<MyItem>?)?.let { chain ->
+                    val pending = items.filter { !it.onChain && chain.none { c -> c.id == it.id && c.version >= it.version } }
+                    keepItems(chain.filter { c -> pending.none { it.id == c.id } } + pending)
+                }
+                sharedWithMe = got[2] as List<SharedItem>
+                profiles = profiles + (got[3] as Map<Long, JSONObject>)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            notice = describe(e)
+        } finally {
+            dataLoading = false
         }
     }
 

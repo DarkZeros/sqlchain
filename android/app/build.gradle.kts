@@ -15,8 +15,8 @@ android {
         applicationId = "org.sqlchain.messenger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 5
+        versionName = "0.4.0"
         // The app starts on the main network (org.sqlchain.core.Network, seed sqlchain.darkzeros.mooo.com).
         // This is the address the "Custom" network offers first: the emulator reaches the development
         // machine at 10.0.2.2, where node 1 of `./sqlchain.py local` listens.
