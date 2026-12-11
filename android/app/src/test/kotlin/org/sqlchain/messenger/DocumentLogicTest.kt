@@ -63,6 +63,23 @@ class DocumentLogicTest {
         assertEquals(l, MyItem.fromJson(l.toJson()))
     }
 
+    /** Reading the data table: what the chain gives wins; a version not saved yet stays; an item
+     *  the chain holds in an earlier build's format, which this one cannot read, keeps the
+     *  phone's copy; one the chain no longer holds goes. */
+    @Test
+    fun itemsTheChainHoldsButCannotBeReadStay() {
+        fun item(id: String, version: Int, onChain: Boolean = true, text: String = "v$version") =
+            MyItem.of(id, version, Sharing.KIND_DOC, id, textDocument(text), "", emptyList(), version.toLong(), onChain)
+        val local = listOf(item("a", 1), item("b", 2, onChain = false), item("old", 1, text = "a note from 0.4.0"), item("gone", 1))
+        val chain = listOf(item("a", 2), item("b", 1), item("new", 1))
+        val merged = mergeItems(local, chain, held = setOf("a", "b", "new", "old"))
+        assertEquals(listOf("a" to 2, "new" to 1, "b" to 2, "old" to 1), merged.map { it.id to it.version })
+        assertEquals("a note from 0.4.0", merged.single { it.id == "old" }.text)
+        // A version saved meanwhile that the chain has now: the chain's copy.
+        assertEquals(listOf("b" to 3), mergeItems(listOf(item("b", 3, onChain = false)), listOf(item("b", 3)), setOf("b"))
+            .map { it.id to it.version })
+    }
+
     // shared documents' versions -------------------------------------------------------------------
 
     @Test

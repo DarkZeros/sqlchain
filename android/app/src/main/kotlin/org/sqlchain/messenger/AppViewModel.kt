@@ -1529,8 +1529,9 @@ class AppViewModel(private val app: Application) {
             readers, epoch, onChain = true)
     }
 
-    /** This account's items on the chain, with the contacts each is shared with. */
-    private fun ownItems(w: Wallet, me: Long): List<MyItem> {
+    /** This account's items on the chain that it reads, with the contacts each is shared with,
+     *  and the ids (hex) of all those the chain holds. */
+    private fun ownItems(w: Wallet, me: Long): Pair<List<MyItem>, Set<String>> {
         val rows = mutableListOf<Triple<ByteArray, Int, ByteArray>>()
         val lookups = HashSet<String>()
         for (r in w.readOnly(Sharing.itemsReadSql(me))) {
@@ -1542,7 +1543,7 @@ class AppViewModel(private val app: Application) {
                 runCatching { Sharing.itemShare(w.key, ct.pub.hexToBytes(), it.id, it.version).first.toHex() in lookups }.getOrDefault(false)
             }.map { it.accId }
             MyItem.of(it, readers)
-        }
+        } to rows.mapTo(HashSet()) { it.first.toHex() }
     }
 
     /** Read the Data tab's contents from the chain (free reads): this account's profile and
@@ -1573,10 +1574,7 @@ class AppViewModel(private val app: Application) {
             @Suppress("UNCHECKED_CAST")
             run {
                 (got[0] as SharedProfile?)?.let { if (sharedProfile.onChain) keepSharedProfile(it) }
-                (got[1] as List<MyItem>?)?.let { chain ->
-                    val pending = items.filter { !it.onChain && chain.none { c -> c.id == it.id && c.version >= it.version } }
-                    keepItems(chain.filter { c -> pending.none { it.id == c.id } } + pending)
-                }
+                (got[1] as Pair<List<MyItem>, Set<String>>?)?.let { (chain, held) -> keepItems(mergeItems(items, chain, held)) }
                 sharedWithMe = got[2] as List<SharedItem>
                 profiles = profiles + (got[3] as Map<Long, JSONObject>)
             }

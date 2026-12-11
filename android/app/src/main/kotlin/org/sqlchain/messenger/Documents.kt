@@ -98,3 +98,15 @@ fun fitPicture(
 fun tooBig(name: String, size: Long?, budget: Int): String =
     "“$name” is ${size?.let { formatBytes(it) } ?: "larger"}: a document holds at most ${formatBytes(budget.toLong())}. " +
         "Keep the file elsewhere and save a link to it."
+
+/**
+ * This account's items after reading its data table: those on the [chain] that it reads, those of
+ * [local] not saved yet (pending, kept over an older version on the chain), and those the chain
+ * still holds ([held]: ids) but this build cannot read, written in the format of an earlier
+ * build: the phone's copy stays, and saving it again writes it as a document.
+ */
+fun mergeItems(local: List<MyItem>, chain: List<MyItem>, held: Set<String>): List<MyItem> {
+    val pending = local.filter { !it.onChain && chain.none { c -> c.id == it.id && c.version >= it.version } }
+    val unreadable = local.filter { it.onChain && it.id in held && chain.none { c -> c.id == it.id } }
+    return chain.filter { c -> pending.none { it.id == c.id } } + pending + unreadable
+}
