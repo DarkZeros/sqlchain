@@ -71,8 +71,10 @@ private const val DAY_MS = 24 * HOUR_MS
 val DELETE_DELAYS = listOf(0L, HOUR_MS, DAY_MS, 7 * DAY_MS, 30 * DAY_MS, NEVER)
 const val DEFAULT_DELETE_AFTER_MS = DAY_MS
 
-/** The inbox refuses a sender with max_pending (50) stored messages: delete before that. */
-const val DELETE_AT_PER_SENDER = 40
+/** The inbox (version 1.1) refuses a sender with max_pending (10) stored requests, and everyone
+ *  once it stores max_total (100): delete before either. */
+const val DELETE_AT_PER_SENDER = 8
+const val DELETE_AT_TOTAL = 80
 
 fun deleteDelayLabel(ms: Long): String = when (ms) {
     NEVER -> "Never"
@@ -87,12 +89,14 @@ data class Downloaded(val id: Long, val sender: Long, val atMs: Long)
 
 /**
  * The highest inbox id to delete now (one `DELETE … WHERE id <= n`), or null: rows downloaded
- * at least [delayMs] ago; all of them if one sender has [DELETE_AT_PER_SENDER] rows stored, so
- * that the inbox keeps taking their messages. Never with [NEVER].
+ * at least [delayMs] ago; all of them if one sender has [DELETE_AT_PER_SENDER] rows stored, or
+ * all senders [DELETE_AT_TOTAL], so that the inbox keeps taking requests. Never with [NEVER].
  */
 fun deletionDue(rows: List<Downloaded>, delayMs: Long, now: Long): Long? {
     if (delayMs == NEVER || rows.isEmpty()) return null
-    if (rows.groupingBy { it.sender }.eachCount().values.any { it >= DELETE_AT_PER_SENDER }) return rows.maxOf { it.id }
+    if (rows.size >= DELETE_AT_TOTAL || rows.groupingBy { it.sender }.eachCount().values.any { it >= DELETE_AT_PER_SENDER }) {
+        return rows.maxOf { it.id }
+    }
     return rows.filter { now - it.atMs >= delayMs }.maxOfOrNull { it.id }
 }
 

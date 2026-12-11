@@ -1,6 +1,7 @@
 package org.sqlchain.messenger
 
 import org.json.JSONObject
+import org.sqlchain.core.Kit
 import org.sqlchain.core.Message
 import org.sqlchain.core.MessageV1
 import org.sqlchain.core.Pooled
@@ -10,6 +11,7 @@ import org.sqlchain.core.toHex
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -36,13 +38,28 @@ class InboxLogicTest {
         assertNull(deletionDue(emptyList(), 0, day))
     }
 
-    /** The inbox refuses a sender with 50 stored messages: everything goes before that. */
+    /** The inbox refuses a sender with max_pending stored requests, and everyone at max_total:
+     *  everything goes before either. (The app deleted at 40 per sender, the version 1.0 inbox's
+     *  limit being 50; version 1.1 refuses at 10, so a sender was refused long before.) */
     @Test
-    fun deletedSoonerWhenOneSenderHasManyStored() {
+    fun deletedSoonerWhenTheInboxFillsUp() {
         val rows = (1L..DELETE_AT_PER_SENDER.toLong()).map { Downloaded(it, 7, it) } + Downloaded(100, 8, 100)
         assertEquals(100L, deletionDue(rows, day, 200))
         assertNull(deletionDue(rows.drop(1), day, 200))
         assertNull(deletionDue(rows, NEVER, 200), "never is never")
+        val many = (1L..DELETE_AT_TOTAL.toLong()).map { Downloaded(it, 1000 + it, it) }
+        assertEquals(DELETE_AT_TOTAL.toLong(), deletionDue(many, day, 200))
+        assertNull(deletionDue(many.drop(1), day, 200))
+    }
+
+    /** The thresholds are below the limits of the inbox kit the app installs. */
+    @Test
+    fun deletionThresholdsAreBelowTheInboxLimits() {
+        fun default(column: String) = assertNotNull(
+            Regex("""\b$column\s+int\s+NOT NULL DEFAULT (\d+)""").find(Kit.INBOX.sql), "$column in inbox.sql",
+        ).groupValues[1].toInt()
+        assertTrue(DELETE_AT_PER_SENDER < default("max_pending"), "per sender")
+        assertTrue(DELETE_AT_TOTAL < default("max_total"), "in all")
     }
 
     private fun text(t: String) = Message(ByteArray(33), 1_796_853_322_357, MessageV1.KIND_TEXT, t.toByteArray())
