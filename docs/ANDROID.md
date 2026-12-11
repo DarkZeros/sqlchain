@@ -1,9 +1,11 @@
 # Android app: SQLChain Messenger
 
-An Android app that holds a SQLChain key and exchanges end-to-end encrypted messages with other
-accounts. It uses only chain features: an inbox in the account's schema, written through a
-`SECURITY DEFINER` function, signed transactions, and paid queries. The protocol is in
-[MESSAGING.md](MESSAGING.md); this document covers the app (`android/`, task T72).
+An Android app that holds a SQLChain key and chats end to end encrypted with other accounts, one
+to one and in groups, keeps a profile and notes, and shares documents. It uses only chain
+features: tables in the account's schema (the messaging kits: inbox, posts, rooms, profile, data),
+written through `SECURITY DEFINER` functions, signed transactions, paid queries and free reads. The
+protocol is in [MESSAGING.md](MESSAGING.md) (version 1.1); this document covers the app
+(`android/`, task T72).
 
 ## 1. Structure
 
@@ -14,23 +16,30 @@ android/
     Bip39.kt      mnemonics (English word list), seed
     Keys.kt       secp256k1 keys, BIP32 derivation, signatures (RFC 6979, low s), ECDH
     Tx.kt         the signed transaction message (sqlchaind/tx.py)
-    MessageV1.kt  the encrypted message format (sqlchaind/messaging.py)
+    MessageV1.kt  the request format: contact requests and room invitations (sqlchaind/messaging.py)
     Api.kt        the node's HTTP API
+    Events.kt     GET /events: pool matches, followed tables, blocks
     Networks.kt   the main and test networks, their ports and seed; NodeFinder: discovery and ranking
-    Wallet.kt     fees, nonces, exec / query / transfer (sqlchaind/client.py)
-    Inbox.kt      the messaging kit: install, send, fetch + decrypt + check, delete, contacts
+    Wallet.kt     fees, nonces, exec / query / transfer, free reads (sqlchaind/client.py)
+    Kits.kt       the messaging kits (inbox, posts, rooms, profile, data): their SQL, which an account has
+    Inbox.kt      the inbox kit: send requests and invitations, fetch + decrypt + check, delete, contacts
+    Rooms.kt      chats and shared documents: room keys, posts, members, reading a room (sqlchaind/rooms.py)
+    Sharing.kt    the profile's levels and shared items (sqlchaind/sharing.py)
     Vault.kt      the account's own encrypted records on the chain (contacts, notes), §5
   app/    the Android app: Jetpack Compose, one activity
-    Storage.kt       recovery words in the Android Keystore; per network: contacts, profile, messages, cursors
+    Storage.kt       recovery words in the Android Keystore; per network: contacts, profile, rooms,
+                     messages, requests, items, cursors
     MessengerApp.kt  the process: its one AppViewModel, for the screen and the background service
     AppViewModel.kt  state, chain calls (one at a time, for nonces), sync loop, node search, faucet
-    InboxSync.kt     the rules of receiving: intervals, merging messages, what to notify
+    InboxSync.kt     the rules of receiving requests: intervals, merging, what to notify
+    RoomSync.kt      the rules of rooms: which to read, merging posts, gone rooms, event filters, the chat list
     MessageService.kt  the background service (§6): keeps the sync running off screen
-    Notifier.kt      notifications: a conversation's new messages, the service's own
+    Notifier.kt      notifications: a room's new messages, new requests, the service's own
     VaultSync.kt     how the phone's contacts and profile merge with their copy on the chain
     ui/              Theme (colours, light and dark), Icons, Common (avatars, wallpaper, formats),
-                     KeyScreens (welcome, backup, import), HomeScreen (chats, contacts),
-                     NetworkScreen, AccountScreen, ChatScreen
+                     KeyScreens (welcome, backup, import), HomeScreen (tabs, chat list, requests,
+                     new chat), RoomScreen (a chat; DocScreen: a shared document), DataScreen,
+                     WalletScreen, AccountScreen, NetworkScreen
 ```
 
 Libraries: BouncyCastle (secp256k1, HKDF, PBKDF2), `javax.crypto` (AES-GCM), Android's
@@ -65,7 +74,7 @@ Android Studio opens `android/` as a project.
 
 **A node to talk to.** The app starts on the main network and finds its nodes from the seed
 (§4). To use a local network (`./sqlchain.py local`, README.md) instead, choose *Custom* (on the
-welcome screen or in the Network tab) and enter `10.0.2.2:8401`: node 1 of that network as the
+welcome screen or on the Network screen) and enter `10.0.2.2:8401`: node 1 of that network as the
 emulator sees the development machine (`BuildConfig.DEFAULT_NODE`). All nodes are equal: any of them
 serves the app. For a phone on the same Wi-Fi:
 1. restart the nodes with `SQLCHAIN_API_HOST=0.0.0.0 ./sqlchain.py start --all`;
@@ -74,8 +83,24 @@ serves the app. For a phone on the same Wi-Fi:
 The app allows plain HTTP (`network_security_config.xml`) because v1 nodes have no TLS (T45). Use
 HTTPS on public networks.
 
-**Checked on an emulator** (Pixel 9, Android API 37) against three nodes with a miner and a
-faucet (version 0.2.0):
+**Checked on an emulator** (Pixel 9, Android API 37), messaging v1.1: `EndToEndTest` (§2) on the
+debug and minified builds, against three nodes with a miner and a faucet. It covers the tables
+created one by one, a direct chat and its deletion, requests, blocking, a group joined from an
+invitation, the profile's two levels, notes and a shared document, restoring from the recovery
+words, the Wallet tab and the Network screen. Its first runs found three faults, now fixed with
+tests of their own:
+- a chat made while the sync listed it was shown twice, and the chat list crashed;
+- a notice at the bottom of a chat or document covered *Send* and *Save version*, and took their
+  taps while it showed (notices now show above them);
+- after a restore, the Data tab was read before the contacts came back, and the read asked for
+  when they came was dropped (one ran already): what they share did not show. A read asked for
+  while one runs now runs after it (`Coalesced.kt`). The faster minified build caught it.
+
+Writing this page found a third: the app deleted downloaded requests only at 40 from one sender,
+while the v1.1 inbox refuses a sender's eleventh. It now deletes at 8 from one sender, or 80 in
+all (`InboxLogicTest` reads the limits from the inbox's SQL).
+
+Before (version 0.2.0, same emulator and network):
 - the welcome screen's *Custom* address, then *Create account using faucet*: new words, then the
   account funded by the faucet (1,000,000,000 credits);
 - creating the inbox; *New chat* by account number, which opens the conversation;
@@ -118,8 +143,9 @@ The test does what the app does, through a node that has no miner of its own:
    (`-Psqlchain.e2e.minified=true`: R8, not debuggable). A rule R8 is missing breaks the second.
    The test APK runs in the app's process and calls code R8 would remove from the app, so
    `app/e2e-rules.pro` keeps it, in that build only (still renamed): the core library, the app's
-   stores, and the libraries the test runner and Compose's test rules share with the app (Kotlin,
-   coroutines, AndroidX). The app's own code, BouncyCastle and the QR library are shrunk as in
+   stores, the helpers that name what the test looks for (test tags, a room's key, its
+   notification's tag; R8 inlines them otherwise), and the libraries the test runner and Compose's
+   test rules share with the app (Kotlin, coroutines, AndroidX). The app's own code, BouncyCastle and the QR library are shrunk as in
    staging. `app/e2e-test-rules.pro` is for the test APK, which R8 renames to follow the app.
 
 ```bash
@@ -133,13 +159,26 @@ The tests run in their own builds of the app, `org.sqlchain.messenger.e2e` (buil
 which the script installs and removes. A messenger installed on the device, and its key, are not
 touched: each test starts by clearing the app's data, and refuses to run in any other build.
 
-`EndToEndTest` uses the screens as a user does. Each test starts as a fresh install, and the
-other side of a conversation is the core library, run inside the test:
-- *Custom* address, *Create account using faucet*, the recovery words, the inbox, *New chat*,
-  a message that the other account fetches and decrypts, and its reply, shown in the chat and in
-  the chat list;
-- restoring an account from its recovery words; sending credits to a key off the curve (accepted)
-  and to a malformed one (refused);
+`EndToEndTest` uses the screens as a user does. Each test starts as a fresh install. The other
+accounts (Bob, Eve, Carol) are the core library, run inside the test with the same SQL a raw client
+sends, and what the app shows is checked against what they read from the chain:
+- *Custom* address, *Create account using faucet*, the recovery words; the inbox, posts and rooms
+  tables, each from its own button, and no other table; *New chat* by account number, which opens
+  the room: the room is in the app's rooms table with Bob in it, and Bob's inbox has the
+  invitation; a message Bob reads from the room, and his reply, shown within seconds (told by the
+  node) in the room and the chat list; a notification while the app is closed, tapped; the chat
+  deleted: gone for Bob, the app's posts of it deleted from its table, Bob's left for Bob's client
+  (`Rooms.cleanUp`) to delete;
+- requests: one notified while the app is closed; a sender blocked, which the inbox then enforces
+  on the chain; a contact added; an invitation to Bob's group joined without a rooms table of the
+  app's own, a message each way; removed by Bob, the room shows gone and the app deletes its post;
+- the Data tab: a note Bob shares; the profile and data tables; the profile's public level read
+  by Carol, its contacts level by Bob only; a note shared with Bob, then a version without him,
+  which he can no longer read; the rooms and posts tables from Account; a shared document, a version
+  each way;
+- restoring an account from its recovery words (contacts and private profile from the chain); the
+  network screen from the top bar's icon; sending credits to a key off the curve (accepted) and to
+  a malformed one (refused);
 - a second address entered while the app still searches the first.
 
 Against another network whose node runs a faucet and has a miner (the test network, for
@@ -149,8 +188,10 @@ example):
 android/e2e.sh --node http://<host>:2010
 ```
 
-A run asks the faucet for three accounts, and the faucet serves 20 requests an hour to one
-address. On a Pixel 9 emulator (API 37) the app's tests take about a minute and a half. There,
+A run asks the faucet for nine accounts, each a new address; the faucet serves 20 requests an hour
+to one address. On a Pixel 9 emulator (API 37) the app's tests take about two minutes, on each build.
+Two runs use 18 of the faucet's 20 an hour: a third on the same network waits an hour, or for
+a new network (`e2e.sh` starts one each time). There,
 Espresso 3.6 fails: it calls `InputManager.getInstance()`, which that Android version no longer
 has. The app uses Espresso 3.7, which works.
 
@@ -172,7 +213,7 @@ has. The app uses Espresso 3.7, which works.
 
 ## 4. Networks
 
-The Network tab chooses where the app works:
+The Network screen (the connection line or icon in the top bar) chooses where the app works:
 
 | Choice | Nodes | Port |
 |---|---|---|
@@ -189,7 +230,7 @@ in parallel, up to 24 nodes. It keeps the nodes on the network's chain (the firs
 saw on that network) and ranks them: the nodes within one block of the highest, by latency, then
 the others by height. It uses the first. The search runs when the app starts without a node, every
 10 minutes, after two failed refreshes in a row (it then moves to the best other node), and from
-*Search* in the Network tab. A node on another chain is refused.
+*Search* on the Network screen. A node on another chain is refused.
 
 **One space per network.** Contacts, messages, cursors, the chain id and the nodes found are kept
 per network (main, test, and each custom address), so switching networks does not mix them. The
@@ -198,16 +239,18 @@ key is the same on every network: the same words give the same address, and a di
 
 ## 5. Using the app
 
-The app has four tabs (Chats, Contacts, Network, Account) under a top bar with the network, a
-status dot, the connection and the credits available. The connection reads *online* while the
-node answers; when a check fails, or one is more than 10 s late, it reads *last connected 25 s
-ago* (whole seconds, minutes, hours or days). The Network tab shows each node's block height, and
-*Updates*: *as they happen* while the node tells the app what changes (§6), or how often the app
-asks.
+The app has four tabs, **Chats**, **Data**, **Wallet** and **Account**, under a top bar with the
+network, a status dot, the connection and the credits available (tapping them opens Wallet). The
+connection reads *online* while the node answers; when a check fails, or one is more than 10 s
+late, it reads *last connected 25 s ago* (whole seconds, minutes, hours or days). Tapping that line,
+or the network icon beside it, opens the **Network** screen: the network, the node in use, the
+others found with their block height and latency, and *Updates*: *as they happen* while the node
+tells the app what changes (§6), or how often the app asks. The network is not a tab: it is set
+once and seldom looked at.
 
 Amounts of credits are shown in the unit that keeps them short, with at most three significant
 digits, rounded down: `950 cr`, `1.5 kcr`, `12.3 Mcr`, `1 Gcr` (k, M, G, T, P, E: powers of 1000).
-Account shows the exact number below. **Available** is what a new transaction can use: the
+Wallet shows the exact number below. **Available** is what a new transaction can use: the
 credits, less the rent due (`spendable`), less what the account's transactions waiting for a
 block will pay (fees and amounts; `GET /account` gives `pending` and `available`). The card also
 shows the storage rent a day and how long the available credits pay it, in the largest unit with
@@ -215,33 +258,56 @@ one decimal (`1.5y`, `3.2mo`, `12.0d`, `5.5h`), at the chain's `block_rate_ms`. 
 run out, the chain deletes the account and its data.
 
 1. **Activate.** A new key has no account. *Create account using faucet* (on the welcome screen,
-   or in Chats and Account while the key has no account) creates the key, shows its words, then asks
-   a node with a faucet (`POST /faucet`) for credits and waits for the block. Otherwise someone sends
-   credits to the address, shown with its QR code in Account, from the app (Account → Send credits)
-   or the wallet: `python -m sqlchaind wallet --api … --key-index 1 transfer <address> 1000000`.
-2. **Create the inbox.** Account → *Create my inbox* runs `apps/messaging/inbox.sql` as one `exec`
-   transaction. Others can then write to this account.
-3. **Contacts.** *New chat* (Chats) or *+* (Contacts) adds a contact by account number or public
-   key; from Chats, its conversation opens. The app looks the
-   account up and warns if the contact has no inbox, or accepts contacts only. Each contact's menu:
-   - *Allow* or *Block*: rows in the inbox's `contacts` table;
-   - *Name and notes* (also in a conversation's menu);
-   - *Remove*.
-4. **Inbox mode.** *Anyone can write to me* switches the inbox between open and contacts-only
-   (`inbox_config.open`).
-5. **Your name and notes.** Tap the name in Account. Others do not see them.
-6. **Contacts and notes on the chain.** The contacts (number, key, name, notes) and your name and
-   notes are kept encrypted in a table of the account's own schema, so the recovery words bring
-   them back on another phone. *Contacts and notes* in Account shows the state; tapping it reads
-   the chain again. See below.
-7. **Chat.** A message is encrypted to the recipient's ledger key and sent with
-   `SELECT schema_<id>.send(…)`. Every bubble shows the time of the message. A sent one also shows
-   a clock while sending, one tick once the node pooled it and its dry run delivered it (the
-   recipient's app can show it already, §6), then two ticks once a block includes it; or *not
-   sent* with the reason: no inbox, not allowed, quota, or credits. A received message read from
-   the pool shows a small clock until its block. Bubbles no longer show the block number (`#n`).
-   Sent messages are kept on the phone in clear text, because only the recipient can decrypt them
-   on the chain.
+   or in Chats, Data and Wallet while the key has no account) creates the key, shows its words,
+   then asks a node with a faucet (`POST /faucet`) for credits and waits for the block. Otherwise
+   someone sends credits to the address, shown with its QR code in Wallet → *Receive*, from the app
+   (Wallet → *Send credits*) or the wallet:
+   `python -m sqlchaind wallet --api … --key-index 1 transfer <address> 1000000`.
+2. **Tables: only those you need.** Each kit is a table in the account, paying storage rent, made
+   by one `exec` of its SQL (`apps/messaging/*.sql`) when the user presses its *Create* button:
+   Chats offers the inbox, posts and rooms tables while they are missing, Data the profile and data
+   tables, and Account → *Your tables* lists all five. The app never makes one on its own. What each
+   is for: the **inbox** receives contact requests and invitations; **posts** holds the messages the
+   account writes, in any room (needed to write); **rooms** holds the chats and shared documents
+   it starts (not needed to join others'); **profile** its public and contacts levels; **data** its
+   notes, documents and links.
+3. **Requests.** Others write to the inbox (MESSAGING.md §1): a request to be a contact, with a
+   note, or an invitation to a room. They show at the top of Chats: *Add contact* or *Ignore*,
+   *Join* or *Decline*, and *Block* for an account that is not a contact. An invitation is only a
+   pointer: *Join* reads the room from its owner's table, which says whether the account is in it.
+   Account → *Inbox*: *Anyone can send me requests* switches the inbox between open (except blocked
+   accounts) and contacts-only (`inbox_config.open`); *Allow* and *Block* are rows in the inbox's
+   `contacts` table, which the chain enforces.
+4. **Chats.** *New chat* starts a **direct** chat with one account (by number or key, or a contact)
+   or a **group** with several and a name; a direct chat with someone already chatted with opens
+   that one. The room is created in the starter's rooms table, with a key wrapped for each member,
+   and each member with an inbox gets an invitation. Each message is a post in its writer's posts
+   table, encrypted with the room's key; the room's log points to it (MESSAGING.md §3). In a chat:
+   every bubble shows its time; a sent one a clock while sending, one tick once the node pooled
+   it and its dry run took it, two ticks once a block includes it, or *not sent* with the reason
+   (tap to send again). A message whose writer no longer stores it shows *Deleted*. The menu:
+   *Members* (admins add and remove; the owner chooses admins), *Rename* (admins), *Check for
+   messages*, and *Delete chat* (the owner), *Leave* (the others) or *Remove from this phone* (a
+   room that is gone). Only admins rekey: adding or removing a member gives the room a new key for
+   those in it, and an admin's app rekeys when the room says a key is due.
+5. **Deleted and left rooms.** A room deleted by its owner, or one the user was removed from or
+   left, shows *This chat was deleted, or you are no longer in it*. The posts of members are in
+   their own tables, where the room has no right to delete them (MESSAGING.md §3.5): each member's
+   app deletes its own posts of a room once it sees the room gone (`Rooms.cleanUp`, at once and
+   once a day), and deleting or leaving deletes them at once.
+6. **Data.** The **profile** has three levels: *Public* (anyone reads it), *Contacts* (the contacts
+   ticked: each save uses a new key, so one unticked cannot read the next version), and *Private*,
+   the name and notes in the vault (below), for this key only. **My notes and documents** are
+   kept encrypted in the data table, each shared read-only with the contacts ticked; a new version
+   leaves out those unticked. **Shared documents** are rooms of kind `doc`: each member saves a new
+   version as a post; the newest shows. **Shared with me** lists what contacts share.
+7. **Contacts.** Account → *Contacts*: added from a request, a new chat, or *+* (by account number
+   or key). Each contact's menu: *Message*, *Name and notes*, *Allow* or *Block*, *Remove*. Names
+   shown elsewhere are the contact's name, else the public profile's, else *Account #n*.
+8. **Contacts and notes on the chain.** The contacts (number, key, name, notes) and the private
+   name and notes are kept encrypted in a table of the account's own schema, so the recovery words
+   bring them back on another phone. Account shows the state; tapping it reads the chain again. See
+   below.
 
 ### Contacts and notes on the chain
 
@@ -282,13 +348,27 @@ With `genesis/test.json`'s prices: storing a contact costs about 1,700 credits (
 ## 6. Receiving
 
 While the app is on screen, and while it runs in the background (below), it keeps a connection
-open to its node, `GET /events` (MESSAGING.md §3): the node says when a transaction that may be a
-message to this account comes into its pool, and when a new block comes. Each event has the app
-check at once (the steps below); a burst of them makes one check. Meanwhile it asks on its own once
-a minute only. Without that connection (a node older than it, a lost connection: opened again after
-1 s, doubling to a minute; a node without it is asked again after 10 minutes), it asks every 10
-seconds (Account → Inbox → *Check for new messages*: 5 s, 10 s, 30 s, 1 minute or 5 minutes). Each
-time it:
+open to its node, `GET /events` (MESSAGING.md §7): the node says when a transaction that may be a
+request to this account, or a post to one of its rooms, comes into its pool (`contains`: its
+inbox's `send(`, and each room's `room_post(`, at most 64, the most recent rooms first); when a
+block changes the tables of the rooms it is in (`tables`: each room owner's `rooms`, `members` and
+`room_log`, at most 256); and when a new block comes. Each event has the app check at once (the
+steps below); a burst of them makes one check. Meanwhile it asks on its own once a minute only.
+Without that connection (a node older than it, a lost connection: opened again after 1 s,
+doubling to a minute; a node without it is asked again after 10 minutes), it asks every 10 seconds
+(Account → Updates → *Check for new messages*: 5 s, 10 s, 30 s, 1 minute or 5 minutes).
+
+**Rooms.** On a change, the app asks the owners it knows (itself, its contacts, the owners of its
+rooms and of invitations) which of their rooms it is in (`my_rooms()`, one paid query for all;
+an owner without the rooms table is asked again only every 30 minutes). A room is read again when
+its last position, key epoch or the user's role changed: `room_state()` (members, keys wrapped for
+this account), then the log after the last position read, then the posts' bodies from each
+writer's table (free reads), each opened with the room's key and checked (MESSAGING.md §3.4). A
+post that its writer deleted shows *Deleted*. Posts to the room waiting in the pool show at once
+with a clock, checked as their block will check them. A room its owner no longer lists is gone
+(§5, item 5). One room that fails to read does not stop the others.
+
+**Requests.** Each time it:
 
 1. reads `/status` and its account (balance, rent);
 2. reads the log since the last position (`GET /log?from_seq=…&kind=exec`, free) and looks for
@@ -304,10 +384,11 @@ time it:
    it has (each message keeps its inbox id);
 6. deletes the downloaded rows from the chain later, in the background, with one `exec`
    (`DELETE … WHERE id <= n`) for all those due: after the delay chosen in Account → Inbox →
-   *Delete downloaded messages from the chain* (right after download, 1 hour, 1 day (the default),
+   *Delete downloaded requests from the chain* (right after download, 1 hour, 1 day (the default),
    7 or 30 days, or never). Until then the rows pay storage rent, and restoring the recovery words
-   on another phone downloads them again. The app deletes sooner when 40 rows from one sender are
-   stored: the inbox refuses a sender with `max_pending` (50) stored messages;
+   on another phone downloads them again. The app deletes sooner when 8 rows from one sender, or 80
+   in all, are stored: the inbox refuses a sender with `max_pending` (10) stored requests, and
+   everyone once it stores `max_total` (100);
 7. reads the messages to it that wait in the pool for their block (`GET /mempool?full=true`, free;
    MESSAGING.md §3) and shows those a block would take and the inbox would accept, checked like the
    block will (signature, payload, sender key), marked with a small clock. A message shows about
@@ -330,13 +411,14 @@ that new messages are notified as they come (`MessageService`, `Notifier`):
   checks on its own every 5 minutes at most, and makes no paid download without a hint from the
   log or an event: each line from the node wakes the phone's radio, each download costs credits.
   It listens again with the other ping as it comes on screen or leaves it.
-- Each conversation with new incoming messages gets one notification (*Messages* channel), with its
-  unread messages (the last 8) and the contact's name; on the lock screen only *New message*,
-  unless the user lets Android show everything. Not for what the app shows: on screen, the chat
-  list (its *Chats* badge counts them) or that conversation. Tapping one opens the conversation;
-  reading it, on this phone, takes the notification away. A swiped notification does not come
-  back for the same messages.
-- On by default, it runs with a key and while notifications are on in the app (Account → Inbox →
+- Each room with new incoming messages gets one notification (*Messages* channel), with its
+  unread messages (the last 8) and each writer's name (a group's has the room's title); on the
+  lock screen only *New message*, unless the user lets Android show everything. New requests get
+  one notification together. Not for what the app shows: on screen, the chat list (its *Chats*
+  badge counts unread messages and requests) or that room or document. Tapping one opens the room,
+  or the requests; reading it, on this phone, takes the notification away. A swiped notification
+  does not come back for the same messages.
+- On by default, it runs with a key and while notifications are on in the app (Account → Updates →
   *Notifications*) and allowed by Android. Android 13 and later ask the user once, when the inbox
   exists; refused, the setting says so and opens Android's settings for the app. Without it, sync
   stops off screen, as before.
@@ -346,9 +428,10 @@ that new messages are notified as they come (`MessageService`, `Notifier`):
 
 A message needs a connection from the phone to its node: Doze, a battery saver or a lost network
 delays it until the phone wakes or reconnects (§8 has push without a lasting connection).
-`EndToEndTest.aNewUserGetsCreditsAndChats` closes the app, has the other side write, and checks the
-notification within 30 s (the app checks every 5 minutes), its text, that tapping it opens the
-conversation and takes it away, and that turning the setting off stops the service.
+`EndToEndTest.aNewUserCreatesItsTablesAndChats` closes the app, has the other side write, and
+checks the notification within 30 s (the app checks every 5 minutes), its text, that tapping it
+opens the room and takes it away, and that turning the setting off stops the service;
+`requestsInvitationsAndGroups` checks a request's notification.
 
 Version 0.3.0 deleted the rows as soon as it downloaded them, moved its cursor first, and showed
 the messages only once a block included the delete. With blocks minutes apart, a message
@@ -383,8 +466,11 @@ reads, and again only on *Refresh*.
 
 | Action | Cost in credits |
 |---|---|
-| Sending a 256-byte body | 1000 plus the bytes of the SQL, about 1600 |
-| A fetch | 100 plus the bytes of the SQL, about 300 |
+| Creating a table: inbox, posts, rooms, profile, data | about 5600, 2800, 21,600, 2800, 2800 |
+| A message in a chat (a post: its row and the room's pointer) | about 1800 |
+| Sending a request or invitation (a 256-byte body) | 1000 plus the bytes of the SQL, about 1600 |
+| A fetch of requests, or reading which rooms an account is in | 100 plus the bytes of the SQL, about 300 |
+| Reading a room's posts, profiles and shared items | free (free reads), else a query |
 | Deleting downloaded rows (all those due) | about 1030 |
 | Keeping a 256-byte message on the chain | about 5 a block, 46 kcr a day |
 | Reading the log, or the pool | free |
@@ -412,5 +498,5 @@ reads, and again only on *Refresh*.
 - Several devices for one account. The `lastInboxId` cursor and deletion assume a single reader. The
   contacts on the chain merge by time, but a contact removed on one phone comes back from another
   phone that still has it.
-- Attachments and read receipts (message kinds other than text); groups; forward secrecy
-  (MESSAGING.md §5).
+- Attachments and read receipts (message kinds other than text); forward secrecy; documents edited
+  by parts rather than whole versions (MESSAGING.md §9).
