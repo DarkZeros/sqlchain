@@ -126,8 +126,10 @@ class LiveNodeTest {
         // Owners without the kit (Bob), or without an account, answer with no rooms; the app
         // takes that as "gone". A node that cannot be reached is an error, never "no rooms".
         val missing = 999_999_999L
+        val without = mutableSetOf<Long>()
         assertEquals(mapOf(a to listOf(room), b to emptyList(), missing to emptyList()),
-            br.roomsOf(listOf(a, b, missing)).mapValues { (_, rs) -> rs.map { it.room } })
+            br.roomsOf(listOf(a, b, missing), without).mapValues { (_, rs) -> rs.map { it.room } })
+        assertEquals(setOf(b, missing), without)
         assertFailsWith<ApiException> { Rooms(Wallet(Api("http://127.0.0.1:9"), bob.key)).roomsOf(listOf(a)) }
         val bst = br.state(a, room)
         val bkeys = bst.keys(bob.key, b)

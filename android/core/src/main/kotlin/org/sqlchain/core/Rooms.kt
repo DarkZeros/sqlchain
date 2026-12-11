@@ -289,9 +289,11 @@ class Rooms(val wallet: Wallet) {
      * owner without the rooms kit (never installed, dropped, or its account gone) answers with
      * none. An owner whose query fails otherwise is left out: what became of its rooms is not
      * known. A failure that is not the query's own (the node unreachable, not enough credits) is
-     * thrown, so that it never reads as "no rooms".
+     * thrown, so that it never reads as "no rooms". The owners without the kit are added to
+     * [missing]: an app asks them again only now and then (one such owner makes the one query
+     * for all fail, and each owner is then asked alone).
      */
-    fun roomsOf(owners: Collection<Long>): Map<Long, List<RoomRef>> {
+    fun roomsOf(owners: Collection<Long>, missing: MutableSet<Long>? = null): Map<Long, List<RoomRef>> {
         val os = owners.toSortedSet()
         if (os.isEmpty()) return emptyMap()
         fun get(xs: Collection<Long>): List<RoomRef> =
@@ -309,7 +311,10 @@ class Rooms(val wallet: Wallet) {
             try {
                 out[o] = get(listOf(o))
             } catch (e: TxFailed) {
-                if (kitMissing(e.message ?: "")) out[o] = emptyList()
+                if (kitMissing(e.message ?: "")) {
+                    out[o] = emptyList()
+                    missing?.add(o)
+                }
             }
         }
         return out
