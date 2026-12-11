@@ -1,5 +1,5 @@
 """Messaging v1.1 formats (docs/MESSAGING.md §3–§5): room keys, posts, room metadata, profiles,
-data items and invitations, with test vectors for other implementations (the Android app).
+data items, documents and invitations, with test vectors for other implementations (the Android app).
 
 `python tests/test_16_message_crypto_v1_1.py` rewrites tests/vectors/messaging_v1_1.json; the
 tests check that it is current, and that every vector seals and opens back."""
@@ -11,6 +11,7 @@ import struct
 import pytest
 
 from conftest import ALICE, BOB, CAROL, ROOT
+from sqlchaind import document as D
 from sqlchaind import messaging as M
 from sqlchaind import rooms as R
 from sqlchaind import sharing as S
@@ -40,7 +41,9 @@ def make_vectors() -> dict:
     cases = [("short text", MEMBER, 77, R.KIND_TEXT, b"hello"),
              ("empty", MEMBER, 78, R.KIND_TEXT, b""),
              ("unicode", OWNER, 79, R.KIND_TEXT, "¡hola! 👋 ünïcödé".encode()),
-             ("document", OWNER, 80, R.KIND_DOC, b"item,eur\nrent,700\n"),
+             ("document", OWNER, 80, R.KIND_DOC, D.text("item,eur\nrent,700\n")),
+             ("document: a file", MEMBER, 82, R.KIND_DOC,
+              D.encode({"name": "a.bin", "type": "application/octet-stream"}, bytes(range(8)) + bytes(3))),
              ("room metadata", 0, 0, R.KIND_META, meta),
              ("second size", MEMBER, 81, R.KIND_TEXT, b"a" * 300),
              ("largest", MEMBER, 2**63 - 1, R.KIND_TEXT, b"z" * R.MAX_CONTENT)]
@@ -63,17 +66,21 @@ def make_vectors() -> dict:
                          "key_hex": key.hex(), "content_hex": content.hex(), "nonce": n1.hex(),
                          "body_hex": body.hex(), "share_nonce": n2.hex(), "lookup_hex": lookup.hex(),
                          "wrapped_hex": wrapped.hex()})
-    for i, (reader, content) in enumerate(((BOB, {"kind": "note", "text": "under the mat", "title": "keys"}),
-                                           (CAROL, {"kind": "link", "title": "h.mp4", "url": "https://x/h"}))):
+    for i, (reader, header, data) in enumerate((
+            (BOB, {"kind": "doc", "title": "keys", "type": D.TEXT}, "under the mat".encode()),
+            (CAROL, {"kind": "link", "title": "h.mp4", "url": "https://x/h"}, b""),
+            (BOB, {"kind": "doc", "name": "dot.webp", "title": "ünïcödé", "type": "image/webp", "updated": 1796601600000},
+             bytes.fromhex("52494646") + bytes(range(250, 256)) + bytes(5)))):
         item_id, version = derived(f"item {i} id", 16), i + 1
-        c = S._json(content)
+        c = D.encode(header, data)
         n1, n2 = derived(f"item {i} nonce", 12), derived(f"item {i} share nonce", 12)
         key = S.item_key(ALICE, item_id, version)
         body = S._seal(key, c, S._item_aad(OWNER, item_id, version), S.DATA_BUCKETS, n1)
         lookup, wrapped = S.item_share(ALICE, reader.pub, item_id, version, nonce=n2)
         items.append({"owner_priv": ALICE.priv.hex(), "owner_pub": ALICE.pub.hex(), "owner": OWNER,
                       "reader_priv": reader.priv.hex(), "reader_pub": reader.pub.hex(), "id": item_id.hex(),
-                      "version": version, "key_hex": key.hex(), "content_hex": c.hex(), "nonce": n1.hex(),
+                      "version": version, "key_hex": key.hex(), "header_hex": D.canonical(header).hex(),
+                      "data_hex": data.hex(), "content_hex": c.hex(), "nonce": n1.hex(),
                       "body_hex": body.hex(), "share_nonce": n2.hex(), "lookup_hex": lookup.hex(),
                       "wrapped_hex": wrapped.hex()})
     body = bytes.fromhex(posts[0]["body_hex"])
@@ -154,9 +161,24 @@ def test_item_vector(v):
     assert S.item_key(owner, item_id, v["version"]).hex() == v["key_hex"]
     assert S.item_share(owner, reader.pub, item_id, v["version"], nonce=bytes.fromhex(v["share_nonce"])) == \
         (bytes.fromhex(v["lookup_hex"]), bytes.fromhex(v["wrapped_hex"]))
+    header, data = json.loads(bytes.fromhex(v["header_hex"])), bytes.fromhex(v["data_hex"])
+    assert D.encode(header, data).hex() == v["content_hex"]
+    assert S.seal_item(owner, v["owner"], item_id, v["version"], header, data,
+                       nonce=bytes.fromhex(v["nonce"])).hex() == v["body_hex"]
     got = S.shared_with_me(reader, owner.pub, v["owner"], [(item_id, v["version"], bytes.fromhex(v["body_hex"]))],
                            {bytes.fromhex(v["lookup_hex"]): bytes.fromhex(v["wrapped_hex"])})
-    assert [i.content for i in got] == [json.loads(bytes.fromhex(v["content_hex"]))]
+    assert [(i.content, i.data) for i in got] == [(header, data)]
+
+
+def test_a_document_is_its_header_then_its_data():
+    doc = D.encode({"type": "image/png", "name": "ü.png"}, b"\x89PNG\x00\x00")
+    header = '{"name":"ü.png","type":"image/png"}'.encode()
+    assert doc == struct.pack(">H", len(header)) + header + b"\x89PNG\x00\x00"
+    assert D.decode(doc) == ({"type": "image/png", "name": "ü.png"}, b"\x89PNG\x00\x00")
+    assert D.decode(D.text("")) == ({"type": "text/plain"}, b"")
+    for bad in (b"", b"\x00", b"\x00\x05{}", b"\x00\x02[]", b"\x00\x02{x", b"\x00\x02\xff\xfe"):
+        with pytest.raises(D.DocumentError):
+            D.decode(bad)
 
 
 def test_payload_vectors():

@@ -10,8 +10,11 @@ import java.nio.ByteBuffer
  *
  *     s           = x of ECDH(owner_priv, reader_pub) = x of ECDH(reader_priv, owner_pub)
  *     lookup_key || wrap_key = HKDF-SHA256(s, salt = owner_pub || reader_pub, info, 64)
- *     body        = 0x11 || nonce (12) || AES-256-GCM(key, uint32 length || JSON || zeros, aad)
+ *     body        = 0x11 || nonce (12) || AES-256-GCM(key, uint32 length || content || zeros, aad)
  *     wrapped     = nonce (12) || AES-256-GCM(wrap_key, key, aad = lookup [|| id || uint32 v])   (60)
+ *
+ * A profile's content is UTF-8 JSON; an item's is a [Document]: its header (kind, title, …) and its
+ * data (the text, picture or file).
  */
 object Sharing {
     const val VERSION = 0x11
@@ -20,11 +23,12 @@ object Sharing {
     val PROFILE_BUCKETS = intArrayOf(256, 512, 1024, 2048, 4096, 8192, 16384)
     val DATA_BUCKETS = intArrayOf(256, 512, 1024, 2048, 4096, 8192, 16384, 30720)
     val PROFILE_FIELDS = listOf("name", "phone", "email", "address", "about")
-    const val KIND_NOTE = "note"
     const val KIND_DOC = "doc"
     const val KIND_LINK = "link"
     private const val TAG = 16
     private const val HEADER = 1 + 12
+    /** The largest document an item holds, its header and data together. */
+    val MAX_DOCUMENT = DATA_BUCKETS.last() - HEADER - TAG - 4
     const val WRAPPED_SIZE = 12 + 32 + TAG
 
     /** (lookup_key, wrap_key) of the owner–reader pair; [me] is either of the two. */
@@ -139,10 +143,13 @@ object Sharing {
 
     // Data items ------------------------------------------------------------------------------
 
-    class Item(val id: ByteArray, val version: Int, val content: JSONObject) {
+    /** An item: [content] is its document's header ({"kind", "title", "updated", "type", "name"
+     *  or "url"}), [data] the text, picture or file (nothing for a link). */
+    class Item(val id: ByteArray, val version: Int, val content: JSONObject, val data: ByteArray = ByteArray(0)) {
         val idHex: String get() = id.toHex()
-        val kind: String get() = content.optString("kind", KIND_NOTE)
+        val kind: String get() = content.optString("kind", KIND_DOC)
         val title: String get() = content.optString("title", "")
+        val document: Document get() = Document(content, data)
     }
 
     fun newItemId(): ByteArray = Aead.randomBytes(16)
@@ -154,14 +161,16 @@ object Sharing {
     private val DATA_SHARE = DATA_INFO + " share".toByteArray()
 
     fun sealItem(owner: Key, ownerAcc: Long, itemId: ByteArray, version: Int, content: JSONObject,
-                 nonce: ByteArray = Aead.randomBytes(12),
-                 bytes: ByteArray = canonicalJson(content).toByteArray(Charsets.UTF_8)): ByteArray {
+                 data: ByteArray = ByteArray(0), nonce: ByteArray = Aead.randomBytes(12)): ByteArray {
         if (itemId.size != 16) throw CryptoException("an item id is 16 bytes")
-        return seal(itemKey(owner, itemId, version), bytes, itemAad(ownerAcc, itemId, version), DATA_BUCKETS, nonce)
+        return seal(itemKey(owner, itemId, version), Document.encode(content, data), itemAad(ownerAcc, itemId, version),
+            DATA_BUCKETS, nonce)
     }
 
-    fun openItem(key: ByteArray, ownerAcc: Long, itemId: ByteArray, version: Int, body: ByteArray): Item =
-        Item(itemId, version, json(open(key, body, itemAad(ownerAcc, itemId, version), DATA_BUCKETS)))
+    fun openItem(key: ByteArray, ownerAcc: Long, itemId: ByteArray, version: Int, body: ByteArray): Item {
+        val d = Document.decode(open(key, body, itemAad(ownerAcc, itemId, version), DATA_BUCKETS))
+        return Item(itemId, version, d.header, d.data)
+    }
 
     private fun shareLookup(lookupKey: ByteArray, itemId: ByteArray, version: Int) =
         Aead.hmacSha256(lookupKey, itemId + u32(version)).copyOfRange(0, 16)
@@ -192,11 +201,12 @@ object Sharing {
             runCatching { openItem(itemKey(owner, id, version), ownerAcc, id, version, body) }.getOrNull()
         }
 
-    /** The owner's `exec` payload that stores an item version and shares it with [readers]
-     *  (keys). [old]: earlier versions and their readers, whose rows go. */
+    /** The owner's `exec` payload that stores an item version (header [content], [data]) and
+     *  shares it with [readers] (keys). [old]: earlier versions and their readers, whose rows go. */
     fun itemPutSql(owner: Key, ownerAcc: Long, itemId: ByteArray, version: Int, content: JSONObject,
-                   readers: Collection<ByteArray>, old: List<Pair<Int, Collection<ByteArray>>> = emptyList()): String {
-        val body = sealItem(owner, ownerAcc, itemId, version, content)
+                   readers: Collection<ByteArray>, old: List<Pair<Int, Collection<ByteArray>>> = emptyList(),
+                   data: ByteArray = ByteArray(0)): String {
+        val body = sealItem(owner, ownerAcc, itemId, version, content, data)
         val stmts = mutableListOf<String>()
         val gone = old.flatMap { (v, rs) -> rs.map { itemShare(owner, it, itemId, v).first.toHex() } }.sorted()
         if (gone.isNotEmpty()) stmts += "DELETE FROM item_shares WHERE lookup IN (" + gone.joinToString(", ") { "'\\x$it'" } + ")"
@@ -264,8 +274,9 @@ class Shared(val wallet: Wallet) {
         wallet.exec(Sharing.profileSql(wallet.key, myAcc, public, contacts, epoch, readers), wait)
 
     fun putItem(myAcc: Long, itemId: ByteArray, version: Int, content: JSONObject, readers: Collection<ByteArray>,
-                old: List<Pair<Int, Collection<ByteArray>>> = emptyList(), wait: Boolean = false): JSONObject =
-        wallet.exec(Sharing.itemPutSql(wallet.key, myAcc, itemId, version, content, readers, old), wait)
+                old: List<Pair<Int, Collection<ByteArray>>> = emptyList(), wait: Boolean = false,
+                data: ByteArray = ByteArray(0)): JSONObject =
+        wallet.exec(Sharing.itemPutSql(wallet.key, myAcc, itemId, version, content, readers, old, data), wait)
 
     fun deleteItem(itemId: ByteArray, versionsReaders: List<Pair<Int, Collection<ByteArray>>>, wait: Boolean = false): JSONObject =
         wallet.exec(Sharing.itemDeleteSql(wallet.key, itemId, versionsReaders), wait)

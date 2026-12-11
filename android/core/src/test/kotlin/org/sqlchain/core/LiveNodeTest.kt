@@ -229,14 +229,14 @@ class LiveNodeTest {
         assertEquals("""{"name":"Alice"}""", canonicalJson(Shared(nobody).profileOf(a, alice.key.pub)))
 
         val id = Sharing.newItemId()
-        Shared(alice).putItem(a, id, 1, JSONObject().put("kind", "note").put("title", "keys").put("text", "under the mat"),
-            listOf(bob.key.pub), wait = true).rows()
-        assertEquals(listOf("under the mat"), Shared(bob).itemsOf(a, alice.key.pub).map { it.content.getString("text") })
+        Shared(alice).putItem(a, id, 1, JSONObject().put("kind", "doc").put("title", "keys").put("type", Document.TEXT),
+            listOf(bob.key.pub), wait = true, data = "under the mat".toByteArray()).rows()
+        assertEquals(listOf("under the mat"), Shared(bob).itemsOf(a, alice.key.pub).map { it.document.text })
         assertEquals(emptyList(), Shared(nobody).itemsOf(a, alice.key.pub))
         assertEquals(listOf("keys"), Shared(alice).myItems(a).map { it.title })
         // A new version for nobody else: Bob's copy of the old one opens nothing.
-        Shared(alice).putItem(a, id, 2, JSONObject().put("kind", "note").put("title", "keys").put("text", "moved"),
-            emptyList(), old = listOf(1 to listOf(bob.key.pub)), wait = true).rows()
+        Shared(alice).putItem(a, id, 2, JSONObject().put("kind", "doc").put("title", "keys").put("type", Document.TEXT),
+            emptyList(), old = listOf(1 to listOf(bob.key.pub)), wait = true, data = "moved".toByteArray()).rows()
         assertEquals(emptyList(), Shared(bob).itemsOf(a, alice.key.pub))
 
         // Alice adds Bob to a room and tells him in his inbox; the room confirms it.

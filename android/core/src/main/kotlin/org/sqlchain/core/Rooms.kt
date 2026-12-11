@@ -8,6 +8,8 @@ import java.security.SecureRandom
 /** A decrypted post (docs/MESSAGING.md §3.3). */
 class Post(val epoch: Int, val kind: Int, val sentMs: Long, val content: ByteArray) {
     val text: String get() = String(content, Charsets.UTF_8)
+    /** A post of kind [RoomCrypto.KIND_DOC]: a version of a shared document. */
+    val document: Document get() = Document.decode(content)
 }
 
 /**

@@ -71,14 +71,19 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.sqlchain.core.Document
 import org.sqlchain.core.Kit
 import org.sqlchain.core.RoomCrypto
 import org.sqlchain.messenger.AppViewModel
 import org.sqlchain.messenger.ChatMessage
+import org.sqlchain.messenger.MAX_VERSION_FILE
 import org.sqlchain.messenger.MsgState
 import org.sqlchain.messenger.RoomInfo
+import org.sqlchain.messenger.document
 import org.sqlchain.messenger.latestVersion
 import org.sqlchain.messenger.roomKey
+import org.sqlchain.messenger.textDocument
+import org.sqlchain.messenger.versionContent
 
 /** A chat: a direct one or a group (room [owner], [room]). */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -528,9 +533,9 @@ private fun Composer(draft: String, onChange: (String) -> Unit, canSend: Boolean
 // shared documents -------------------------------------------------------------------------------
 
 /**
- * A shared document (a room of kind doc): its latest version, which any member may replace. Each
- * version is a post in its writer's posts table; older ones are kept until their writers delete
- * them.
+ * A shared document (a room of kind doc): its latest version, which any member may replace: text,
+ * a picture or a file. Each version is a post in its writer's posts table; older ones are kept
+ * until their writers delete them.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -538,8 +543,9 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
     val info = vm.room(owner, room)
     val key = roomKey(owner, room)
     val latest = latestVersion(vm.messages, key)
+    val current = remember(latest?.localId, latest?.doc, latest?.text) { latest?.document }
     var editing by rememberSaveable(key) { mutableStateOf(false) }
-    var text by rememberSaveable(key) { mutableStateOf("") }
+    val draft = rememberDocDraft(key, null)
     if (info == null) {
         LaunchedEffect(Unit) { vm.back() }
         return
@@ -550,7 +556,7 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
         topBar = {
             RoomBar(vm, info, title, "shared document · ${info.members.size} members") {
                 if (!editing && canWrite) {
-                    IconButton(onClick = { text = latest?.text ?: ""; editing = true }) { Icon(Icons.Filled.Edit, "Edit") }
+                    IconButton(onClick = { draft.take(current); editing = true }) { Icon(Icons.Filled.Edit, "Edit") }
                 }
             }
         },
@@ -568,19 +574,18 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
                     }
                 }
             }
-            val bytes = text.toByteArray().size
+            val content = if (editing) versionContent(draft.document()) else null
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (editing) {
-                    OutlinedTextField(
-                        text, { text = it }, modifier = Modifier.fillMaxSize().padding(12.dp),
-                        label = { Text(title) },
-                        supportingText = {
-                            Text("$bytes / ${RoomCrypto.MAX_CONTENT} bytes",
-                                color = if (bytes > RoomCrypto.MAX_CONTENT) MaterialTheme.colorScheme.error else Color.Unspecified)
-                        },
-                    )
+                    Column(Modifier.fillMaxSize().padding(12.dp).then(
+                        if (draft.file != null) Modifier.verticalScroll(rememberScrollState()) else Modifier)) {
+                        DocEditor(
+                            draft, MAX_VERSION_FILE, content?.size ?: 0, RoomCrypto.MAX_CONTENT, title,
+                            maxLines = Int.MAX_VALUE, textField = Modifier.fillMaxWidth().weight(1f),
+                        )
+                    }
                 } else {
-                    DocVersion(vm, latest, canWrite)
+                    DocVersion(vm, latest, current, title, canWrite)
                 }
                 SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
             }
@@ -589,8 +594,9 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
                     TextButton(onClick = { editing = false }) { Text("Cancel") }
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        onClick = { vm.send(owner, room, text, RoomCrypto.KIND_DOC); editing = false },
-                        enabled = bytes <= RoomCrypto.MAX_CONTENT && text != (latest?.text ?: ""),
+                        onClick = { vm.saveVersion(owner, room, draft.document()); editing = false },
+                        enabled = content != null && content.size <= RoomCrypto.MAX_CONTENT && !draft.reading &&
+                            !content.contentEquals(current?.let(::versionContent) ?: versionContent(textDocument(""))),
                     ) { Text("Save version") }
                 }
             }
@@ -598,13 +604,14 @@ fun DocScreen(vm: AppViewModel, owner: Long, room: Long, snackbar: SnackbarHostS
     }
 }
 
-/** A document's newest version ([latest], null: none yet), who saved it and when. */
+/** A document's newest version ([latest], null: none yet; [doc]: what it holds), who saved it
+ *  and when. */
 @Composable
-private fun DocVersion(vm: AppViewModel, latest: ChatMessage?, canWrite: Boolean) {
+private fun DocVersion(vm: AppViewModel, latest: ChatMessage?, doc: Document?, title: String, canWrite: Boolean) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
         if (latest == null) {
             Text(
-                "Empty. " + if (canWrite) "Tap the pencil to write its first version." else "",
+                "Empty. " + if (canWrite) "Tap the pencil to write its first version: text, a picture or a file." else "",
                 style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
@@ -620,7 +627,7 @@ private fun DocVersion(vm: AppViewModel, latest: ChatMessage?, canWrite: Boolean
                 else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.size(12.dp))
-            Text(latest.text, style = MaterialTheme.typography.bodyLarge)
+            if (doc != null) DocumentView(doc, fallbackName = title)
         }
     }
 }

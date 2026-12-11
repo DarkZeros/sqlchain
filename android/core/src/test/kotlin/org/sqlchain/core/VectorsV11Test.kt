@@ -107,20 +107,27 @@ class VectorsV11Test {
         val version = x.getInt("version")
         val acc = x.getLong("owner")
         assertEquals(x.getString("key_hex"), Sharing.itemKey(owner, id, version).toHex())
-        val content = x.hex("content_hex")
-        assertEquals(String(content), canonicalJson(JSONObject(String(content))))
-        val body = Sharing.sealItem(owner, acc, id, version, JSONObject(String(content)), nonce = x.hex("nonce"))
+        // The document: header then data.
+        val header = String(x.hex("header_hex"), Charsets.UTF_8)
+        val data = x.hex("data_hex")
+        assertEquals(header, canonicalJson(JSONObject(header)))
+        assertEquals(x.getString("content_hex"), Document.encode(JSONObject(header), data).toHex())
+        val doc = Document.decode(x.hex("content_hex"))
+        assertEquals(header, canonicalJson(doc.header))
+        assertContentEquals(data, doc.data)
+        val body = Sharing.sealItem(owner, acc, id, version, JSONObject(header), data, nonce = x.hex("nonce"))
         assertEquals(x.getString("body_hex"), body.toHex())
         val (lookup, wrapped) = Sharing.itemShare(owner, reader.pub, id, version, nonce = x.hex("share_nonce"))
         assertEquals(x.getString("lookup_hex"), lookup.toHex())
         assertEquals(x.getString("wrapped_hex"), wrapped.toHex())
         val got = Sharing.sharedWithMe(reader, owner.pub, acc, listOf(Triple(id, version, body)), mapOf(lookup.toHex() to wrapped))
-        assertEquals(String(content), canonicalJson(got.single().content))
+        assertEquals(header, canonicalJson(got.single().content))
+        assertContentEquals(data, got.single().data)
         assertTrue(Sharing.sharedWithMe(Key.random(), owner.pub, acc, listOf(Triple(id, version, body)), mapOf(lookup.toHex() to wrapped)).isEmpty())
         // The share of one version does not open the next one.
-        val next = Sharing.sealItem(owner, acc, id, version + 1, JSONObject(String(content)))
+        val next = Sharing.sealItem(owner, acc, id, version + 1, JSONObject(header), data)
         assertTrue(Sharing.sharedWithMe(reader, owner.pub, acc, listOf(Triple(id, version + 1, next)), mapOf(lookup.toHex() to wrapped)).isEmpty())
-        assertEquals(String(content), canonicalJson(Sharing.myItems(owner, acc, listOf(Triple(id, version, body))).single().content))
+        assertEquals(header, canonicalJson(Sharing.myItems(owner, acc, listOf(Triple(id, version, body))).single().content))
     }
 
     @Test

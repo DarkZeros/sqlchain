@@ -1,10 +1,10 @@
 # Android app: SQLChain Messenger
 
 An Android app that holds a SQLChain key and chats end to end encrypted with other accounts, one
-to one and in groups, keeps a profile and notes, and shares documents. It uses only chain
-features: tables in the account's schema (the messaging kits: inbox, posts, rooms, profile, data),
-written through `SECURITY DEFINER` functions, signed transactions, paid queries and free reads. The
-protocol is in [MESSAGING.md](MESSAGING.md) (version 1.1); this document covers the app
+to one and in groups, keeps a profile, and keeps and shares documents (text, pictures, files). It
+uses only chain features: tables in the account's schema (the messaging kits: inbox, posts, rooms,
+profile, data), written through `SECURITY DEFINER` functions, signed transactions, paid queries and
+free reads. The protocol is in [MESSAGING.md](MESSAGING.md) (version 1.1); this document covers the app
 (`android/`, task T72).
 
 ## 1. Structure
@@ -25,6 +25,7 @@ android/
     Inbox.kt      the inbox kit: send requests and invitations, fetch + decrypt + check, delete, contacts
     Rooms.kt      chats and shared documents: room keys, posts, members, reading a room (sqlchaind/rooms.py)
     Sharing.kt    the profile's levels and shared items (sqlchaind/sharing.py)
+    Document.kt   a document: a header (type, name…) and its data: text, a picture or a file (sqlchaind/document.py)
     Vault.kt      the account's own encrypted records on the chain (contacts, notes), §5
   app/    the Android app: Jetpack Compose, one activity
     Storage.kt       recovery words in the Android Keystore; per network: contacts, profile, rooms,
@@ -33,12 +34,14 @@ android/
     AppViewModel.kt  state, chain calls (one at a time, for nonces), sync loop, node search, faucet
     InboxSync.kt     the rules of receiving requests: intervals, merging, what to notify
     RoomSync.kt      the rules of rooms: which to read, merging posts, gone rooms, event filters, the chat list
+    Documents.kt     documents in items and shared documents' versions; shrinking a picture to fit
     MessageService.kt  the background service (§6): keeps the sync running off screen
     Notifier.kt      notifications: a room's new messages, new requests, the service's own
     VaultSync.kt     how the phone's contacts and profile merge with their copy on the chain
     ui/              Theme (colours, light and dark), Icons, Common (avatars, wallpaper, formats),
                      KeyScreens (welcome, backup, import), HomeScreen (tabs, chat list, requests,
                      new chat), RoomScreen (a chat; DocScreen: a shared document), DataScreen,
+                     DocumentViews (editing and showing a document, picking and saving files),
                      WalletScreen, AccountScreen, NetworkScreen
 ```
 
@@ -172,8 +175,9 @@ sends, and what the app shows is checked against what they read from the chain:
 - requests: one notified while the app is closed; a sender blocked, which the inbox then enforces
   on the chain; a contact added; an invitation to Bob's group joined without a rooms table of the
   app's own, a message each way; removed by Bob, the room shows gone and the app deletes its post;
-- the Data tab: a note Bob shares; the profile and data tables; the profile's public level read
-  by Carol, its contacts level by Bob only; a note shared with Bob, then a version without him,
+- the Data tab: a note and a picture Bob shares (the picture shown); the profile and data tables;
+  the profile's public level read by Carol, its contacts level by Bob only; a note shared with Bob,
+  then a version without him,
   which he can no longer read; the rooms and posts tables from Account; a shared document, a version
   each way;
 - restoring an account from its recovery words (contacts and private profile from the chain); the
@@ -270,7 +274,7 @@ run out, the chain deletes the account and its data.
    is for: the **inbox** receives contact requests and invitations; **posts** holds the messages the
    account writes, in any room (needed to write); **rooms** holds the chats and shared documents
    it starts (not needed to join others'); **profile** its public and contacts levels; **data** its
-   notes, documents and links.
+   documents and links.
 3. **Requests.** Others write to the inbox (MESSAGING.md §1): a request to be a contact, with a
    note, or an invitation to a room. They show at the top of Chats: *Add contact* or *Ignore*,
    *Join* or *Decline*, and *Block* for an account that is not a contact. An invitation is only a
@@ -297,10 +301,16 @@ run out, the chain deletes the account and its data.
    once a day), and deleting or leaving deletes them at once.
 6. **Data.** The **profile** has three levels: *Public* (anyone reads it), *Contacts* (the contacts
    ticked: each save uses a new key, so one unticked cannot read the next version), and *Private*,
-   the name and notes in the vault (below), for this key only. **My notes and documents** are
-   kept encrypted in the data table, each shared read-only with the contacts ticked; a new version
-   leaves out those unticked. **Shared documents** are rooms of kind `doc`: each member saves a new
-   version as a post; the newest shows. **Shared with me** lists what contacts share.
+   the name and notes in the vault (below), for this key only. **My documents** are kept encrypted
+   in the data table, each shared read-only with the contacts ticked; a new version leaves out
+   those unticked. A document is text (a note), a picture or a file, of up to 30 KB: one row, one
+   transaction. *Picture* takes one from the system's photo picker and shrinks it to fit as WebP
+   (about 800 pixels, without its metadata, such as where it was taken); *File* takes any file that
+   fits (a larger picture is shrunk; a larger file is refused: save a **link** to it instead).
+   Pictures show; a picture or file has a button to save it on the phone. **Shared documents** are
+   rooms of kind `doc`: each member saves a new version as a post, of text, a picture or a file;
+   the newest shows. **Shared with me** lists what contacts share. Notes and documents stored by
+   earlier versions of the app are documents of text.
 7. **Contacts.** Account → *Contacts*: added from a request, a new chat, or *+* (by account number
    or key). Each contact's menu: *Message*, *Name and notes*, *Allow* or *Block*, *Remove*. Names
    shown elsewhere are the contact's name, else the public profile's, else *Account #n*.
@@ -498,5 +508,5 @@ reads, and again only on *Refresh*.
 - Several devices for one account. The `lastInboxId` cursor and deletion assume a single reader. The
   contacts on the chain merge by time, but a contact removed on one phone comes back from another
   phone that still has it.
-- Attachments and read receipts (message kinds other than text); forward secrecy; documents edited
-  by parts rather than whole versions (MESSAGING.md §9).
+- Attachments in chats and read receipts (message kinds other than text); files over 30 KB;
+  forward secrecy; documents edited by parts rather than whole versions (MESSAGING.md §9).

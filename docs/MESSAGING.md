@@ -1,6 +1,6 @@
 # Messaging on SQLChain, version 1.1
 
-Chats, profiles and shared notes between accounts, built only from chain features: tables in the
+Chats, profiles and shared documents between accounts, built only from chain features: tables in the
 accounts' own schemas, `SECURITY DEFINER` functions that check who calls them
 (`sqlchain.caller()`, ARCHITECTURE.md §3), signed transactions, and end-to-end encryption. This is
 the protocol the Android app ([ANDROID.md](ANDROID.md)) implements. Version 1.1 replaces version 1
@@ -15,7 +15,7 @@ button for each):
 | [`posts.sql`](../apps/messaging/posts.sql) | the messages an account writes, in any room (§3) | whoever writes in chats | 0.5 KB | ~2,800 |
 | [`rooms.sql`](../apps/messaging/rooms.sql) | chats and shared documents it creates (§3, §5) | whoever creates them | 15.7 KB | ~21,600 |
 | [`profile.sql`](../apps/messaging/profile.sql) | its profile, public and for chosen contacts (§4) | whoever shows one | 1 KB | ~2,800 |
-| [`data.sql`](../apps/messaging/data.sql) | notes, documents and links, shared read-only (§5) | whoever keeps them | 1 KB | ~2,800 |
+| [`data.sql`](../apps/messaging/data.sql) | documents (text, pictures, files) and links, shared read-only (§5) | whoever keeps them | 1 KB | ~2,800 |
 
 Storage pays rent every block (10 credits per KiB per block on the main and test networks), from
 the account that owns it. A message costs its writer a fee (~1,800 credits for a short one) and
@@ -23,7 +23,8 @@ the account that owns it. A message costs its writer a fee (~1,800 credits for a
 
 References: [`sqlchaind/messaging.py`](../sqlchaind/messaging.py) (requests),
 [`sqlchaind/rooms.py`](../sqlchaind/rooms.py) (rooms and posts),
-[`sqlchaind/sharing.py`](../sqlchaind/sharing.py) (profiles and data), and the vectors
+[`sqlchaind/sharing.py`](../sqlchaind/sharing.py) (profiles and data),
+[`sqlchaind/document.py`](../sqlchaind/document.py) (documents), and the vectors
 `tests/vectors/messaging_v1.json` (requests) and `tests/vectors/messaging_v1_1.json` (the rest).
 
 Tests, with mock users (`tests/members.py`): `test_06_messaging.py` (the inbox),
@@ -175,7 +176,8 @@ plaintext = kind (1) ‖ int8 sent_ms ‖ uint32 length ‖ content ‖ zero pad
 
 - The body is exactly 256, 512, 1 Ki, 2 Ki, 4 Ki, 8 Ki, 16 Ki or 30 KiB, the smallest that fits
   (46 bytes of overhead).
-- `kind` 1: text (UTF-8); 2: a document version (§5); 0: the room's metadata.
+- `kind` 1: text (UTF-8); 2: a document version, whose content is a document (§5); 0: the room's
+  metadata.
 - `author` is the account whose table holds the body and `post` its id there: a body copied to
   another room, another row or another account's table does not open.
 - The room's name is kept in `rooms.meta`: a post of author 0, id 0, kind 0, with JSON content
@@ -260,20 +262,40 @@ say who the contacts are, only how many. To stop sharing with someone, the owner
 profile again with a new epoch for those who stay: what was read stays read, what follows is not
 (`test_a_contact_left_out_of_a_new_epoch_reads_only_the_public_level`).
 
-## 5. Data: notes, documents and links
+## 5. Data: documents and links
+
+A **document** is text, a picture or any file, in one format, both in a data item and in each
+version of a document several accounts edit:
+
+```text
+document = uint16 n ‖ header (n bytes) ‖ data
+header   = UTF-8 JSON object, keys sorted, no spaces: {"type": MIME type, "name": file name, …}
+```
+
+`type` says what the data is; `name`, when there is one, is the file's name. Text is `text/plain`
+in UTF-8: a note is a document of text. A reader shows what it can (text, pictures) and offers to
+save the rest as a file. The whole document fits in one row: at most 30,687 bytes in an item
+(30 KiB less the body's 33 bytes of overhead), 30,674 in a post (46). A picture is shrunk to fit
+before it is written; a larger file stays elsewhere, as a link (`test_16`:
+`test_a_document_is_its_header_then_its_data`, `test_15`: `test_a_picture_or_file_of_up_to_30_kib_is_one_row`).
 
 `data.sql` creates `items(id, version, body)` and `item_shares(lookup, wrapped)`, written by the
 owner, read by everyone (ciphertext). Each item version has its own key, derived from the owner's
 key, and is shared with chosen accounts the same way as the profile (`info` "SQLCHAIN/data/v1.1
-share", lookups over `id ‖ uint32 version`); its content is JSON: `{"kind": "note" | "doc" |
-"link", "title", "text" or "url", …}`. A new version stops the old key; deleting an item deletes
-its copies (`test_items_are_shared_with_chosen_accounts`).
+share", lookups over `id ‖ uint32 version`). Its content is a document whose header also holds the
+item's own fields:
 
-- **Small things only.** Storage pays rent every block: items are at most 30 KiB. A large file
-  stays elsewhere, as a `link` item whose address and key are encrypted here.
-- **Documents that several accounts edit** are rooms of kind `doc`: each edit is a post of kind 2
-  by its writer, holding the whole document (a CSV, a text); the latest is the document. The owner
-  chooses who edits, as in any room (`test_a_document_is_a_room_of_its_editors`).
+- `{"kind": "doc", "title", "updated", "type", "name"}` and the data: a document;
+- `{"kind": "link", "title", "updated", "url"}` and no data: the address of something kept
+  elsewhere (a large file, with its key if it is encrypted there).
+
+A new version stops the old key; deleting an item deletes its copies
+(`test_items_are_shared_with_chosen_accounts`).
+
+**Documents that several accounts edit** are rooms of kind `doc`: each edit is a post of kind 2 by
+its writer, holding the whole document (header `{"type", "name"}` and its data: a text, a CSV, a
+picture); the latest is the document. The owner chooses who edits, as in any room
+(`test_a_document_is_a_room_of_its_editors`).
 
 ## 6. Messages before their block
 
@@ -319,9 +341,11 @@ background asks for 60 (ANDROID.md §6). Tests: `test_events_*` in `tests/test_0
 ## 8. Test vectors
 
 `tests/vectors/messaging_v1.json` (requests, §2) and `tests/vectors/messaging_v1_1.json`: room key
-copies, posts (text, empty, non-ASCII, a document, room metadata, the second size, the largest),
-profiles, data items, the post payload and an invitation's content. Each gives the inputs (keys,
-nonces, ids, `content_hex`: the exact bytes sealed) and the exact output; an implementation must
+copies, posts (text, empty, non-ASCII, a document of text and one of a file, room metadata, the
+second size, the largest), profiles, data items (a text, a link, a picture: `header_hex` and
+`data_hex` make the document `content_hex`), the post payload and an invitation's content. Each
+gives the inputs (keys, nonces, ids, `content_hex`: the exact bytes sealed) and the exact output;
+an implementation must
 reproduce every output and open it back. `python tests/test_16_message_crypto_v1_1.py` regenerates
 the file, and the test suite checks that it is current.
 

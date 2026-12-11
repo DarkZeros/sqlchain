@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import org.sqlchain.core.Document
 import org.sqlchain.core.Network
 import org.sqlchain.core.NodeInfo
 import org.sqlchain.core.RoomCrypto
@@ -164,6 +165,9 @@ data class ChatMessage(
     val error: String? = null,
     val txHash: String? = null,
     val kind: Int = RoomCrypto.KIND_TEXT,
+    /** A version of a shared document (kind doc): the document, base64 ([document]); [text] is
+     *  then its text or file name. */
+    val doc: String? = null,
 ) {
     val roomKey: String get() = roomKey(owner, room)
 
@@ -171,13 +175,14 @@ data class ChatMessage(
         .put("author", author).put("out", outgoing).put("text", text).put("time", timeMs).put("state", state.name)
         .put("post", post).put("seq", seq ?: JSONObject.NULL).put("height", height ?: JSONObject.NULL)
         .put("error", error ?: JSONObject.NULL).put("tx_hash", txHash ?: JSONObject.NULL).put("kind", kind)
+        .put("doc", doc ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject) = ChatMessage(
             o.getLong("local_id"), o.getLong("owner"), o.getLong("room"), o.getLong("author"), o.getBoolean("out"),
             o.getString("text"), o.getLong("time"), MsgState.valueOf(o.getString("state")), o.optLong("post"),
             o.optLongOrNull("seq"), o.optLongOrNull("height"), o.optStringOrNull("error"), o.optStringOrNull("tx_hash"),
-            o.optInt("kind", RoomCrypto.KIND_TEXT),
+            o.optInt("kind", RoomCrypto.KIND_TEXT), o.optStringOrNull("doc"),
         )
     }
 }
@@ -273,9 +278,10 @@ data class Request(
 }
 
 /**
- * One of this account's own notes, documents or links (docs/MESSAGING.md §5), as stored in its
- * items table: [id] (hex), [version], its content, and the contacts it is shared with ([readers],
- * account ids). [onChain]: the chain has this version.
+ * One of this account's own documents or links (docs/MESSAGING.md §5), as stored in its items
+ * table: [id] (hex), [version], its content, and the contacts it is shared with ([readers],
+ * account ids). [onChain]: the chain has this version. A document is text ([type] text/plain,
+ * [text]) or a picture or file ([type], [name], [file]: base64); a link is its [url].
  */
 data class MyItem(
     val id: String,
@@ -287,21 +293,62 @@ data class MyItem(
     val readers: List<Long> = emptyList(),
     val updatedMs: Long = 0,
     val onChain: Boolean = false,
+    val type: String = Document.TEXT,
+    val name: String = "",
+    val file: String = "",
 ) {
+    val isLink: Boolean get() = kind == Sharing.KIND_LINK
+
+    /** What the document holds (nothing for a link). */
+    fun document(): Document =
+        if (type == Document.TEXT) textDocument(text, name) else fileDocument(type, name, unb64(file))
+
+    /** Its header on the chain; [data] goes with it. */
     fun content(): JSONObject = JSONObject().put("kind", kind).put("title", title).apply {
-        if (kind == Sharing.KIND_LINK) put("url", url) else put("text", text)
+        if (updatedMs > 0) put("updated", updatedMs)
+        if (isLink) put("url", url) else {
+            put("type", type)
+            if (name.isNotEmpty()) put("name", name)
+        }
     }
 
-    fun toJson(): JSONObject = content().put("id", id).put("version", version).put("readers", JSONArray(readers))
-        .put("updated", updatedMs).put("on_chain", onChain)
+    fun data(): ByteArray = if (isLink) ByteArray(0) else document().data
+
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("version", version).put("kind", kind).put("title", title)
+        .put("readers", JSONArray(readers)).put("updated", updatedMs).put("on_chain", onChain).apply {
+            if (isLink) put("url", url) else {
+                put("type", type).put("name", name)
+                if (type == Document.TEXT) put("text", text) else put("file", file)
+            }
+        }
 
     companion object {
+        /** A document or link of [kind], holding [doc] (a document) or [url] (a link). */
+        fun of(id: String, version: Int, kind: String, title: String, doc: Document?, url: String, readers: List<Long>,
+               updatedMs: Long, onChain: Boolean): MyItem =
+            if (kind == Sharing.KIND_LINK || doc == null) {
+                MyItem(id, version, Sharing.KIND_LINK, title, url = url, readers = readers, updatedMs = updatedMs, onChain = onChain)
+            } else {
+                MyItem(id, version, Sharing.KIND_DOC, title, if (doc.isText) doc.text else "", readers = readers,
+                    updatedMs = updatedMs, onChain = onChain, type = doc.type, name = doc.name,
+                    file = if (doc.isText) "" else b64(doc.data))
+            }
+
+        /** As the chain holds it ([Shared.myItems]). */
+        fun of(item: Sharing.Item, readers: List<Long>): MyItem =
+            of(item.idHex, item.version, item.kind, item.title, item.document.takeIf { item.kind != Sharing.KIND_LINK },
+                item.content.optString("url"), readers, item.content.optLong("updated"), onChain = true)
+
+        /** Items stored before documents could be pictures or files: a note or a document is a
+         *  document of text. */
         fun fromJson(o: JSONObject): MyItem {
             val r = o.optJSONArray("readers") ?: JSONArray()
+            val kind = if (o.optString("kind") == Sharing.KIND_LINK) Sharing.KIND_LINK else Sharing.KIND_DOC
             return MyItem(
-                o.getString("id"), o.getInt("version"), o.optString("kind", Sharing.KIND_NOTE), o.optString("title"),
+                o.getString("id"), o.getInt("version"), kind, o.optString("title"),
                 o.optString("text"), o.optString("url"), List(r.length()) { r.getLong(it) }, o.optLong("updated"),
-                o.optBoolean("on_chain"),
+                o.optBoolean("on_chain"), o.optString("type").ifEmpty { Document.TEXT }, o.optString("name"),
+                o.optString("file"),
             )
         }
     }

@@ -48,6 +48,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.sqlchain.core.Api
 import org.sqlchain.core.Bip39
+import org.sqlchain.core.Document
 import org.sqlchain.core.Inbox
 import org.sqlchain.core.Key
 import org.sqlchain.core.Kit
@@ -89,6 +90,10 @@ import kotlin.test.assertTrue
  * chain. A run asks the faucet for a few accounts (a faucet serves 20 requests an hour to one
  * address, and each account is a new address).
  */
+/** A picture of one pixel (PNG). */
+private val DOT_PNG = java.util.Base64.getDecoder().decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+
 @RunWith(AndroidJUnit4::class)
 class EndToEndTest {
     @get:Rule
@@ -330,21 +335,31 @@ class EndToEndTest {
         bob.install(Kit.POSTS, Kit.DATA)
         val bobAcc = accOf(bob)
         val carol = funded()
-        // Bob is a contact (stored on the chain by another phone), and shares a note with the app.
+        // Bob is a contact (stored on the chain by another phone), and shares a note (a document of
+        // text) and a picture with the app.
         Vault(me).write(mapOf(
             "contact:$bobAcc" to JSONObject().put("acc", bobAcc).put("pub", bob.key.pub.toHex()).put("name", "Bob")
                 .put("notes", "").put("updated", 1),
         ))
         val recipe = Shared(bob).putItem(bobAcc, Sharing.newItemId(), 1,
-            JSONObject().put("kind", Sharing.KIND_NOTE).put("title", "Bob's recipe").put("text", "two eggs, one onion"),
-            listOf(me.key.pub), wait = true)
-        assertEquals("ok", recipe.getString("status"))
+            JSONObject().put("kind", Sharing.KIND_DOC).put("title", "Bob's recipe").put("type", Document.TEXT),
+            listOf(me.key.pub), wait = true, data = "two eggs, one onion".toByteArray())
+        val picture = Shared(bob).putItem(bobAcc, Sharing.newItemId(), 1,
+            JSONObject().put("kind", Sharing.KIND_DOC).put("title", "Bob's dot").put("type", "image/png").put("name", "dot.png"),
+            listOf(me.key.pub), wait = true, data = DOT_PNG)
+        assertEquals(listOf("ok", "ok"), listOf(recipe.getString("status"), picture.getString("status")))
 
         restore(words)
         tab("Data")
         waitFor("Bob's recipe", seconds = 90)           // shared with me: read from Bob's table
         click("Bob's recipe")
         waitFor("two eggs, one onion")
+        click("Close")
+        waitFor("Bob's dot")
+        click("Bob's dot")
+        waitFor("dot.png")
+        waitFor("image/png", substring = true)
+        ui.onNode(hasContentDescription("dot.png")).assertExists()      // the picture is shown
         click("Close")
 
         waitFor("Profile and data")
@@ -368,11 +383,11 @@ class EndToEndTest {
         // A note for Bob only; then a new version for nobody: Bob can no longer read it.
         ui.onNode(hasTestTag(NEW_ITEM_TAG)).scrolledTo().performClick()
         ui.onNode(hasSetTextAction() and hasText("Title")).performTextInput("Keys")
-        ui.onNode(hasSetTextAction() and hasText("Note")).performTextInput("under the mat")
+        ui.onNode(hasSetTextAction() and hasText("Text")).performTextInput("under the mat")
         ui.onNode(hasText("Bob") and hasClickAction()).performClick()
         click("Save")
         waitFor("Saved, shared with 1.")
-        eventually("Bob reads the note", listOf("under the mat")) { Shared(bob).itemsOf(myAcc, me.key.pub).map { it.content.getString("text") } }
+        eventually("Bob reads the note", listOf("under the mat")) { Shared(bob).itemsOf(myAcc, me.key.pub).map { it.document.text } }
         assertEquals(emptyList(), Shared(carol).itemsOf(myAcc, me.key.pub), "Carol is no reader")
         click("Keys")
         ui.onNode(hasText("Bob") and hasClickAction()).performClick()
@@ -405,7 +420,7 @@ class EndToEndTest {
         val state = Rooms(bob).state(myAcc, doc.room)
         assertEquals("Packing list", Rooms(bob).name(state, state.keys(bob.key, bobAcc)))
         assertEquals(RoomCrypto.KIND_DOC, poll("Bob reads the version") { textIn(bob, state, "tent, stove") }.message!!.kind)
-        Rooms(bob).post(state, state.keys(bob.key, bobAcc), "tent, stove, map".toByteArray(), RoomCrypto.KIND_DOC)
+        Rooms(bob).post(state, state.keys(bob.key, bobAcc), Document.text("tent, stove, map"), RoomCrypto.KIND_DOC)
         waitFor("tent, stove, map", seconds = 60)
         waitFor("Version by Bob", substring = true)
     }
@@ -552,7 +567,11 @@ class EndToEndTest {
     /** The entry of the room's history that reads [text], as [w] reads it (null while none does). */
     private fun textIn(w: Wallet, s: RoomState, text: String): RoomEntry? {
         val now = Rooms(w).state(s.owner, s.room)
-        return Rooms(w).read(now, now.keys(w.key, accOf(w))).firstOrNull { it.message?.content?.toString(Charsets.UTF_8) == text }
+        return Rooms(w).read(now, now.keys(w.key, accOf(w))).firstOrNull { e ->
+            val m = e.message ?: return@firstOrNull false
+            val content = if (m.kind == RoomCrypto.KIND_DOC) runCatching { m.document.text }.getOrNull() else m.text
+            content == text
+        }
     }
 
     /** Ask the chain until [f] gives [want]: the app may use another node, a block behind this one. */

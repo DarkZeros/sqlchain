@@ -87,25 +87,32 @@ fun mergeEntries(
     var localId = firstLocalId
     for (e in entries.sortedBy { it.seq }) {
         val m = e.message
+        // A document's version holds a document: one that does not is not readable.
+        val fields = m?.let { postFields(it.kind, it.content) }
         val state = when {
             e.deleted -> MsgState.DELETED
-            m == null -> MsgState.UNREADABLE
+            m == null || fields == null -> MsgState.UNREADABLE
             e.author == me -> MsgState.SENT
             else -> MsgState.RECEIVED
         }
-        val error = if (state == MsgState.UNREADABLE) e.status.removePrefix("unreadable: ") else null
+        val error = when {
+            state != MsgState.UNREADABLE -> null
+            m != null -> "not a document"
+            else -> e.status.removePrefix("unreadable: ")
+        }
         val i = index[e.author to e.post]
         if (i != null) {
             val old = out[i]
             out[i] = old.copy(
                 seq = e.seq, height = e.height, state = state, error = error,
-                text = m?.text ?: old.text, kind = m?.kind ?: old.kind, txHash = old.txHash,
+                text = fields?.first ?: old.text, doc = if (fields != null) fields.second else old.doc,
+                kind = m?.kind ?: old.kind, txHash = old.txHash,
             )
         } else {
             val time = m?.sentMs ?: parseTime(e.at) ?: now
             out += ChatMessage(
-                localId++, owner, room, e.author, e.author == me, m?.text ?: "", time, state, e.post, e.seq, e.height, error,
-                kind = m?.kind ?: RoomCrypto.KIND_TEXT,
+                localId++, owner, room, e.author, e.author == me, fields?.first ?: "", time, state, e.post, e.seq, e.height, error,
+                kind = m?.kind ?: RoomCrypto.KIND_TEXT, doc = fields?.second,
             )
             index[e.author to e.post] = out.size - 1
         }
@@ -127,9 +134,10 @@ fun mergePooledPosts(
     var localId = firstLocalId
     val new = pooled.filter { it.author != me && (it.author to it.post) !in have && it.txHash !in txs }
         .distinctBy { it.txHash }
-        .map { p ->
-            ChatMessage(localId++, owner, room, p.author, false, p.message.text, p.message.sentMs, MsgState.POOLED, p.post,
-                txHash = p.txHash, kind = p.message.kind)
+        .mapNotNull { p ->
+            val (text, doc) = postFields(p.message.kind, p.message.content) ?: return@mapNotNull null
+            ChatMessage(localId++, owner, room, p.author, false, text, p.message.sentMs, MsgState.POOLED, p.post,
+                txHash = p.txHash, kind = p.message.kind, doc = doc)
         }
     return if (new.isEmpty()) existing else existing + new
 }

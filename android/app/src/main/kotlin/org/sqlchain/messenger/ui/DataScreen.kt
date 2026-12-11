@@ -43,16 +43,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.sqlchain.core.Document
 import org.sqlchain.core.Kit
 import org.sqlchain.core.Sharing
 import org.sqlchain.messenger.AppViewModel
+import org.sqlchain.messenger.MAX_ITEM_FILE
 import org.sqlchain.messenger.MyItem
 import org.sqlchain.messenger.SharedItem
 
-/** The most a note, document or link may hold (its JSON, in the data table's largest bucket). */
-const val MAX_ITEM_BYTES = 30_000
-
-/** Test tags: the Data tab's "New" buttons (a note, a shared document). */
+/** Test tags: the Data tab's "New" buttons (a document or link, a shared document). */
 internal const val NEW_ITEM_TAG = "new-item"
 internal const val NEW_DOC_TAG = "new-doc"
 
@@ -63,9 +62,9 @@ internal fun openableLink(url: String): Boolean {
 }
 
 /**
- * Data: the profile (public, for chosen contacts, private), this account's notes, documents and
- * links (shared read-only with chosen contacts), the shared documents it is in (editable by their
- * members), and what contacts share with it.
+ * Data: the profile (public, for chosen contacts, private), this account's documents (text,
+ * pictures, files) and links (shared read-only with chosen contacts), the shared documents it is
+ * in (editable by their members), and what contacts share with it.
  */
 @Composable
 fun DataTab(vm: AppViewModel) {
@@ -118,7 +117,7 @@ fun DataTab(vm: AppViewModel) {
         // my items -------------------------------------------------------------------------------
         if (vm.has(Kit.DATA)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(end = 8.dp)) {
-                SectionTitle("My notes and documents", Modifier.weight(1f))
+                SectionTitle("My documents", Modifier.weight(1f))
                 if (vm.dataLoading) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                 } else {
@@ -129,11 +128,11 @@ fun DataTab(vm: AppViewModel) {
                 }
             }
             if (vm.items.isEmpty()) {
-                Hint("Notes, documents and links you keep on the chain, encrypted. Share each with the contacts you choose: they can read it, not change it.")
+                Hint("Documents (text, a picture or a file of up to 30 KB) and links you keep on the chain, encrypted. Share each with the contacts you choose: they can read it, not change it.")
             }
             vm.items.sortedByDescending { it.updatedMs }.forEach { i ->
                 ItemRow(
-                    kindIcon(i.kind), i.title.ifBlank { "Untitled" },
+                    kindIcon(i.kind, i.type), i.title.ifBlank { "Untitled" },
                     when (i.readers.size) {
                         0 -> "Only you"
                         else -> "Shared with " + i.readers.joinToString(", ") { vm.nameOf(it) }
@@ -151,7 +150,7 @@ fun DataTab(vm: AppViewModel) {
         }
         val docs = vm.docs()
         if (docs.isEmpty()) {
-            Hint("Documents that several accounts edit: each member can save a new version. Like a chat, they live in their creator's rooms table.")
+            Hint("Documents that several accounts edit, of text, a picture or a file: each member can save a new version. Like a chat, they live in their creator's rooms table.")
         }
         docs.forEach { ChatRowView(vm, it) }
 
@@ -161,7 +160,9 @@ fun DataTab(vm: AppViewModel) {
             Hint(if (vm.dataLoading) "Reading…" else "What your contacts share with you shows here.")
         }
         vm.sharedWithMe.forEach { s ->
-            ItemRow(kindIcon(s.item.kind), s.item.title.ifBlank { "Untitled" }, "From ${vm.nameOf(s.owner)}") { viewing = s }
+            ItemRow(kindIcon(s.item.kind, s.item.document.type), s.item.title.ifBlank { "Untitled" }, "From ${vm.nameOf(s.owner)}") {
+                viewing = s
+            }
         }
         Spacer(Modifier.height(24.dp))
     }
@@ -179,10 +180,12 @@ fun DataTab(vm: AppViewModel) {
     if (newDoc) NewDocDialog(vm) { newDoc = false }
 }
 
-private fun kindIcon(kind: String): ImageVector = when (kind) {
-    Sharing.KIND_LINK -> AppIcons.Link
-    Sharing.KIND_DOC -> AppIcons.Doc
-    else -> AppIcons.Note
+/** A link, or a document of text, a picture or another file. */
+private fun kindIcon(kind: String, type: String): ImageVector = when {
+    kind == Sharing.KIND_LINK -> AppIcons.Link
+    type == Document.TEXT -> AppIcons.Note
+    type.startsWith("image/") -> AppIcons.Image
+    else -> AppIcons.File
 }
 
 @Composable
@@ -268,17 +271,24 @@ private fun ProfileDialog(vm: AppViewModel, close: () -> Unit) {
     )
 }
 
-/** A note, document or link of this account: new ([old] null) or a new version of [old]. */
+/** A document (text, a picture or a file) or a link of this account: new ([old] null) or a new
+ *  version of [old]. */
 @Composable
 private fun ItemDialog(vm: AppViewModel, old: MyItem?, close: () -> Unit) {
-    var kind by remember { mutableStateOf(old?.kind ?: Sharing.KIND_NOTE) }
+    var kind by remember { mutableStateOf(old?.kind ?: Sharing.KIND_DOC) }
     var title by remember { mutableStateOf(old?.title ?: "") }
-    var text by remember { mutableStateOf(old?.text ?: "") }
+    val draft = rememberDocDraft(old?.id, old?.takeIf { !it.isLink }?.document())
     var url by remember { mutableStateOf(old?.url ?: "") }
     var readers by remember { mutableStateOf(old?.readers?.toSet() ?: emptySet()) }
     var deleting by remember { mutableStateOf(false) }
     val link = kind == Sharing.KIND_LINK
-    val bytes = title.toByteArray().size + (if (link) url else text).toByteArray().size + 64
+    val doc = if (link) null else draft.document()
+    // The whole item as the chain will hold it: its header (title, type, name…) and its data.
+    val size = MyItem.of("", 1, kind, title.trim(), doc, url.trim(), emptyList(), System.currentTimeMillis(), false)
+        .let { Document.encode(it.content(), it.data()).size }
+    // A picture or file picked with no title yet gives its name.
+    val picked = draft.file?.name
+    LaunchedEffect(picked) { if (picked != null && title.isBlank()) title = picked.substringBeforeLast('.').take(200) }
     AlertDialog(
         onDismissRequest = close,
         title = { Text(if (old == null) "New" else "Edit") },
@@ -286,8 +296,7 @@ private fun ItemDialog(vm: AppViewModel, old: MyItem?, close: () -> Unit) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (old == null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(kind == Sharing.KIND_NOTE, { kind = Sharing.KIND_NOTE }, { Text("Note") })
-                        FilterChip(kind == Sharing.KIND_DOC, { kind = Sharing.KIND_DOC }, { Text("Document") })
+                        FilterChip(!link, { kind = Sharing.KIND_DOC }, { Text("Document") })
                         FilterChip(link, { kind = Sharing.KIND_LINK }, { Text("Link") })
                     }
                 }
@@ -303,13 +312,7 @@ private fun ItemDialog(vm: AppViewModel, old: MyItem?, close: () -> Unit) {
                         },
                     )
                 } else {
-                    OutlinedTextField(
-                        text, { text = it }, label = { Text(if (kind == Sharing.KIND_DOC) "Document" else "Note") },
-                        minLines = if (kind == Sharing.KIND_DOC) 8 else 3, maxLines = 14, modifier = Modifier.fillMaxWidth(),
-                        supportingText = {
-                            if (bytes > MAX_ITEM_BYTES * 3 / 4) Text("$bytes / $MAX_ITEM_BYTES bytes")
-                        },
-                    )
+                    DocEditor(draft, MAX_ITEM_FILE, size, Sharing.MAX_DOCUMENT, "Text", minLines = 4)
                 }
                 Text("Share with (they can read it, not change it)", style = MaterialTheme.typography.labelLarge)
                 if (vm.contacts.isEmpty()) {
@@ -326,8 +329,9 @@ private fun ItemDialog(vm: AppViewModel, old: MyItem?, close: () -> Unit) {
         },
         confirmButton = {
             TextButton(
-                onClick = { vm.saveItem(old, kind, title, text, url, readers.toList()); close() },
-                enabled = vm.busy == null && bytes <= MAX_ITEM_BYTES && title.isNotBlank() && (!link || openableLink(url)),
+                onClick = { vm.saveItem(old, kind, title, doc, url, readers.toList()); close() },
+                enabled = vm.busy == null && size <= Sharing.MAX_DOCUMENT && title.isNotBlank() && !draft.reading &&
+                    (!link || openableLink(url)),
             ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = close) { Text("Cancel") } },
@@ -343,15 +347,17 @@ private fun ItemDialog(vm: AppViewModel, old: MyItem?, close: () -> Unit) {
     }
 }
 
-/** Something a contact shares: read-only. A link opens in the browser (http and https only). */
+/** Something a contact shares: read-only. A link opens in the browser (http and https only); a
+ *  picture or file can be saved on the phone. */
 @Composable
 private fun ViewItemDialog(vm: AppViewModel, s: SharedItem, close: () -> Unit) {
     val uri = LocalUriHandler.current
     val c = s.item.content
     val url = c.optString("url")
+    val doc = remember(s) { s.item.document }
     AlertDialog(
         onDismissRequest = close,
-        icon = { IconDisc(kindIcon(s.item.kind), MaterialTheme.colorScheme.primary) },
+        icon = { IconDisc(kindIcon(s.item.kind, doc.type), MaterialTheme.colorScheme.primary) },
         title = { Text(s.item.title.ifBlank { "Untitled" }) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -361,7 +367,7 @@ private fun ViewItemDialog(vm: AppViewModel, s: SharedItem, close: () -> Unit) {
                 if (s.item.kind == Sharing.KIND_LINK) {
                     Text(url, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
                 } else {
-                    Text(c.optString("text"), style = MaterialTheme.typography.bodyLarge)
+                    DocumentView(doc, fallbackName = s.item.title.ifBlank { "document" })
                 }
             }
         },

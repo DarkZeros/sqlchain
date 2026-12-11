@@ -23,8 +23,10 @@ Data items (apps/messaging/data.sql), info = "SQLCHAIN/data/v1.1 share":
     lookup    = HMAC-SHA256(lookup_key, id || uint32 v)[:16]
     wrapped   = nonce (12) || AES-256-GCM(wrap_key, key[id,v], aad = lookup || id || uint32 v)  (60)
 
-plaintext = uint32 length || UTF-8 JSON || zero padding, so that the body is one of the format's
-sizes. The owner's keys come from its account key: the recovery words bring everything back.
+plaintext = uint32 length || content || zero padding, so that the body is one of the format's
+sizes. A profile's content is UTF-8 JSON; an item's is a document (document.py): its header (kind,
+title, …) and its data (the text, picture or file). The owner's keys come from its account key: the
+recovery words bring everything back.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from . import document
 from .keys import Key
 
 VERSION = 0x11
@@ -204,14 +207,21 @@ def profile_read_sql(owner_acc: int) -> str:
 
 # Data items ------------------------------------------------------------------------------------
 
-KIND_NOTE, KIND_DOC, KIND_LINK = "note", "doc", "link"
+KIND_DOC, KIND_LINK = "doc", "link"
+# The largest document an item holds (its header and data together).
+MAX_DOCUMENT = DATA_BUCKETS[-1] - HEADER - TAG - 4
 
 
 @dataclass(frozen=True)
 class Item:
     id: bytes
     version: int
-    content: dict           # {"kind": "note" | "doc" | "link", "title", "text" or "url", "updated"}
+    content: dict           # the header: {"kind": "doc" | "link", "title", "updated", "type", "name" or "url"}
+    data: bytes = b""       # a doc's text (UTF-8, type text/plain), picture or file; nothing for a link
+
+    @property
+    def text(self) -> str:
+        return self.data.decode("utf-8")
 
 
 def new_item_id() -> bytes:
@@ -226,16 +236,20 @@ def _item_aad(owner_acc: int, item_id: bytes, version: int) -> bytes:
     return DATA_INFO + struct.pack(">q", owner_acc) + item_id + struct.pack(">I", version)
 
 
-def seal_item(owner: Key, owner_acc: int, item_id: bytes, version: int, content: dict,
+def seal_item(owner: Key, owner_acc: int, item_id: bytes, version: int, content: dict, data: bytes = b"",
               nonce: bytes | None = None) -> bytes:
     if len(item_id) != 16:
         raise CryptoError("an item id is 16 bytes")
-    return _seal(item_key(owner, item_id, version), _json(content), _item_aad(owner_acc, item_id, version),
-                 DATA_BUCKETS, nonce)
+    return _seal(item_key(owner, item_id, version), document.encode(content, data),
+                 _item_aad(owner_acc, item_id, version), DATA_BUCKETS, nonce)
 
 
 def open_item(key: bytes, owner_acc: int, item_id: bytes, version: int, body: bytes) -> Item:
-    return Item(item_id, version, json.loads(_open(key, body, _item_aad(owner_acc, item_id, version), DATA_BUCKETS)))
+    try:
+        content, data = document.decode(_open(key, body, _item_aad(owner_acc, item_id, version), DATA_BUCKETS))
+    except document.DocumentError as e:
+        raise CryptoError(str(e)) from e
+    return Item(item_id, version, content, data)
 
 
 def _share_lookup(lookup_key: bytes, item_id: bytes, version: int) -> bytes:
@@ -267,10 +281,11 @@ def shared_with_me(reader: Key, owner_pub: bytes, owner_acc: int, items: list[tu
 
 
 def item_put_sql(owner: Key, owner_acc: int, item_id: bytes, version: int, content: dict,
-                 readers: list[bytes], old: list[tuple[int, list[bytes]]] = ()) -> str:
-    """The owner's `exec` payload that stores an item version and shares it with `readers` (keys).
-    `old`: earlier versions and their readers, whose rows go (a new version stops the old key)."""
-    body = seal_item(owner, owner_acc, item_id, version, content)
+                 readers: list[bytes], old: list[tuple[int, list[bytes]]] = (), data: bytes = b"") -> str:
+    """The owner's `exec` payload that stores an item version (header `content`, `data`) and
+    shares it with `readers` (keys). `old`: earlier versions and their readers, whose rows go (a
+    new version stops the old key)."""
+    body = seal_item(owner, owner_acc, item_id, version, content, data)
     stmts = []
     gone = sorted(item_share(owner, r, item_id, v)[0] for v, rs in old for r in rs)
     if gone:

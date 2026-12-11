@@ -21,6 +21,7 @@ import org.json.JSONObject
 import org.sqlchain.core.Api
 import org.sqlchain.core.ApiException
 import org.sqlchain.core.Bip39
+import org.sqlchain.core.Document
 import org.sqlchain.core.EventStream
 import org.sqlchain.core.Inbox
 import org.sqlchain.core.Key
@@ -1329,17 +1330,25 @@ class AppViewModel(private val app: Application) {
     }
 
     /** Write [text] in room ([owner], [room]): kept here at once, sent as a post (one tick in
-     *  the pool, two once in a block). A document's new version is a post of kind doc. */
-    fun send(owner: Long, room: Long, text: String, kind: Int = RoomCrypto.KIND_TEXT) {
-        val body = if (kind == RoomCrypto.KIND_TEXT) text.trim() else text
-        if (body.isEmpty() && kind == RoomCrypto.KIND_TEXT) return
+     *  the pool, two once in a block). */
+    fun send(owner: Long, room: Long, text: String) {
+        val body = text.trim()
+        if (body.isNotEmpty()) send(owner, room, body.toByteArray(Charsets.UTF_8), RoomCrypto.KIND_TEXT)
+    }
+
+    /** Save [doc] as the new version of shared document ([owner], [room]): a post of kind doc. */
+    fun saveVersion(owner: Long, room: Long, doc: Document) =
+        send(owner, room, versionContent(doc), RoomCrypto.KIND_DOC)
+
+    private fun send(owner: Long, room: Long, content: ByteArray, kind: Int) {
         val me = accId ?: return
-        val bytes = body.toByteArray().size
-        if (bytes > RoomCrypto.MAX_CONTENT) {
-            notice = "That is $bytes bytes; the most is ${RoomCrypto.MAX_CONTENT}."
+        if (content.size > RoomCrypto.MAX_CONTENT) {
+            notice = "That is ${content.size} bytes; the most is ${RoomCrypto.MAX_CONTENT}."
             return
         }
-        val msg = ChatMessage(nextLocalId(), owner, room, me, true, body, System.currentTimeMillis(), MsgState.SENDING, kind = kind)
+        val (text, doc) = postFields(kind, content) ?: return
+        val msg = ChatMessage(nextLocalId(), owner, room, me, true, text, System.currentTimeMillis(), MsgState.SENDING,
+            kind = kind, doc = doc)
         messages = messages + msg
         store.saveMessages(messages)
         markRead(msg.roomKey)
@@ -1350,7 +1359,7 @@ class AppViewModel(private val app: Application) {
                 val (w, sent) = chainThread.run {
                     val w = wallet()
                     val (s, keys) = stateOf(w, owner, room)
-                    w to Rooms(w).post(s, keys, body.toByteArray(Charsets.UTF_8), kind, msg.timeMs)
+                    w to Rooms(w).post(s, keys, content, kind, msg.timeMs)
                 }
                 val (post, pending) = sent
                 // … in the pool, where the others' apps read it already (one tick) if the dry run
@@ -1384,7 +1393,9 @@ class AppViewModel(private val app: Application) {
         if (m.state != MsgState.FAILED || !m.outgoing) return
         messages = messages.filter { it.localId != m.localId }
         store.saveMessages(messages)
-        send(m.owner, m.room, m.text, m.kind)
+        val content = if (m.kind == RoomCrypto.KIND_DOC) m.document?.let(::versionContent) ?: return
+        else m.text.toByteArray(Charsets.UTF_8)
+        send(m.owner, m.room, content, m.kind)
     }
 
     /** Add [ref] to the room (admins): the room gets a new key for all, and they an invitation. */
@@ -1530,8 +1541,7 @@ class AppViewModel(private val app: Application) {
             val readers = contacts.filter { ct ->
                 runCatching { Sharing.itemShare(w.key, ct.pub.hexToBytes(), it.id, it.version).first.toHex() in lookups }.getOrDefault(false)
             }.map { it.accId }
-            MyItem(it.idHex, it.version, it.kind, it.title, it.content.optString("text"), it.content.optString("url"), readers,
-                onChain = true)
+            MyItem.of(it, readers)
         }
     }
 
@@ -1628,19 +1638,20 @@ class AppViewModel(private val app: Application) {
             (if (p.readers.size == 1) "." else "s.")
     }
 
-    /** Store a note, document or link (a new version of [old], if given), shared read-only with
-     *  [readers] (contacts). Those left out of a new version cannot read it. */
-    fun saveItem(old: MyItem?, kind: String, title: String, text: String, url: String, readers: List<Long>) =
+    /** Store a document ([doc]: text, a picture or a file) or a link ([url]), a new version of
+     *  [old] if given, shared read-only with [readers] (contacts). Those left out of a new version
+     *  cannot read it. */
+    fun saveItem(old: MyItem?, kind: String, title: String, doc: Document?, url: String, readers: List<Long>) =
         act("Saving") { w ->
             require(has(Kit.DATA)) { "Create your data table first: Account → Your tables." }
             val me = Rooms(w).myAcc()
             val id = old?.id ?: Sharing.newItemId().toHex()
-            val item = MyItem(id, (old?.version ?: 0) + 1, kind, title.trim(), if (kind == Sharing.KIND_LINK) "" else text,
-                if (kind == Sharing.KIND_LINK) url.trim() else "", readers.filter { r -> contacts.any { it.accId == r } },
-                System.currentTimeMillis(), onChain = false)
+            val item = MyItem.of(id, (old?.version ?: 0) + 1, kind, title.trim(), doc, url.trim(),
+                readers.filter { r -> contacts.any { it.accId == r } }, System.currentTimeMillis(), onChain = false)
             withMain { keepItems(items.filter { it.id != id } + item) }
             val oldShares = old?.let { listOf(it.version to pubsOf(it.readers)) } ?: emptyList()
-            chainThread.included(w, Shared(w).putItem(me, id.hexToBytes(), item.version, item.content(), pubsOf(item.readers), oldShares))
+            chainThread.included(w, Shared(w).putItem(me, id.hexToBytes(), item.version, item.content(), pubsOf(item.readers),
+                oldShares, data = item.data()))
             withMain { keepItems(items.map { if (it.id == id && it.version == item.version) it.copy(onChain = true) else it }) }
             "Saved" + if (item.readers.isEmpty()) "." else ", shared with ${item.readers.size}."
         }

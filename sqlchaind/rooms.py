@@ -21,7 +21,9 @@ A post, as its writer stores it in posts.body:
 
 `author` is the account whose posts table holds the body, and `post` its id there: a body copied
 into another room, another row or another account's table does not decrypt. The room's name is a
-post of author 0, id 0 and kind KIND_META, kept in rooms.meta. Integers are big-endian.
+post of author 0, id 0 and kind KIND_META, kept in rooms.meta. A post of kind KIND_TEXT holds UTF-8
+text; one of kind KIND_DOC, a version of a shared document, holds a document (document.py): text, a
+picture or a file. Integers are big-endian.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from . import document
 from .keys import Key, sha256, verify
 from .sharing import CryptoError, ecdh_x, hkdf
 from .tx import Tx
@@ -64,6 +67,14 @@ class Post:
     @property
     def text(self) -> str:
         return self.content.decode("utf-8")
+
+    @property
+    def document(self) -> tuple[dict, bytes]:
+        """(header, data) of a post of kind KIND_DOC."""
+        try:
+            return document.decode(self.content)
+        except document.DocumentError as e:
+            raise CryptoError(str(e)) from e
 
 
 def new_room_key() -> bytes:
