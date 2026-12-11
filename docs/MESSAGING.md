@@ -75,7 +75,7 @@ request's sender, recipient, time and size are visible, only the body is private
 ## 2. Request format `SQLCHAIN/msg/v1`
 
 ECIES over secp256k1 (the curve of account keys), with HKDF-SHA256 and AES-256-GCM. All
-integers are big-endian. Unchanged from version 1.
+integers are big-endian. Version 1's, with `kind` 3 added.
 
 ```text
 body       = 0x01 ‖ ephemeral_pub (33) ‖ nonce (12) ‖ ciphertext ‖ tag (16)
@@ -86,8 +86,10 @@ aad        = 0x01 ‖ ephemeral_pub ‖ recipient_pub
 plaintext  = sender_pub (33) ‖ int8 sent_ms ‖ kind (1) ‖ uint16 length ‖ content ‖ zero padding
 ```
 
-- `kind` 1: a contact request, UTF-8 text. `kind` 2: an invitation, `int8 owner ‖ int8 room ‖
-  UTF-8 note`: the room (owner account, room id, §3) the sender added the recipient to.
+- `kind` 1: a contact request, UTF-8 text. `kind` 2: an invitation to a chat, `int8 owner ‖ int8
+  room ‖ UTF-8 note`: the room (owner account, room id, §3) the sender added the recipient to.
+  `kind` 3: the same, to a document (a room of kind `doc`, §5), so that the app can say so before
+  it reads the room. The room's own kind decides what it is.
 - **Padding:** the body is exactly 256, 512, 1024, 2048 or 4096 bytes, the smallest that fits;
   content is at most 3990 bytes.
 

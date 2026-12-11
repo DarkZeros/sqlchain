@@ -39,7 +39,8 @@ from .tx import Tx
 VERSION = 1
 INFO = b"SQLCHAIN/msg/v1"
 KIND_TEXT = 1                                   # a contact request: UTF-8 text
-KIND_INVITE = 2                                 # int8 owner || int8 room || UTF-8 text
+KIND_INVITE = 2                                 # int8 owner || int8 room || UTF-8 text: to a chat
+KIND_INVITE_DOC = 3                             # the same, to a document (a room of kind doc)
 BUCKETS = (256, 512, 1024, 2048, 4096)          # body sizes; 4096 is the kit's default limit
 HEADER = 1 + 33 + 12                            # version, ephemeral_pub, nonce
 TAG = 16
@@ -64,7 +65,7 @@ class Message:
 
 
 def invite_content(owner: int, room: int, note: str = "") -> bytes:
-    """The content of a KIND_INVITE request: room (owner, room), and a note."""
+    """The content of a KIND_INVITE or KIND_INVITE_DOC request: room (owner, room), and a note."""
     return struct.pack(">qq", owner, room) + note.encode("utf-8")
 
 

@@ -165,6 +165,17 @@ def test_payload_vectors():
     assert M.parse_invite(bytes.fromhex(invite["content_hex"])) == (invite["owner"], invite["room"], invite["note"])
 
 
+def test_an_invitation_says_whether_it_is_to_a_document():
+    """Kind 3 invites to a document, with kind 2's content. (Invited to a shared document, the
+    app said "Invites you to a chat": the invitation did not say what the room was.)"""
+    content = M.invite_content(7, 99, "the budget")
+    for kind in (M.KIND_INVITE, M.KIND_INVITE_DOC):
+        m = M.open_message(BOB, M.seal(ALICE, BOB.pub, content, 1, kind=kind))
+        assert m.kind == kind
+        assert M.parse_invite(m.content) == (7, 99, "the budget")
+    assert M.KIND_INVITE_DOC not in (M.KIND_TEXT, M.KIND_INVITE)
+
+
 @pytest.mark.parametrize("sql", [
     "INSERT INTO posts (id, owner, room, body) VALUES (5, 2, 7, '\\x00'); SELECT schema_3.room_post(7, 5)",  # another owner
     "INSERT INTO posts (id, owner, room, body) VALUES (5, 2, 7, '\\x00'); SELECT schema_2.room_post(8, 5)",  # another room

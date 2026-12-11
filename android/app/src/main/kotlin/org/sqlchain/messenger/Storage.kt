@@ -230,7 +230,8 @@ data class RoomInfo(
 
 /**
  * Something written to this account's inbox (docs/MESSAGING.md §1): a request to be a contact,
- * with a note ([room] null), or an invitation to room ([owner], [room]) with a note. [answered]:
+ * with a note ([room] null), or an invitation to room ([owner], [room]) with a note, a document if
+ * [doc] (as the invitation says: the room's own kind decides once it is read). [answered]:
  * accepted, declined or dismissed here. [inboxId]: its row once a block has it; [txHash],
  * [bodyHash]: as read from the pool before (InboxSync.kt).
  */
@@ -248,21 +249,25 @@ data class Request(
     val txHash: String? = null,
     val bodyHash: String? = null,
     val error: String? = null,
+    val doc: Boolean = false,
 ) {
     val isInvitation: Boolean get() = room != null
+
+    /** What an invitation is to, in words: "document" or "chat". */
+    val roomNoun: String get() = if (doc) "document" else "chat"
 
     fun toJson(): JSONObject = JSONObject().put("local_id", localId).put("sender", sender).put("pub", senderPub)
         .put("text", text).put("time", timeMs).put("state", state.name)
         .put("owner", owner ?: JSONObject.NULL).put("room", room ?: JSONObject.NULL).put("answered", answered)
         .put("inbox_id", inboxId ?: JSONObject.NULL).put("tx_hash", txHash ?: JSONObject.NULL)
-        .put("body_hash", bodyHash ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
+        .put("body_hash", bodyHash ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL).put("doc", doc)
 
     companion object {
         fun fromJson(o: JSONObject) = Request(
             o.getLong("local_id"), o.getLong("sender"), o.optString("pub"), o.optString("text"), o.getLong("time"),
             MsgState.valueOf(o.getString("state")), o.optLongOrNull("owner"), o.optLongOrNull("room"),
             o.optBoolean("answered"), o.optLongOrNull("inbox_id"), o.optStringOrNull("tx_hash"),
-            o.optStringOrNull("body_hash"), o.optStringOrNull("error"),
+            o.optStringOrNull("body_hash"), o.optStringOrNull("error"), o.optBoolean("doc"),
         )
     }
 }

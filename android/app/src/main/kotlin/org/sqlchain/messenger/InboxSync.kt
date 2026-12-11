@@ -101,14 +101,16 @@ fun deletionDue(rows: List<Downloaded>, delayMs: Long, now: Long): Long? {
 }
 
 /** What a downloaded or pooled inbox message says: a request to be a contact (its note), or an
- *  invitation to a room ([owner], [room], a note). Null [error]: readable. */
-data class RequestContent(val text: String, val owner: Long? = null, val room: Long? = null, val error: String? = null)
+ *  invitation to a room ([owner], [room], a note), a document if [doc]. Null [error]: readable. */
+data class RequestContent(
+    val text: String, val owner: Long? = null, val room: Long? = null, val error: String? = null, val doc: Boolean = false,
+)
 
 fun requestContent(m: Message?, problem: String?): RequestContent = when {
     m == null || problem != null -> RequestContent("", error = problem ?: "unreadable")
-    m.kind == MessageV1.KIND_INVITE -> try {
+    m.kind == MessageV1.KIND_INVITE || m.kind == MessageV1.KIND_INVITE_DOC -> try {
         val (owner, room, note) = MessageV1.parseInvite(m.content)
-        RequestContent(note, owner, room)
+        RequestContent(note, owner, room, doc = m.kind == MessageV1.KIND_INVITE_DOC)
     } catch (e: Exception) {
         RequestContent("", error = "a malformed invitation")
     }
@@ -139,7 +141,7 @@ fun mergeReceived(got: List<Received>, existing: List<Request>, firstLocalId: Lo
         out += Request(
             localId = localId++, sender = r.senderAcc, senderPub = r.senderPub?.toHex() ?: "", text = c.text, timeMs = time,
             state = if (c.error == null) MsgState.RECEIVED else MsgState.UNREADABLE, owner = c.owner, room = c.room,
-            inboxId = r.id, bodyHash = r.bodyHash, error = c.error,
+            inboxId = r.id, bodyHash = r.bodyHash, error = c.error, doc = c.doc,
         )
     }
     return out
@@ -162,7 +164,7 @@ fun mergePooled(pooled: List<Pooled>, existing: List<Request>, firstLocalId: Lon
             val c = requestContent(p.message, null)
             Request(localId++, p.senderAcc, p.senderPub.toHex(), c.text, p.message.sentMs,
                 if (c.error == null) MsgState.POOLED else MsgState.UNREADABLE, c.owner, c.room,
-                txHash = p.txHash, bodyHash = p.bodyHash, error = c.error)
+                txHash = p.txHash, bodyHash = p.bodyHash, error = c.error, doc = c.doc)
         }
     return if (new.isEmpty()) existing else existing + new
 }

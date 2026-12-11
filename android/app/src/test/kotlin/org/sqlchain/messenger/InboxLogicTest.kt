@@ -8,6 +8,7 @@ import org.sqlchain.core.Pooled
 import org.sqlchain.core.Received
 import org.sqlchain.core.sha256
 import org.sqlchain.core.toHex
+import org.sqlchain.messenger.ui.requestLine
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -107,9 +108,27 @@ class InboxLogicTest {
         assertEquals(MsgState.UNREADABLE, forged.state)
     }
 
+    /** Invited to a shared document, the app said "Invites you to a chat": the invitation did not
+     *  say what the room was. Kind 3 does (docs/MESSAGING.md §2), from the request to its line. */
+    @Test
+    fun anInvitationToADocumentSaysSo() {
+        val doc = Message(ByteArray(33), 1_796_853_322_357, MessageV1.KIND_INVITE_DOC, MessageV1.inviteContent(9, 78, "the budget"))
+        assertEquals(RequestContent("the budget", 9, 78, doc = true), requestContent(doc, null))
+        val got = mergeReceived(listOf(row(1, invite(9, 77, "")), row(2, doc, sender = 9)), emptyList(), 1, 5)
+        assertEquals(listOf(false, true), got.map { it.doc })
+        assertEquals("Invites you to a chat", requestLine(got[0]))
+        assertEquals("Invites you to a document: “the budget”", requestLine(got[1]))
+        val pooled = mergePooled(listOf(pooled("t1", 9, doc)), emptyList(), 10) { true }.single()
+        assertTrue(pooled.doc && pooled.isInvitation)
+        assertEquals("document", pooled.roomNoun)
+        // Saved before invitations said so: a chat, as it was shown then.
+        val old = JSONObject(got[1].toJson().toString()).apply { remove("doc") }
+        assertFalse(Request.fromJson(old).doc)
+    }
+
     @Test
     fun requestsAreSavedWithEverything() {
-        val r = Request(1, 7, pub, "hi", 5, MsgState.RECEIVED, 9, 77, answered = true, inboxId = 42, txHash = "aa", bodyHash = "bb")
+        val r = Request(1, 7, pub, "hi", 5, MsgState.RECEIVED, 9, 77, answered = true, inboxId = 42, txHash = "aa", bodyHash = "bb", doc = true)
         assertEquals(r, Request.fromJson(JSONObject(r.toJson().toString())))
         val plain = Request(2, 7, pub, "hi", 5, MsgState.UNREADABLE, error = "bad")
         assertEquals(plain, Request.fromJson(JSONObject(plain.toJson().toString())))

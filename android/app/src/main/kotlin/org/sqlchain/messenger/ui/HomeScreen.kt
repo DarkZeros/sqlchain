@@ -347,7 +347,7 @@ private fun RequestRow(vm: AppViewModel, r: Request) {
 /** What a request or invitation says, in a line. */
 internal fun requestLine(r: Request): String = when {
     r.error != null -> "Could not be read: ${r.error}"
-    r.isInvitation -> "Invites you to a chat" + if (r.text.isNotBlank()) ": “${r.text}”" else ""
+    r.isInvitation -> "Invites you to a ${r.roomNoun}" + if (r.text.isNotBlank()) ": “${r.text}”" else ""
     r.text.isBlank() -> "Wants to be your contact"
     else -> "Wants to be your contact: “${r.text}”"
 }

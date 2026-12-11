@@ -31,8 +31,10 @@ class Message(val senderPub: ByteArray, val sentMs: Long, val kind: Int, val con
 object MessageV1 {
     const val VERSION = 1
     const val KIND_TEXT = 1
-    /** An invitation to a room: int8 owner || int8 room || UTF-8 note ([inviteContent]). */
+    /** An invitation to a chat: int8 owner || int8 room || UTF-8 note ([inviteContent]). */
     const val KIND_INVITE = 2
+    /** The same, to a document (a room of kind doc): the app says so before it reads the room. */
+    const val KIND_INVITE_DOC = 3
     val BUCKETS = intArrayOf(256, 512, 1024, 2048, 4096)
     const val HEADER = 1 + 33 + 12
     const val TAG = 16
@@ -61,7 +63,7 @@ object MessageV1 {
     fun sealText(sender: Key, recipientPub: ByteArray, text: String, sentMs: Long = System.currentTimeMillis()) =
         seal(sender, recipientPub, text.toByteArray(Charsets.UTF_8), sentMs)
 
-    /** The content of a [KIND_INVITE] request: the room ([owner], [room]) and a note. */
+    /** The content of a [KIND_INVITE] or [KIND_INVITE_DOC] request: the room ([owner], [room]) and a note. */
     fun inviteContent(owner: Long, room: Long, note: String = ""): ByteArray =
         i64(owner) + i64(room) + note.toByteArray(Charsets.UTF_8)
 

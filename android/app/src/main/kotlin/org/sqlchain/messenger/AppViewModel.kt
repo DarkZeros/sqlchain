@@ -360,6 +360,9 @@ class AppViewModel(private val app: Application) {
 
     fun room(owner: Long, room: Long): RoomInfo? = rooms.firstOrNull { it.owner == owner && it.room == room }
 
+    /** What room ([owner], [room]) is, in words: "document" or "chat". */
+    private fun noun(owner: Long, room: Long): String = if (room(owner, room)?.kind == "doc") "document" else "chat"
+
     /** What the app calls account [acc]: its contact name, else the name its profile shows this
      *  account, else its number. */
     fun nameOf(acc: Long): String {
@@ -1198,7 +1201,7 @@ class AppViewModel(private val app: Application) {
      * Accept [r]: its sender becomes a contact; an invitation opens its room, once the room's
      * owner says this account is in it (an invitation is only a pointer: the room decides).
      */
-    fun accept(r: Request) = act(if (r.isInvitation) "Joining the chat" else "Adding the contact") { w ->
+    fun accept(r: Request) = act(if (r.isInvitation) "Joining the ${r.roomNoun}" else "Adding the contact") { w ->
         val me = Rooms(w).myAcc()
         withMain { saveContact(r.sender, r.senderPub, null) }
         if (!r.isInvitation) {
@@ -1212,7 +1215,7 @@ class AppViewModel(private val app: Application) {
             rr.state(owner, room)
         } catch (e: TxFailed) {
             withMain { answered(r) }
-            return@act "This invitation is no longer valid: you are not in that chat."
+            return@act "This invitation is no longer valid: you are not in that ${r.roomNoun}."
         }
         val keys = s.keys(w.key, me)
         val name = rr.name(s, keys)
@@ -1292,7 +1295,7 @@ class AppViewModel(private val app: Application) {
                 roomsDue = true
                 open(if (kind == "doc") Route.Doc(me, room) else Route.Room(me, room))
             }
-            val missed = invite(w, me, room, people, note)
+            val missed = invite(w, me, room, people, note, doc = kind == "doc")
             when {
                 missed.isEmpty() -> if (people.isEmpty()) "Ready." else "Invitation sent."
                 else -> missed.joinToString(", ") { nameOf(it) } + (if (missed.size == 1) " has" else " have") +
@@ -1300,8 +1303,10 @@ class AppViewModel(private val app: Application) {
             }
         }
 
-    /** Tell [people] of room ([owner], [room]) through their inboxes. Returns those without one. */
-    private fun invite(w: Wallet, owner: Long, room: Long, people: List<Pair<Long, ByteArray>>, note: String): List<Long> {
+    /** Tell [people] of room ([owner], [room]), a document if [doc], through their inboxes.
+     *  Returns those without one. */
+    private fun invite(w: Wallet, owner: Long, room: Long, people: List<Pair<Long, ByteArray>>, note: String,
+                       doc: Boolean): List<Long> {
         val missed = mutableListOf<Long>()
         val inbox = Inbox(w)
         for ((acc, pub) in people) {
@@ -1310,7 +1315,7 @@ class AppViewModel(private val app: Application) {
                 continue
             }
             // Pooled, not waited for: the invitation is a courtesy; membership is the room's.
-            runCatching { inbox.invite(acc, pub, owner, room, note.trim()) }.onFailure { missed += acc }
+            runCatching { inbox.invite(acc, pub, owner, room, note.trim(), doc = doc) }.onFailure { missed += acc }
         }
         return missed
     }
@@ -1383,22 +1388,22 @@ class AppViewModel(private val app: Application) {
     }
 
     /** Add [ref] to the room (admins): the room gets a new key for all, and they an invitation. */
-    fun addMember(owner: Long, room: Long, ref: String) = act("Adding to the chat") { w ->
+    fun addMember(owner: Long, room: Long, ref: String) = act("Adding to the ${noun(owner, room)}") { w ->
         val (acc, pub) = resolve(w, ref)
         val (s, keys) = stateOf(w, owner, room, fresh = true)
-        require(s.isAdmin) { "Only the chat's admins can add people." }
+        require(s.isAdmin) { "Only the ${noun(owner, room)}'s admins can add people." }
         require(s.members.none { it.acc == acc }) { "${nameOf(acc)} is in it already." }
         chainThread.included(w, Rooms(w).add(s, keys, acc, pub))
-        val missed = invite(w, owner, room, listOf(acc to pub), "")
+        val missed = invite(w, owner, room, listOf(acc to pub), "", doc = s.kind == "doc")
         withMain { states.remove(roomKey(owner, room)); roomsDue = true }
         "${nameOf(acc)} added." + if (missed.isNotEmpty()) " They have no inbox: they see it once they add you as a contact." else ""
     }
 
     /** Remove [acc] from the room (admins): the room gets a new key for those who stay. What they
      *  read before stays read; their own posts stay in their table until their app deletes them. */
-    fun removeMember(owner: Long, room: Long, acc: Long) = act("Removing from the chat") { w ->
+    fun removeMember(owner: Long, room: Long, acc: Long) = act("Removing from the ${noun(owner, room)}") { w ->
         val (s, keys) = stateOf(w, owner, room, fresh = true)
-        require(s.isAdmin) { "Only the chat's admins can remove people." }
+        require(s.isAdmin) { "Only the ${noun(owner, room)}'s admins can remove people." }
         chainThread.included(w, Rooms(w).remove(s, keys, acc))
         withMain { states.remove(roomKey(owner, room)); roomsDue = true }
         "${nameOf(acc)} removed."
@@ -1406,7 +1411,7 @@ class AppViewModel(private val app: Application) {
 
     /** Make [acc] an admin, or a member again (the owner only). */
     fun setMemberRole(owner: Long, room: Long, acc: Long, admin: Boolean) = act("Changing the role") { w ->
-        require(owner == accId) { "Only the chat's owner can choose its admins." }
+        require(owner == accId) { "Only the ${noun(owner, room)}'s owner can choose its admins." }
         chainThread.included(w, Rooms(w).setRole(room, acc, if (admin) "admin" else "member"))
         withMain { states.remove(roomKey(owner, room)); roomsDue = true }
         if (admin) "${nameOf(acc)} is an admin: they can add and remove people." else "${nameOf(acc)} is a member."
@@ -1414,7 +1419,7 @@ class AppViewModel(private val app: Application) {
 
     fun renameRoom(owner: Long, room: Long, name: String) = act("Renaming") { w ->
         val (s, keys) = stateOf(w, owner, room, fresh = true)
-        require(s.isAdmin) { "Only the chat's admins can rename it." }
+        require(s.isAdmin) { "Only the ${noun(owner, room)}'s admins can rename it." }
         chainThread.included(w, Rooms(w).rename(s, keys, name.trim()))
         withMain {
             room(owner, room)?.let { r -> replaceRooms(rooms.map { if (it.key == r.key) it.copy(name = name.trim()) else it }) }
@@ -1433,8 +1438,8 @@ class AppViewModel(private val app: Application) {
 
     /** Delete the room (the owner). Each member's app deletes its own posts of it when it sees the
      *  room gone (docs/MESSAGING.md §3.5): the room has no right to their tables. */
-    fun deleteRoom(owner: Long, room: Long) = act("Deleting the chat") { w ->
-        require(owner == accId) { "Only the chat's owner can delete it." }
+    fun deleteRoom(owner: Long, room: Long) = act("Deleting the ${noun(owner, room)}") { w ->
+        require(owner == accId) { "Only the ${noun(owner, room)}'s owner can delete it." }
         chainThread.included(w, Rooms(w).delete(room))
         deleteOwnPosts(w, owner, room)
         withMain { goneHere(owner, room) }

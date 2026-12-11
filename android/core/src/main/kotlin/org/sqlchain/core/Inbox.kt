@@ -63,11 +63,12 @@ class Inbox(val wallet: Wallet) {
              wait: Boolean = false): JSONObject =
         wallet.exec(sendSql(toAcc, MessageV1.sealText(wallet.key, toPub, text, sentMs)), wait)
 
-    /** Tell account [toAcc] that it was added to room ([owner], [room]): an invitation request. */
+    /** Tell account [toAcc] that it was added to room ([owner], [room]), a document if [doc]: an
+     *  invitation request. */
     fun invite(toAcc: Long, toPub: ByteArray, owner: Long, room: Long, note: String = "",
-               sentMs: Long = System.currentTimeMillis(), wait: Boolean = false): JSONObject =
+               sentMs: Long = System.currentTimeMillis(), wait: Boolean = false, doc: Boolean = false): JSONObject =
         wallet.exec(sendSql(toAcc, MessageV1.seal(wallet.key, toPub, MessageV1.inviteContent(owner, room, note), sentMs,
-            MessageV1.KIND_INVITE)), wait)
+            if (doc) MessageV1.KIND_INVITE_DOC else MessageV1.KIND_INVITE)), wait)
 
     /** Messages with id > [afterId], decrypted and checked (docs/MESSAGING.md §2, "Receiving"). */
     fun fetch(afterId: Long, limit: Int = 100): List<Received> =

@@ -141,7 +141,7 @@ class Notifier(private val context: Context) {
 
     private fun requestText(r: Request): String = when {
         r.error != null -> "A request that could not be read"
-        r.isInvitation -> "Invites you to a chat" + if (r.text.isNotBlank()) ": ${r.text}" else ""
+        r.isInvitation -> "Invites you to a ${r.roomNoun}" + if (r.text.isNotBlank()) ": ${r.text}" else ""
         else -> r.text.ifBlank { "Wants to be your contact" }
     }
 
