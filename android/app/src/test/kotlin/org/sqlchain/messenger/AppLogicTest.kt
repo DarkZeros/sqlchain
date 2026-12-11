@@ -14,8 +14,8 @@ class AppLogicTest {
     private fun at(day: Int, hour: Int, minute: Int): Long =
         Calendar.getInstance().apply { clear(); set(2026, Calendar.DECEMBER, day, hour, minute) }.timeInMillis
 
-    private fun msg(id: Long, out: Boolean, time: Long) =
-        ChatMessage(id, 7, out, "message $id", time, if (out) MsgState.SENT else MsgState.RECEIVED)
+    private fun msg(id: Long, out: Boolean, time: Long, author: Long = if (out) 5 else 7) =
+        ChatMessage(id, 7, 1, author, out, "message $id", time, if (out) MsgState.SENT else MsgState.RECEIVED)
 
     /** The chat list is laid out from the bottom: item 0 must be the newest message. (Laid out
      *  top-down with the encryption note as an extra first item, the scroll to "the last message"
@@ -40,6 +40,20 @@ class AppLogicTest {
         assertEquals(listOf<ChatItem>(ChatItem.Note), chatItems(emptyList()))
     }
 
+    /** In a group, a run is one author's: the next author's first message gets a tail and their
+     *  name, even on the same side. */
+    @Test
+    fun inAGroupEachAuthorStartsARun() {
+        val a = msg(1, false, at(8, 10, 0), author = 8)
+        val b = msg(2, false, at(8, 10, 1), author = 9)
+        val b2 = msg(3, false, at(8, 10, 2), author = 9)
+        assertEquals(
+            listOf(ChatItem.Message(b2, first = false), ChatItem.Message(b, first = true), ChatItem.Message(a, first = true),
+                ChatItem.Day(a.timeMs), ChatItem.Note),
+            chatItems(listOf(a, b, b2)),
+        )
+    }
+
     /** Saved screen state is kept under these keys, and may leave the app's process: a Backup
      *  route's key must not carry its recovery words. */
     @Test
@@ -47,7 +61,8 @@ class AppLogicTest {
         val words = "remember always you liberty human group will win over abuse govern virus"
         val key = screenKey(Route.Backup(words, firstTime = true, faucet = true))
         assertTrue(words.split(" ").none { it in key }, key)
-        val routes = listOf(Route.Welcome, Route.Import, Route.Home, Route.Backup(words, false), Route.Chat(5), Route.Chat(6))
+        val routes = listOf(Route.Welcome, Route.Import, Route.Home, Route.Backup(words, false), Route.Network,
+            Route.Room(5, 1), Route.Room(6, 1), Route.Room(5, 2), Route.Doc(5, 1))
         assertEquals(routes.size, routes.map(::screenKey).toSet().size, "one key per screen")
     }
 

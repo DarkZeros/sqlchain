@@ -9,16 +9,20 @@ import org.sqlchain.core.sha256
 import org.sqlchain.core.toHex
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
- * Receiving: a downloaded message is kept on the phone before anything is deleted, and deleted
- * from the chain only after the chosen delay. (A message was lost: the app moved its cursor past
- * it, then waited minutes for the block of its delete before showing it, and was closed meanwhile.)
+ * The inbox brings requests to be a contact and invitations to rooms (docs/MESSAGING.md §1). A
+ * downloaded one is kept on the phone before anything is deleted, and deleted from the chain only
+ * after the chosen delay. (A message was lost: the app moved its cursor past it, then waited
+ * minutes for the block of its delete before showing it, and was closed meanwhile.)
  */
 class InboxLogicTest {
     private val hour = 3_600_000L
     private val day = 24 * hour
+    private val pub = "00".repeat(33)
 
     @Test
     fun deletedAfterTheChosenDelay() {
@@ -41,50 +45,62 @@ class InboxLogicTest {
         assertNull(deletionDue(rows, NEVER, 200), "never is never")
     }
 
-    private fun row(id: Long, text: String, sender: Long = 7) = Received(
-        id, sender, ByteArray(33), height = 18, sentAt = "2026-12-09 21:55:22+00",
-        message = Message(ByteArray(33), 1_796_853_322_357, MessageV1.KIND_TEXT, text.toByteArray()), problem = null,
+    private fun text(t: String) = Message(ByteArray(33), 1_796_853_322_357, MessageV1.KIND_TEXT, t.toByteArray())
+    private fun invite(owner: Long, room: Long, note: String) =
+        Message(ByteArray(33), 1_796_853_322_357, MessageV1.KIND_INVITE, MessageV1.inviteContent(owner, room, note))
+
+    private fun row(id: Long, m: Message?, sender: Long = 7, problem: String? = null) = Received(
+        id, sender, ByteArray(33), height = 18, sentAt = "2026-12-09 21:55:22+00", message = m, problem = problem,
     )
 
     @Test
-    fun aRepeatedDownloadAddsNothing() {
-        val first = mergeReceived(listOf(row(1, "hello! testing!")), emptyList(), 1000, 5)
-        assertEquals(listOf(ChatMessage(1000, 7, false, "hello! testing!", 1_796_853_322_357, MsgState.RECEIVED, 18, null, 1)), first)
-        // The app stopped after saving the message, before its cursor: rows 1 and 2 come again.
-        val again = mergeReceived(listOf(row(1, "hello! testing!"), row(2, "second")), first, 2000, 6)
-        assertEquals(listOf("hello! testing!", "second"), again.map { it.text })
-        assertEquals(listOf(1L, 2L), again.map { it.inboxId })
+    fun requestsAndInvitationsAreReadFromTheInbox() {
+        val got = mergeReceived(listOf(row(1, text("hello! add me")), row(2, invite(9, 77, "our trip"), sender = 9)), emptyList(), 1000, 5)
+        assertEquals(
+            listOf(
+                Request(1000, 7, pub, "hello! add me", 1_796_853_322_357, MsgState.RECEIVED, inboxId = 1),
+                Request(1001, 9, pub, "our trip", 1_796_853_322_357, MsgState.RECEIVED, owner = 9, room = 77, inboxId = 2),
+            ),
+            got,
+        )
+        assertFalse(got[0].isInvitation)
+        assertTrue(got[1].isInvitation)
+        // The app stopped after saving them, before its cursor: rows 1 and 2 come again.
+        val again = mergeReceived(listOf(row(1, text("hello! add me")), row(2, invite(9, 77, "")), row(3, text("third"))), got, 2000, 6)
+        assertEquals(listOf("hello! add me", "our trip", "third"), again.map { it.text })
+        assertEquals(listOf(1L, 2L, 3L), again.map { it.inboxId })
+    }
+
+    /** An invitation is only a pointer: one that does not parse, or a kind the app does not know,
+     *  is shown as unreadable, not acted on. */
+    @Test
+    fun malformedRequestsAreKeptAsUnreadable() {
+        assertEquals(RequestContent("note", 9, 77), requestContent(invite(9, 77, "note"), null))
+        val short = Message(ByteArray(33), 1, MessageV1.KIND_INVITE, ByteArray(15))
+        assertEquals("a malformed invitation", requestContent(short, null).error)
+        assertNull(requestContent(short, null).room, "no room to join")
+        assertEquals("a message of an unknown kind (9)", requestContent(Message(ByteArray(33), 1, 9, ByteArray(4)), null).error)
+        val bad = mergeReceived(listOf(Received(3, 9, null, 18, "2026-12-09 21:55:22+00", null, "cannot decrypt")), emptyList(), 1, 0).single()
+        assertEquals(MsgState.UNREADABLE, bad.state)
+        assertEquals(1_796_853_322_000, bad.timeMs)
+        assertEquals("cannot decrypt", bad.error)
+        // Written by another account than the one that sent it: not shown as theirs.
+        val forged = mergeReceived(listOf(row(4, invite(9, 77, "x"), problem = "written by another account")), emptyList(), 1, 0).single()
+        assertNull(forged.room)
+        assertEquals(MsgState.UNREADABLE, forged.state)
     }
 
     @Test
-    fun unreadableRowsAreKeptWithTheirTime() {
-        val bad = Received(3, 9, null, 18, "2026-12-09 21:55:22+00", null, "cannot decrypt")
-        val m = mergeReceived(listOf(bad), emptyList(), 1, 0).single()
-        assertEquals(MsgState.UNREADABLE, m.state)
-        assertEquals(1_796_853_322_000, m.timeMs)
-        assertEquals("cannot decrypt", m.error)
+    fun requestsAreSavedWithEverything() {
+        val r = Request(1, 7, pub, "hi", 5, MsgState.RECEIVED, 9, 77, answered = true, inboxId = 42, txHash = "aa", bodyHash = "bb")
+        assertEquals(r, Request.fromJson(JSONObject(r.toJson().toString())))
+        val plain = Request(2, 7, pub, "hi", 5, MsgState.UNREADABLE, error = "bad")
+        assertEquals(plain, Request.fromJson(JSONObject(plain.toJson().toString())))
     }
 
-    @Test
-    fun messagesKeepTheirInboxRow() {
-        val m = ChatMessage(1, 7, false, "hi", 5, MsgState.RECEIVED, 18, null, 42, "aa", "bb")
-        assertEquals(m, ChatMessage.fromJson(JSONObject(m.toJson().toString())))
-        val old = JSONObject(m.toJson().toString()).apply { remove("inbox_id"); remove("tx_hash"); remove("body_hash") }  // saved by 0.3.0
-        val read = ChatMessage.fromJson(old)
-        assertNull(read.inboxId)
-        assertNull(read.txHash)
-        assertNull(read.bodyHash)
-        val pooled = ChatMessage(2, 7, false, "hi", 5, MsgState.POOLED, txHash = "aa", bodyHash = "bb")
-        assertEquals(pooled, ChatMessage.fromJson(JSONObject(pooled.toJson().toString())))
-    }
+    // Requests read from the pool, before their block (docs/ANDROID.md §6).
 
-    // Messages read from the pool, before their block (docs/ANDROID.md §6). They arrived only with
-    // their block, which took minutes; now the app shows them at the next check.
-
-    private fun pooled(tx: String, sender: Long, text: String) = Pooled(
-        tx, sender, ByteArray(33), "body of $text".toByteArray(),
-        Message(ByteArray(33), 1_796_853_400_000, MessageV1.KIND_TEXT, text.toByteArray()),
-    )
+    private fun pooled(tx: String, sender: Long, m: Message) = Pooled(tx, sender, ByteArray(33), "body of $tx".toByteArray(), m)
 
     private fun inboxRow(id: Long, p: Pooled, sender: Long = p.senderAcc, ok: Boolean = true) = Received(
         id, sender, ByteArray(33), height = 20, sentAt = "2026-12-09 21:55:22+00", message = p.message,
@@ -92,29 +108,22 @@ class InboxLogicTest {
     )
 
     @Test
-    fun aMessageFromThePoolIsShownAtOnceAndItsBlockCompletesIt() {
-        val p = pooled("aa", 7, "before the block")
+    fun aRequestFromThePoolIsShownAtOnceAndItsBlockCompletesIt() {
+        val p = pooled("aa", 7, invite(7, 5, "join"))
         val shown = mergePooled(listOf(p), emptyList(), 100) { true }
-        assertEquals(listOf(ChatMessage(100, 7, false, "before the block", 1_796_853_400_000, MsgState.POOLED,
-            txHash = "aa", bodyHash = p.bodyHash)), shown)
+        assertEquals(listOf(Request(100, 7, pub, "join", 1_796_853_322_357, MsgState.POOLED, 7, 5, txHash = "aa", bodyHash = p.bodyHash)), shown)
         assertEquals(shown, mergePooled(listOf(p), shown, 200) { true }, "listed again: nothing new")
-
-        // The block brings its inbox row: the same message, now with its row and block, in its place.
         val done = mergeReceived(listOf(inboxRow(5, p)), shown, 300, 0)
-        assertEquals(listOf(shown.single().copy(state = MsgState.RECEIVED, height = 20, inboxId = 5)), done)
+        assertEquals(listOf(shown.single().copy(state = MsgState.RECEIVED, inboxId = 5)), done)
         assertEquals(done, mergePooled(listOf(p), done, 400) { true }, "still listed for a moment: nothing new")
-
-        // Another account's copy of the body is another message, and not a readable one.
+        // Another account's copy of the body is another request, and not a readable one.
         val copy = mergeReceived(listOf(inboxRow(6, p, sender = 9, ok = false)), done, 500, 0)
         assertEquals(listOf(MsgState.RECEIVED, MsgState.UNREADABLE), copy.map { it.state })
-        assertEquals(listOf(7L, 9L), copy.map { it.peerAcc })
-        // A message the phone got from its block first is not shown again from the pool.
-        val fromBlock = mergeReceived(listOf(inboxRow(1, pooled("bb", 8, "fast block"))), emptyList(), 1, 0)
-        assertEquals(fromBlock, mergePooled(listOf(pooled("bb", 8, "fast block")), fromBlock, 2) { true })
+        assertEquals(listOf(7L, 9L), copy.map { it.sender })
     }
 
     @Test
-    fun poolMessagesTheInboxWouldRefuseAreNotShown() {
+    fun poolRequestsTheInboxWouldRefuseAreNotShown() {
         val contacts = listOf(
             Contact(7, "02".repeat(33), "Blocked", allowed = false),
             Contact(8, "02".repeat(33), "Allowed", allowed = true),
@@ -122,24 +131,21 @@ class InboxLogicTest {
         )
         assertEquals(listOf(false, true, true, true), listOf(7L, 8L, 9L, 10L).map { inboxAccepts(it, contacts, open = true) })
         assertEquals(listOf(false, true, false, false), listOf(7L, 8L, 9L, 10L).map { inboxAccepts(it, contacts, open = false) })
-        val all = listOf(7L, 8L, 9L).map { pooled("tx$it", it, "from $it") }
-        assertEquals(listOf(8L), mergePooled(all, emptyList(), 1) { inboxAccepts(it.senderAcc, contacts, false) }.map { it.peerAcc })
+        val all = listOf(7L, 8L, 9L).map { pooled("tx$it", it, text("from $it")) }
+        assertEquals(listOf(8L), mergePooled(all, emptyList(), 1) { inboxAccepts(it.senderAcc, contacts, false) }.map { it.sender })
     }
 
     @Test
-    fun poolMessagesThatNeverReachTheInboxGoAway() {
-        val ms = mergePooled(listOf(pooled("aa", 7, "a"), pooled("bb", 7, "b"), pooled("cc", 7, "c")), emptyList(), 1) { true } +
-            ChatMessage(9, 7, true, "mine", 1, MsgState.POOLED, txHash = "dd")
-        val delivered = settlePooled(ms, "aa", JSONObject().put("status", "ok").put("height", 21))
-        assertEquals(MsgState.RECEIVED to 21L, delivered.first { it.txHash == "aa" }.let { it.state to it.height })
+    fun poolRequestsThatNeverReachTheInboxGoAway() {
+        val rs = mergePooled(listOf(pooled("aa", 7, text("a")), pooled("bb", 7, text("b")), pooled("cc", 7, text("c"))), emptyList(), 1) { true }
+        val delivered = settlePooled(rs, "aa", JSONObject().put("status", "ok").put("height", 21))
+        assertEquals(MsgState.RECEIVED, delivered.first { it.txHash == "aa" }.state)
         val refused = settlePooled(delivered, "bb", JSONObject().put("status", "error").put("height", 21))
         val dropped = settlePooled(refused, "cc", null)
-        assertEquals(listOf("a", "mine"), dropped.map { it.text })
-        assertEquals(dropped, settlePooled(dropped, "dd", null), "a sent message is not the receiver's to settle")
+        assertEquals(listOf("a"), dropped.map { it.text })
         assertEquals(dropped, settlePooled(dropped, "zz", null))
-        // Its inbox row still comes, and gives it the id to delete it by.
-        val row = mergeReceived(listOf(inboxRow(3, pooled("aa", 7, "a"))), dropped, 50, 0)
-        assertEquals(listOf(3L, null), row.map { it.inboxId })
+        val row = mergeReceived(listOf(inboxRow(3, pooled("aa", 7, text("a")))), dropped, 50, 0)
+        assertEquals(listOf(3L), row.map { it.inboxId }, "its inbox row gives it the id to delete it by")
     }
 
     @Test

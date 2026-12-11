@@ -27,7 +27,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import org.sqlchain.messenger.ui.BackupScreen
-import org.sqlchain.messenger.ui.ChatScreen
+import org.sqlchain.messenger.ui.DocScreen
+import org.sqlchain.messenger.ui.NetworkScreen
+import org.sqlchain.messenger.ui.RoomScreen
 import org.sqlchain.messenger.ui.HomeScreen
 import org.sqlchain.messenger.ui.ImportScreen
 import org.sqlchain.messenger.ui.SqlchainTheme
@@ -82,7 +84,9 @@ class MainActivity : ComponentActivity() {
                             Route.Import -> ImportScreen(vm)
                             is Route.Backup -> BackupScreen(vm, r.mnemonic, r.firstTime, r.faucet)
                             Route.Home -> HomeScreen(vm, snackbar)
-                            is Route.Chat -> ChatScreen(vm, r.peerAcc, snackbar)
+                            is Route.Room -> RoomScreen(vm, r.owner, r.room, snackbar)
+                            is Route.Doc -> DocScreen(vm, r.owner, r.room, snackbar)
+                            Route.Network -> NetworkScreen(vm, snackbar)
                         }
                     }
                 }
@@ -95,20 +99,32 @@ class MainActivity : ComponentActivity() {
         openFrom(intent)
     }
 
-    /** A notification's conversation ([openChat]); once: not again when the screen is recreated. */
+    /** A notification's room ([openRoom]) or requests ([openRequests]); once: not again when the
+     *  screen is recreated. */
     private fun openFrom(intent: Intent?) {
-        val peer = intent?.getLongExtra(EXTRA_PEER, 0) ?: 0
-        if (peer > 0) vm.openChat(peer)
-        intent?.removeExtra(EXTRA_PEER)
+        val owner = intent?.getLongExtra(EXTRA_OWNER, 0) ?: 0
+        val room = intent?.getLongExtra(EXTRA_ROOM, 0) ?: 0
+        if (owner > 0 && room != 0L) vm.openRoom(owner, room)
+        if (intent?.getBooleanExtra(EXTRA_REQUESTS, false) == true) vm.openRequests()
+        intent?.removeExtra(EXTRA_OWNER)
+        intent?.removeExtra(EXTRA_ROOM)
+        intent?.removeExtra(EXTRA_REQUESTS)
     }
 
     companion object {
-        private const val EXTRA_PEER = "org.sqlchain.messenger.PEER"
+        private const val EXTRA_OWNER = "org.sqlchain.messenger.OWNER"
+        private const val EXTRA_ROOM = "org.sqlchain.messenger.ROOM"
+        private const val EXTRA_REQUESTS = "org.sqlchain.messenger.REQUESTS"
 
-        /** Open the app on the conversation with account [peer] (from its notification). */
-        fun openChat(context: Context, peer: Long): Intent = Intent(context, MainActivity::class.java)
-            .putExtra(EXTRA_PEER, peer)
+        private fun open(context: Context): Intent = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+
+        /** Open the app on room ([owner], [room]) (from its notification). */
+        fun openRoom(context: Context, owner: Long, room: Long): Intent =
+            open(context).putExtra(EXTRA_OWNER, owner).putExtra(EXTRA_ROOM, room)
+
+        /** Open the app on its requests (from their notification). */
+        fun openRequests(context: Context): Intent = open(context).putExtra(EXTRA_REQUESTS, true)
     }
 }
 
@@ -116,7 +132,9 @@ class MainActivity : ComponentActivity() {
  *  recovery words, and saved state may be written out of the app's process. */
 internal fun screenKey(r: Route): String = when (r) {
     is Route.Backup -> "backup"
-    is Route.Chat -> "chat-${r.peerAcc}"
+    is Route.Room -> "room-${r.key}"
+    is Route.Doc -> "doc-${r.key}"
+    Route.Network -> "network"
     Route.Welcome -> "welcome"
     Route.Import -> "import"
     Route.Home -> "home"

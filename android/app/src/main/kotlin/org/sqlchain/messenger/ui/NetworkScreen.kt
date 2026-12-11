@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
@@ -50,6 +51,29 @@ import org.sqlchain.core.NodeInfo
 import org.sqlchain.messenger.AppViewModel
 import org.sqlchain.messenger.checkIntervalLabel
 
+/** The network screen, opened from the connection line or icon at the top of the home screen. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NetworkScreen(vm: AppViewModel, snackbar: androidx.compose.material3.SnackbarHostState) {
+    val chat = LocalChatColors.current
+    androidx.compose.material3.Scaffold(
+        topBar = {
+            androidx.compose.material3.TopAppBar(
+                title = { Text("Network") },
+                navigationIcon = {
+                    androidx.compose.material3.IconButton(onClick = { vm.back() }) {
+                        Icon(androidx.compose.material.icons.Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                    }
+                },
+                colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
+                    containerColor = chat.bar, titleContentColor = chat.onBar, navigationIconContentColor = chat.onBar,
+                ),
+            )
+        },
+        snackbarHost = { androidx.compose.material3.SnackbarHost(snackbar) },
+    ) { pad -> Column(Modifier.padding(pad)) { NetworkTab(vm) } }
+}
+
 /**
  * Which network the app is on (main, test, or a node at an address the person enters), the node
  * it uses, and the other nodes of the network it found, with how fast they answer.
@@ -57,7 +81,7 @@ import org.sqlchain.messenger.checkIntervalLabel
 @Composable
 fun NetworkTab(vm: AppViewModel) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        SectionTitle("Network")
+        SectionTitle("Which network")
         NetworkPicker(vm, Modifier.padding(horizontal = 16.dp))
         SectionTitle("Connection")
         ConnectionCard(vm)

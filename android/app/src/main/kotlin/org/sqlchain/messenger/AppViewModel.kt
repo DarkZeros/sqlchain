@@ -23,21 +23,31 @@ import org.sqlchain.core.ApiException
 import org.sqlchain.core.Bip39
 import org.sqlchain.core.EventStream
 import org.sqlchain.core.Inbox
-import org.sqlchain.core.InboxInfo
 import org.sqlchain.core.Key
+import org.sqlchain.core.Kit
 import org.sqlchain.core.MessageV1
 import org.sqlchain.core.Network
 import org.sqlchain.core.NodeFinder
 import org.sqlchain.core.NodeInfo
 import org.sqlchain.core.Pooled
+import org.sqlchain.core.PooledPost
 import org.sqlchain.core.Received
+import org.sqlchain.core.RoomCrypto
+import org.sqlchain.core.RoomEntry
+import org.sqlchain.core.RoomRef
+import org.sqlchain.core.RoomSql
+import org.sqlchain.core.RoomState
+import org.sqlchain.core.Rooms
 import org.sqlchain.core.Secp256k1
+import org.sqlchain.core.Shared
+import org.sqlchain.core.Sharing
 import org.sqlchain.core.TxFailed
 import org.sqlchain.core.Vault
 import org.sqlchain.core.Wallet
+import org.sqlchain.core.bytes
 import org.sqlchain.core.hexToBytes
 import org.sqlchain.core.isHex
-import org.sqlchain.core.probeNode
+import org.sqlchain.core.readOnly
 import org.sqlchain.core.rows
 import org.sqlchain.core.seedUrl
 import org.sqlchain.core.toHex
@@ -50,17 +60,30 @@ sealed interface Route {
     data class Backup(val mnemonic: String, val firstTime: Boolean, val faucet: Boolean = false) : Route
     data object Import : Route
     data object Home : Route
-    data class Chat(val peerAcc: Long) : Route
+    /** A chat: room ([owner], [room]). */
+    data class Room(val owner: Long, val room: Long) : Route {
+        val key: String get() = roomKey(owner, room)
+    }
+    /** A shared document: a room of kind doc. */
+    data class Doc(val owner: Long, val room: Long) : Route {
+        val key: String get() = roomKey(owner, room)
+    }
+    /** The network and its nodes: opened from the connection icon at the top. */
+    data object Network : Route
 }
 
-/** What a conversation list row shows. */
-data class Conversation(val peerAcc: Long, val title: String, val last: ChatMessage, val unread: Int)
+/** Something a contact shares with this account: one of [owner]'s items. */
+data class SharedItem(val owner: Long, val item: Sharing.Item)
 
 /**
  * The app's state and everything it does with the chain. Chain calls run one at a time on
  * [chainThread], so nonces are used in order; the UI reads the Compose state below. One per
  * process ([MessengerApp]), for the screen and the background service alike: it syncs while
  * either wants it ([screenShown], [setBackground]).
+ *
+ * Messaging v1.1 (docs/MESSAGING.md): chats are rooms (RoomSync.kt), the inbox brings requests
+ * and invitations (InboxSync.kt), the profile has three levels, and notes and documents are
+ * shared from the account's own tables. Each table is created when the user asks ([installKit]).
  */
 class AppViewModel(private val app: Application) {
     /** Its coroutines: on the main thread, for as long as the process lives. */
@@ -84,19 +107,30 @@ class AppViewModel(private val app: Application) {
     var latencyMs: Long? by mutableStateOf(null); private set
     var status: JSONObject? by mutableStateOf(null); private set
     var account: JSONObject? by mutableStateOf(null); private set
-    /** null: not known yet; false: this account has no inbox. */
-    var hasInbox: Boolean? by mutableStateOf(null); private set
+    /** The kits (tables) this account has; null: not known yet. */
+    var kits: Set<Kit>? by mutableStateOf(null); private set
     var inboxOpen: Boolean by mutableStateOf(true); private set
     var contacts: List<Contact> by mutableStateOf(store.loadContacts()); private set
+    /** The private level of the profile: a name and notes, only in the vault. */
     var profile: Profile by mutableStateOf(store.profile); private set
+    /** The public and contacts levels of the profile, in the profile kit. */
+    var sharedProfile: SharedProfile by mutableStateOf(store.sharedProfile); private set
     /** Whether the contacts and profile were read from the chain since the app started (VaultSync.kt). */
     var vaultLoaded: Boolean by mutableStateOf(false); private set
     var vaultSyncing: Boolean by mutableStateOf(false); private set
     /** Why the last read or write of the contacts on the chain failed. */
     var vaultError: String? by mutableStateOf(null); private set
     private var vaultRemoved: Set<String> by mutableStateOf(store.vaultRemoved)
+    var rooms: List<RoomInfo> by mutableStateOf(store.loadRooms()); private set
     var messages: List<ChatMessage> by mutableStateOf(store.loadMessages()); private set
-    var lastRead: Map<Long, Long> by mutableStateOf(store.lastRead); private set
+    var requests: List<Request> by mutableStateOf(store.loadRequests()); private set
+    var lastRead: Map<String, Long> by mutableStateOf(store.lastRead); private set
+    /** This account's notes, documents and links. */
+    var items: List<MyItem> by mutableStateOf(store.loadItems()); private set
+    /** What contacts share with this account: their items, and their profiles as it may read them. */
+    var sharedWithMe: List<SharedItem> by mutableStateOf(emptyList()); private set
+    var profiles: Map<Long, JSONObject> by mutableStateOf(emptyMap()); private set
+    var dataLoading: Boolean by mutableStateOf(false); private set
     /** How often to check the node (InboxSync.kt), and when it last answered. */
     var checkEveryMs: Long by mutableStateOf(store.checkEveryMs); private set
     var lastOkMs: Long? by mutableStateOf(null); private set
@@ -105,7 +139,7 @@ class AppViewModel(private val app: Application) {
     var live: Boolean by mutableStateOf(false); private set
     /** How often the app asks its node now. */
     val syncEveryMs: Long get() = syncEveryMs(checkEveryMs, live, onScreen)
-    /** How long downloaded messages stay on the chain (InboxSync.kt). */
+    /** How long downloaded requests stay on the chain (InboxSync.kt). */
     var deleteAfterMs: Long by mutableStateOf(store.deleteAfterMs); private set
     var connectionError: String? by mutableStateOf(null); private set
     var busy: String? by mutableStateOf(null); private set
@@ -114,7 +148,7 @@ class AppViewModel(private val app: Application) {
     /** Whether the app is on screen (MainActivity started). Off screen it syncs only while the
      *  background service runs (MessageService), and notifies of new messages. */
     var onScreen: Boolean by mutableStateOf(false); private set
-    /** Notifications of new messages: on in the app (Account → Inbox), and allowed by Android. */
+    /** Notifications of new messages: on in the app (Account), and allowed by Android. */
     var notificationsOn: Boolean by mutableStateOf(store.notifications); private set
     var notificationsAllowed: Boolean by mutableStateOf(notifier.allowed()); private set
     /** Whether the background service should run ([backgroundWanted]). */
@@ -138,11 +172,24 @@ class AppViewModel(private val app: Application) {
     private var lastVaultSync = 0L
     private var vaultJob: Job? = null
     private var deleteJob: Job? = null
+    private var cleanUpJob: Job? = null
+    private var dataJob: Job? = null
     /** A fetch is wanted (hint, refresh, timer) but not done yet. */
     private var pendingFetch = false
     /** The node must have this block before reading the inbox from it: a follower's state is up
      *  to a block behind, and the inbox it reads may not exist there yet (docs/ANDROID.md §6). */
     private var readAfterHeight = 0L
+
+    // Rooms, in memory: their states and keys (read again after a restart), when they were last
+    // listed, the owners without the rooms kit, and what an event said changed.
+    private val states = java.util.concurrent.ConcurrentHashMap<String, Pair<RoomState, Map<Int, ByteArray>>>()
+    private var lastRoomsCheck = 0L
+    private var lastWithoutReset = 0L
+    private val ownersWithout: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    @Volatile private var roomsDue = true
+    @Volatile private var poolDue = true
+    /** Rooms whose new key an admin's app has made ("key@epoch"): once each. */
+    private val rekeyed: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     init {
         runCatching { secrets.load() }.getOrNull()?.let { (m, i) ->
@@ -158,6 +205,9 @@ class AppViewModel(private val app: Application) {
     /** Whether a node of this network runs a faucet (as far as the app knows). */
     val faucetAvailable: Boolean get() = status?.has("faucet") == true || nodes.any { it.faucet }
     val accId: Long? get() = account?.optLong("id")?.takeIf { account?.has("id") == true }
+    /** null: not known yet; false: this account has no inbox. */
+    val hasInbox: Boolean? get() = kits?.contains(Kit.INBOX)
+    fun has(kit: Kit): Boolean = kits?.contains(kit) == true
     /** Credits a new transaction can use: spendable (credits less the rent due) less what the
      *  account's transactions waiting for a block will pay. Older nodes give only spendable. */
     val available: Long? get() = account?.let { it.optLong("available", it.optLong("spendable")) }
@@ -202,6 +252,8 @@ class AppViewModel(private val app: Application) {
         searchJob?.cancel()
         vaultJob?.cancel()
         deleteJob?.cancel()
+        cleanUpJob?.cancel()
+        dataJob?.cancel()
         secrets.clear()
         store.clear()
         key = null
@@ -215,17 +267,28 @@ class AppViewModel(private val app: Application) {
         checkEveryMs = store.checkEveryMs
         deleteAfterMs = store.deleteAfterMs
         notificationsOn = store.notifications
-        contacts = emptyList()
-        profile = Profile()
-        vaultRemoved = emptySet()
-        messages = emptyList()
-        lastRead = emptyMap()
         networkId = store.networkId
         customAddress = store.customAddress
         nodeUrl = ""
         nodes = emptyList()
+        loadSpace()
         resetChainState()
         route = Route.Welcome
+    }
+
+    /** This network's data, as this phone keeps it. */
+    private fun loadSpace() {
+        contacts = store.loadContacts()
+        profile = store.profile
+        sharedProfile = store.sharedProfile
+        vaultRemoved = store.vaultRemoved
+        rooms = store.loadRooms()
+        messages = store.loadMessages()
+        requests = store.loadRequests()
+        items = store.loadItems()
+        lastRead = store.lastRead
+        sharedWithMe = emptyList()
+        profiles = emptyMap()
     }
 
     private fun resetChainState() {
@@ -235,7 +298,7 @@ class AppViewModel(private val app: Application) {
         readAfterHeight = 0
         status = null
         account = null
-        hasInbox = null
+        kits = null
         latencyMs = null
         vaultLoaded = false
         vaultError = null
@@ -244,47 +307,82 @@ class AppViewModel(private val app: Application) {
         store.nextLogSeq = -1
         store.downloaded = emptyList()
         lastOkMs = null
+        forgetRoomState()
+    }
+
+    private fun forgetRoomState() {
+        states.clear()
+        ownersWithout.clear()
+        rekeyed.clear()
+        lastRoomsCheck = 0
+        roomsDue = true
+        poolDue = true
     }
 
     // navigation -------------------------------------------------------------------------------
 
     fun open(route: Route) {
         this.route = route
-        if (route is Route.Chat) markRead(route.peerAcc)
+        when (route) {
+            is Route.Room -> { markRead(route.key); openedRoom(route.owner, route.room) }
+            is Route.Doc -> { markRead(route.key); openedRoom(route.owner, route.room) }
+            else -> {}
+        }
     }
 
     fun back(): Boolean = when (route) {
-        is Route.Chat -> { route = Route.Home; true }
+        is Route.Room, is Route.Doc, Route.Network -> { route = Route.Home; true }
         is Route.Import -> { route = Route.Welcome; true }
         is Route.Backup -> { route = if (key == null) Route.Welcome else Route.Home; true }
         else -> false
     }
 
-    private fun markRead(peer: Long) {
-        notifier.cancel(peer)
-        val last = messages.filter { it.peerAcc == peer }.maxOfOrNull { it.localId } ?: return
-        lastRead = lastRead + (peer to last)
+    private fun markRead(key: String) {
+        notifier.cancel(key)
+        val last = messages.filter { it.roomKey == key }.maxOfOrNull { it.localId } ?: return
+        if ((lastRead[key] ?: 0) >= last) return
+        lastRead = lastRead + (key to last)
         store.lastRead = lastRead
     }
 
-    /** The conversation with [peer], from its notification. */
-    fun openChat(peer: Long) {
-        if (key != null) open(Route.Chat(peer))
+    /** A room, from its notification. */
+    fun openRoom(owner: Long, room: Long) {
+        if (key == null) return
+        val r = rooms.firstOrNull { it.owner == owner && it.room == room }
+        open(if (r?.kind == "doc") Route.Doc(owner, room) else Route.Room(owner, room))
     }
 
-    fun conversations(): List<Conversation> = messages.groupBy { it.peerAcc }.map { (peer, ms) ->
-        val read = lastRead[peer] ?: 0
-        Conversation(peer, titleOf(peer), ms.maxBy { it.localId }, ms.count { !it.outgoing && it.localId > read })
-    }.sortedByDescending { it.last.localId }
+    /** The requests, from their notification: the chat list shows them. */
+    fun openRequests() {
+        if (key != null) route = Route.Home
+        notifier.cancelRequests()
+    }
 
-    fun titleOf(peer: Long): String = contacts.firstOrNull { it.accId == peer }?.name ?: "Account #$peer"
+    fun room(owner: Long, room: Long): RoomInfo? = rooms.firstOrNull { it.owner == owner && it.room == room }
 
-    fun messagesWith(peer: Long): List<ChatMessage> = messages.filter { it.peerAcc == peer }.sortedBy { it.localId }
+    /** What the app calls account [acc]: its contact name, else the name its profile shows this
+     *  account, else its number. */
+    fun nameOf(acc: Long): String {
+        if (acc == accId) return "You"
+        return contacts.firstOrNull { it.accId == acc }?.name
+            ?: profiles[acc]?.optString("name")?.takeIf { it.isNotBlank() }
+            ?: "Account #$acc"
+    }
+
+    fun titleOf(r: RoomInfo): String = roomTitle(r, accId) { nameOf(it) }
+
+    fun chats(): List<ChatRow> = chatRows(rooms, messages, lastRead, ::titleOf)
+    fun docs(): List<ChatRow> = chatRows(rooms, messages, lastRead, ::titleOf, kinds = setOf("doc"))
+
+    fun messagesIn(key: String): List<ChatMessage> = messages.filter { it.roomKey == key }.sortedBy { it.localId }
+
+    /** Requests not answered yet, newest first. */
+    fun pendingRequests(): List<Request> = requests.filter { !it.answered }.sortedByDescending { it.timeMs }
 
     // node -------------------------------------------------------------------------------------
 
     /** Use the main or test network, or a node at [address] ("custom"). Each has its own
-     *  contacts and messages; the key is the same. */
+     *  contacts, rooms and messages; the key is the same. */
     fun selectNetwork(id: String, address: String? = null) {
         val addr = address?.trim()?.takeIf { it.isNotEmpty() } ?: customAddress
         if (id == networkId && (id != "custom" || addr == customAddress)) {
@@ -295,22 +393,19 @@ class AppViewModel(private val app: Application) {
         if (id == "custom") store.customAddress = addr
         networkId = id
         customAddress = store.customAddress
-        // Another space: its own contacts, messages and cursors (not reset: they are this network's).
+        // Another space: its own data and cursors (not reset: they are this network's).
         wallet = null
         pendingFetch = false
         readAfterHeight = 0
         status = null
         account = null
-        hasInbox = null
+        kits = null
         latencyMs = null
-        contacts = store.loadContacts()
-        profile = store.profile
-        vaultRemoved = store.vaultRemoved
         vaultLoaded = false
         vaultError = null
         lastVaultSync = 0
-        messages = store.loadMessages()
-        lastRead = store.lastRead
+        loadSpace()
+        forgetRoomState()
         nodes = store.nodes
         nodeUrl = store.nodeUrl ?: ""
         findNodes(switchTo = true, restart = true)
@@ -334,7 +429,7 @@ class AppViewModel(private val app: Application) {
                     null -> listOf(seedUrl(customAddress, Network.MAIN.port))
                     else -> net.seedUrls()
                 } + listOfNotNull(nodeUrl.takeIf { it.isNotEmpty() }) + nodes.map { it.url }
-                val found = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val found = withContext(Dispatchers.IO) {
                     NodeFinder().find(start.distinct(), net, store.chainId)
                 }
                 if (found.isNotEmpty()) {
@@ -397,7 +492,11 @@ class AppViewModel(private val app: Application) {
         if (on == onScreen) return
         onScreen = on
         if (on) {
-            (route as? Route.Chat)?.let { markRead(it.peerAcc) }
+            when (val r = route) {
+                is Route.Room -> markRead(r.key)
+                is Route.Doc -> markRead(r.key)
+                else -> {}
+            }
             notificationsAllowed = notifier.allowed()       // perhaps changed in Android's settings
             updateBackground()
             if (syncJob?.isActive == true) searchIfDue()    // kept on by the background service
@@ -428,9 +527,10 @@ class AppViewModel(private val app: Application) {
         updateBackground()
     }
 
-    /** Ask Android for its permission to notify? Once, when the inbox exists (Android 13 on). */
+    /** Ask Android for its permission to notify? Once, when the account can receive something:
+     *  it has an inbox or is in a room (Android 13 on). */
     val askForNotifications: Boolean
-        get() = Build.VERSION.SDK_INT >= 33 && key != null && hasInbox == true && notificationsOn &&
+        get() = Build.VERSION.SDK_INT >= 33 && key != null && (hasInbox == true || rooms.isNotEmpty()) && notificationsOn &&
             !notificationsAllowed && !store.askedNotifications
 
     /** The permission request is shown ([askForNotifications]): not again. */
@@ -471,12 +571,22 @@ class AppViewModel(private val app: Application) {
         live = false
     }
 
+    /** What the event stream follows now: requests to the inbox and posts to the rooms coming
+     *  into the pool, and changes to the room tables of the owners the app asks (RoomSync.kt). */
+    private fun followed(id: Long): Pair<List<String>, List<String>> {
+        val contains = eventContains(id, hasInbox == true, rooms) { k -> messages.filter { it.roomKey == k }.maxOfOrNull { it.timeMs } ?: 0 }
+        val tables = eventTables(ownersToCheck(id, has(Kit.ROOMS), contacts, rooms, requests, emptySet()))
+        return contains to tables
+    }
+
     /**
      * While the app syncs, a connection to the node that tells it what changes as it happens
-     * (GET /events): a message to this account coming into the pool, a new block. Each one wakes
+     * (GET /events): a request to this account or a post to one of its rooms coming into the pool
+     * ("pool"), an owner's room tables written by a block ("rows"), a new block. Each one wakes
      * the sync loop, which reads what changed as usual. Opened again after a pause when lost
-     * ([listenRetryMs]), and at once for another node, account or ping ([listenPingS]: the app
-     * came on screen or left it). Without it the app asks every [checkEveryMs].
+     * ([listenRetryMs]), and at once for another node, account, ping ([listenPingS]: the app came
+     * on screen or left it) or set of places to follow (a new room or contact). Without it the
+     * app asks every [checkEveryMs].
      */
     private suspend fun listen() {
         var failures = 0
@@ -493,18 +603,31 @@ class AppViewModel(private val app: Application) {
                 lastUrl = url
             }
             val ping = listenPingS(onScreen)
+            val follows = onMain { followed(id) }
             var stream: EventStream? = null
+            var refollow = false
             val pause = try {
-                stream = Api(url).events(kind = "exec", contains = listOf(Inbox.sendCall(id)), pingS = ping)
+                stream = Api(url).events(kind = "exec", contains = follows.first, pingS = ping, tables = follows.second)
                 // Set before the check: stopSync() either closes it or has cancelled this already.
                 eventStream.set(stream)
                 while (currentCoroutineContext().isActive && url == nodeUrl && id == accId && ping == listenPingS(onScreen)) {
                     val e = stream.next() ?: break
-                    if (e.event == "hello") {
-                        failures = 0
-                        withMain { live = true }
+                    when (e.event) {
+                        "hello" -> {
+                            failures = 0
+                            roomsDue = true
+                            poolDue = true
+                            withMain { live = true }
+                        }
+                        "pool" -> poolDue = true
+                        "rows" -> roomsDue = true
                     }
                     wake.trySend(Unit)
+                    // Follow a new room or contact: listen again with them.
+                    if (onMain { followed(id) } != follows) {
+                        refollow = true
+                        break
+                    }
                 }
                 1_000L
             } catch (e: CancellationException) {
@@ -515,18 +638,23 @@ class AppViewModel(private val app: Application) {
                 stream?.close()
                 eventStream.compareAndSet(stream, null)        // not a newer listener's
             }
-            if (ping != listenPingS(onScreen)) continue        // closed for the other ping: still live
+            if (refollow || ping != listenPingS(onScreen)) continue    // listening again at once: still live
             withMain { live = false }
             delay(pause)
         }
     }
 
     fun refresh(fetch: Boolean = true) {
+        if (fetch) {
+            roomsDue = true
+            poolDue = true
+        }
         scope.launch { refreshNow(fetch) }
     }
 
-    /** Status and balance; the inbox if the log hints at new messages, if [fetch], or every few
-     *  minutes; the contacts on the chain once, on [fetch], and while changes wait to be stored. */
+    /** Status and balance; the inbox if the log hints at new requests, if [fetch], or every few
+     *  minutes; the rooms when an event or [fetch] says so, or every few minutes; the contacts on
+     *  the chain once, on [fetch], and while changes wait to be stored. */
     private suspend fun refreshNow(fetch: Boolean) {
         if (key == null || nodeUrl.isEmpty()) return
         refreshChain(fetch)
@@ -542,7 +670,14 @@ class AppViewModel(private val app: Application) {
                 deleteJob = scope.launch { deleteDownloaded(upTo) }
             }
         }
+        // Once a day, the writer's own clean-up: its posts of rooms it is no longer in.
+        if (has(Kit.POSTS) && System.currentTimeMillis() - store.lastCleanUpMs > CLEAN_UP_EVERY_MS) cleanUpPosts()
     }
+
+    /** What one sync read of the rooms: their list, and for those read, state, keys, name and
+     *  history. */
+    private class RoomRead(val ref: RoomRef, val state: RoomState?, val keys: Map<Int, ByteArray>, val name: String?,
+                           val entries: List<RoomEntry>, val gone: Boolean, val rekey: Boolean = false)
 
     private suspend fun refreshChain(fetch: Boolean) {
         try {
@@ -558,20 +693,23 @@ class AppViewModel(private val app: Application) {
                 if (chain == null) store.chainId = st.optString("chain_id")
                 val acc = w.account()
                 val id = acc?.getLong("id")
-                var known = hasInbox
+                var ks = kits
                 var open = inboxOpen
-                // A paid query when not on free reads: once, and again only on a manual refresh.
-                if (id != null && (known == null || (known == false && fetch))) {
-                    val info: InboxInfo? = Inbox(w).info(id)
-                    known = info != null
-                    open = info?.open ?: true
+                // Which tables the account has: a free read (a paid query when the node has no
+                // free reads), once, and again on a manual refresh.
+                if (id != null && (ks == null || fetch)) {
+                    ks = Kit.installed(w, id)
+                    if (Kit.INBOX in ks && (kits?.contains(Kit.INBOX) != true || fetch)) open = Inbox(w).info(id)?.open ?: true
                 }
+                val now = System.currentTimeMillis()
+
+                // inbox: requests and invitations ------------------------------------------------
                 var got = emptyList<Received>()
                 var pooled: List<Pooled>? = null
                 val settled = mutableMapOf<String, JSONObject?>()
-                if (id != null && known == true) {
+                if (id != null && ks?.contains(Kit.INBOX) == true) {
                     val inbox = Inbox(w)
-                    var due = fetch || timedFetchDue(onScreen, System.currentTimeMillis() - lastFullFetch)
+                    var due = fetch || timedFetchDue(onScreen, now - lastFullFetch)
                     if (store.nextLogSeq < 0) {
                         store.nextLogSeq = st.getLong("last_seq") + 1
                         due = true
@@ -584,48 +722,86 @@ class AppViewModel(private val app: Application) {
                     val caughtUp = st.optLong("height", -1) >= readAfterHeight
                     if (pendingFetch && caughtUp) {
                         got = inbox.fetch(store.lastInboxId)
-                        lastFullFetch = System.currentTimeMillis()
+                        lastFullFetch = now
                         pendingFetch = false
-                        // Remember the senders' keys, so a reply needs no lookup.
                         got.filter { it.ok }.forEach { r -> rememberKey(r.senderAcc, r.senderPub!!.toHex()) }
                     }
-                    // Messages still in the pool, shown before their block (a free read; a node
-                    // older than GET /mempool?full lists none). The pool is an extra: a failure
-                    // here does not fail the refresh.
+                    // Requests still in the pool, shown before their block (a free read). The
+                    // pool is an extra: a failure here does not fail the refresh.
                     pooled = runCatching { inbox.pooled(id) }.getOrNull()
                     pooled?.let { p ->
                         val listed = p.mapTo(HashSet()) { it.txHash }
-                        val gone = messages.filter { !it.outgoing && it.state == MsgState.POOLED }
-                            .mapNotNull { it.txHash }.filter { it !in listed }
-                        for (h in gone) {
-                            val where = try {
-                                w.api.txStatus(h)
+                        val gone = requests.filter { it.state == MsgState.POOLED }.mapNotNull { it.txHash }.filter { it !in listed }
+                        for (h in gone) settled[h] = (settle(w, h) { pendingFetch = true } ?: continue).entry
+                    }
+                }
+
+                // rooms ---------------------------------------------------------------------------
+                val reads = mutableListOf<RoomRead>()
+                var answered: Map<Long, List<RoomRef>>? = null
+                val pooledPosts = mutableMapOf<String, List<PooledPost>>()
+                val settledPosts = mutableMapOf<String, JSONObject?>()
+                if (id != null) {
+                    val r = Rooms(w)
+                    val roomsDueNow = fetch || roomsDue || lastRoomsCheck == 0L || timedFetchDue(onScreen, now - lastRoomsCheck)
+                    if (roomsDueNow) {
+                        roomsDue = false
+                        if (fetch || now - lastWithoutReset > WITHOUT_ROOMS_RETRY_MS) {
+                            ownersWithout.clear()
+                            lastWithoutReset = now
+                        }
+                        val owners = ownersToCheck(id, Kit.ROOMS in (ks ?: emptySet()), contacts, rooms, requests, ownersWithout)
+                        answered = r.roomsOf(owners, ownersWithout)
+                        lastRoomsCheck = now
+                        val update = updateRooms(rooms, answered, now)
+                        // Read the rooms that changed, and those whose state this process has not
+                        // read yet (after a start): their keys and members check pooled posts.
+                        val refs = update.toRead + update.rooms.filter { !it.gone && !states.containsKey(it.key) && update.toRead.none { t -> roomKey(t.owner, t.room) == it.key } }
+                            .mapNotNull { k -> answered.values.flatten().firstOrNull { it.owner == k.owner && it.room == k.room } }
+                        // One room that cannot be read (a damaged key copy, a node error) does not
+                        // stop the others. It has no state in memory, so the next check (an
+                        // event, a refresh, every few minutes: not every tick, as a failed query
+                        // is paid too) reads it again. The network's failures stop the refresh.
+                        for (ref in refs) {
+                            try {
+                                reads += readRoom(r, id, ref, update.rooms.firstOrNull { it.owner == ref.owner && it.room == ref.room })
                             } catch (e: ApiException) {
-                                if (e.code == "not_found") null else throw e
-                            }
-                            when (where?.optString("in")) {
-                                null -> settled[h] = null                        // dropped
-                                "block" -> {                                     // the fetch brings its inbox row
-                                    settled[h] = where.getJSONObject("entry")
-                                    pendingFetch = true
-                                }
-                                else -> {}                                       // still pooled, not ready now
+                                if (e.code == "network") throw e
+                            } catch (e: Exception) {
+                                // Skipped this time.
                             }
                         }
                     }
+                    // Posts in the pool: all rooms when an event or a check says so, else only
+                    // the one on screen. Free reads; failures leave them for the next time.
+                    val open = (route as? Route.Room)?.key ?: (route as? Route.Doc)?.key
+                    val pool = poolDue || roomsDueNow
+                    poolDue = false
+                    val recent = states.keys.sortedByDescending { k -> messages.filter { it.roomKey == k }.maxOfOrNull { it.timeMs } ?: 0 }
+                        .take(MAX_POOL_ROOMS).toSet()
+                    for ((k, sk) in states.entries.toList()) {
+                        if (if (pool) k !in recent && k != open else k != open) continue
+                        runCatching { r.pooled(sk.first, sk.second) }.getOrNull()?.let { pooledPosts[k] = it }
+                    }
+                    val listed = pooledPosts.values.flatten().mapTo(HashSet()) { it.txHash }
+                    val waiting = messages.filter { !it.outgoing && it.state == MsgState.POOLED && it.roomKey in pooledPosts }
+                        .mapNotNull { it.txHash }.filter { it !in listed }
+                    for (h in waiting) settledPosts[h] = (settle(w, h) { roomsDue = true } ?: continue).entry
                 }
-                withContext(kotlinx.coroutines.Dispatchers.Main) {
+
+                withMain {
                     status = st
                     latencyMs = ms
                     lastOkMs = System.currentTimeMillis()
                     failures = 0
                     account = acc
-                    hasInbox = if (id == null) null else known
+                    kits = if (id == null) null else ks
                     inboxOpen = open
                     connectionError = null
                     if (got.isNotEmpty()) received(got)
-                    if (settled.isNotEmpty()) replaceMessages(settled.entries.fold(messages) { ms, (h, e) -> settlePooled(ms, h, e) })
+                    if (settled.isNotEmpty()) replaceRequests(settled.entries.fold(requests) { rs, (h, e) -> settlePooled(rs, h, e) })
                     pooled?.let { pooledIn(it) }
+                    if (id != null) roomsIn(id, answered, reads, pooledPosts, settledPosts)
                 }
             }
         } catch (e: Exception) {
@@ -639,13 +815,103 @@ class AppViewModel(private val app: Application) {
         }
     }
 
-    /** Downloaded inbox rows (decrypted and checked): saved as messages first, then the cursor
+    /** Where a pooled transaction went: [entry], its log entry once in a block; null, dropped. */
+    private class Where(val entry: JSONObject?)
+
+    /** What became of pooled transaction [txHash] that the pool no longer lists ([inBlock] is
+     *  called when a block has it), or null while it is still pooled (not ready now). */
+    private fun settle(w: Wallet, txHash: String, inBlock: () -> Unit): Where? {
+        val where = try {
+            w.api.txStatus(txHash)
+        } catch (e: ApiException) {
+            if (e.code == "not_found") return Where(null) else throw e
+        }
+        return when (where.optString("in")) {
+            "block" -> Where(where.getJSONObject("entry")).also { inBlock() }
+            else -> null
+        }
+    }
+
+    /** Read room [ref]: its state (unless the one in memory has its epoch and this account's
+     *  role), and its history after what was downloaded ([known]). A room this account is no
+     *  longer in reads as gone. */
+    private fun readRoom(r: Rooms, me: Long, ref: RoomRef, known: RoomInfo?): RoomRead {
+        val k = roomKey(ref.owner, ref.room)
+        val cached = states[k]?.takeIf { (s, _) -> s.epoch == ref.epoch && s.role == ref.role }
+        val (state, keys) = cached ?: try {
+            val s = r.state(ref.owner, ref.room)
+            s to s.keys(r.wallet.key, me)
+        } catch (e: TxFailed) {
+            val m = e.message ?: ""
+            if ("is not a member" in m || "does not exist" in m) return RoomRead(ref, null, emptyMap(), null, emptyList(), gone = true)
+            throw e
+        }
+        states[k] = state to keys
+        val name = r.name(state, keys)
+        val after = known?.readSeq ?: 0
+        val entries = if (ref.lastSeq > after) r.read(state, keys, after) else emptyList()
+        // Members joined or left without a new key (MESSAGING.md §3.5): an admin's app makes one.
+        val rekey = state.rekeyNeeded && state.isAdmin && rekeyed.add("$k@${state.epoch}")
+        return RoomRead(ref, state, keys, name, entries, gone = false, rekey = rekey)
+    }
+
+    /** The rooms' changes, on the main thread: the list, what was read, posts from the pool. */
+    private fun roomsIn(me: Long, answered: Map<Long, List<RoomRef>>?, reads: List<RoomRead>,
+                        pooled: Map<String, List<PooledPost>>, settled: Map<String, JSONObject?>) {
+        var rs = rooms
+        var ms = messages
+        val now = System.currentTimeMillis()
+        var goneNow = emptyList<String>()
+        if (answered != null) {
+            val u = updateRooms(rs, answered, now)
+            rs = u.rooms
+            goneNow = u.gone
+        }
+        for (read in reads) {
+            val k = roomKey(read.ref.owner, read.ref.room)
+            val i = rs.indexOfFirst { it.key == k }
+            if (i < 0) continue
+            if (read.gone || read.state == null) {
+                if (!rs[i].gone) goneNow = goneNow + k
+                rs = rs.toMutableList().also { it[i] = it[i].copy(gone = true) }
+                states.remove(k)
+                continue
+            }
+            val maxSeq = read.entries.maxOfOrNull { it.seq } ?: rs[i].readSeq
+            rs = rs.toMutableList().also { it[i] = applyState(it[i], read.state, read.name).copy(readSeq = maxOf(rs[i].readSeq, maxSeq)) }
+            if (read.entries.isNotEmpty()) ms = mergeEntries(ms, read.ref.owner, read.ref.room, me, read.entries, nextLocalId(ms), now)
+            if (read.rekey) rekeyRoom(read.ref.owner, read.ref.room)
+        }
+        for ((k, ps) in pooled) {
+            val (o, r) = k.split('/').let { it[0].toLong() to it[1].toLong() }
+            ms = mergePooledPosts(ms, o, r, me, ps, nextLocalId(ms))
+        }
+        ms = settled.entries.fold(ms) { acc, (h, e) -> settlePooledPost(acc, h, e) }
+        for (k in goneNow) states.remove(k)
+        if (rs != rooms) replaceRooms(rs)
+        if (ms != messages) replaceMessages(ms)
+        // Gone rooms: this account's posts there go too (the writer's own clean-up).
+        if (goneNow.isNotEmpty() && has(Kit.POSTS)) cleanUpPosts()
+    }
+
+    /** A room was opened: read it now (its members' profiles too, for their names). */
+    private fun openedRoom(owner: Long, room: Long) {
+        // Its state again: a new name, roles changed, keep no older state than the screen shows.
+        states.remove(roomKey(owner, room))
+        roomsDue = true
+        poolDue = true
+        wake.trySend(Unit)
+        room(owner, room)?.members?.map { it.acc }?.filter { m -> m != accId && contacts.none { it.accId == m } && m !in profiles }
+            ?.takeIf { it.isNotEmpty() }?.let { loadProfiles(it) }
+    }
+
+    /** Downloaded inbox rows (decrypted and checked): saved as requests first, then the cursor
      *  moves past them. A download cut short is repeated, not lost; they are deleted from the
      *  chain later ([deleteDownloaded]). */
     private fun received(got: List<Received>) {
         val now = System.currentTimeMillis()
-        val merged = mergeReceived(got, messages, nextLocalId(), now)
-        if (merged != messages) replaceMessages(merged)
+        val merged = mergeReceived(got, requests, nextRequestId(), now)
+        if (merged != requests) replaceRequests(merged)
         store.lastInboxId = maxOf(store.lastInboxId, got.maxOf { it.id })
         val known = store.downloaded.map { it.id }.toSet()
         store.downloaded = store.downloaded + got.filter { it.id !in known }.map { Downloaded(it.id, it.senderAcc, now) }
@@ -665,40 +931,80 @@ class AppViewModel(private val app: Application) {
         }
     }
 
+    /** Delete this account's posts of rooms it is no longer in: deleted by their owner, or it was
+     *  removed or left (Rooms.cleanUp: one statement per room). The rooms do not do it: each
+     *  writer keeps, and pays for, its own posts (docs/MESSAGING.md §3.5). */
+    private fun cleanUpPosts() {
+        if (cleanUpJob?.isActive == true) return
+        val space = store.space
+        cleanUpJob = scope.launch {
+            try {
+                chainThread.run { Rooms(wallet()).cleanUp(wait = false) }
+                if (store.space == space) store.lastCleanUpMs = System.currentTimeMillis()
+            } catch (e: Exception) {
+                // Next time.
+            }
+        }
+    }
+
     private val knownKeys = mutableMapOf<Long, String>()
 
     private fun rememberKey(acc: Long, pub: String) {
         knownKeys[acc] = pub
     }
 
-    /** Messages read from the pool: shown at once, unless the inbox would refuse them in their
+    /** Requests read from the pool: shown at once, unless the inbox would refuse them in their
      *  block or the key is not the one kept for that contact (mergePooled). */
     private fun pooledIn(pooled: List<Pooled>) {
-        val merged = mergePooled(pooled, messages, nextLocalId()) { p ->
+        val merged = mergePooled(pooled, requests, nextRequestId()) { p ->
             val kept = contacts.firstOrNull { it.accId == p.senderAcc }?.pub
             (kept == null || kept.equals(p.senderPub.toHex(), ignoreCase = true)) && inboxAccepts(p.senderAcc, contacts, inboxOpen)
         }
-        if (merged === messages) return
-        merged.filter { it.state == MsgState.POOLED && !it.outgoing }.forEach { m ->
-            pooled.firstOrNull { it.txHash == m.txHash }?.let { rememberKey(it.senderAcc, it.senderPub.toHex()) }
-        }
-        replaceMessages(merged)
+        if (merged === requests) return
+        pooled.forEach { rememberKey(it.senderAcc, it.senderPub.toHex()) }
+        replaceRequests(merged)
     }
 
-    /** A local id after every message's: ids order a conversation. */
-    private fun nextLocalId(): Long = maxOf(System.currentTimeMillis() * 1000, (messages.maxOfOrNull { it.localId } ?: 0) + 1)
+    /** A local id after every message's: ids order a room. */
+    private fun nextLocalId(ms: List<ChatMessage> = messages): Long =
+        maxOf(System.currentTimeMillis() * 1000, (ms.maxOfOrNull { it.localId } ?: 0) + 1)
+
+    private fun nextRequestId(): Long = maxOf(System.currentTimeMillis() * 1000, (requests.maxOfOrNull { it.localId } ?: 0) + 1)
+
+    private fun replaceRooms(rs: List<RoomInfo>) {
+        rooms = rs
+        store.saveRooms(rs)
+    }
 
     private fun replaceMessages(ms: List<ChatMessage>) {
         val before = messages
         messages = ms
         store.saveMessages(messages)
         val route = route
-        if (onScreen && route is Route.Chat) markRead(route.peerAcc)
+        if (onScreen) when (route) {
+            is Route.Room -> markRead(route.key)
+            is Route.Doc -> markRead(route.key)
+            else -> {}
+        }
         if (notificationsOn) {
-            val unread = { peer: Long -> unreadIn(messages, peer, lastRead[peer] ?: 0) }
-            conversationsToNotify(before, messages, onScreen, route).forEach { notifier.conversation(it, titleOf(it), unread(it)) }
+            val unread = { k: String -> unreadIn(messages, k, lastRead[k] ?: 0) }
+            roomsToNotify(before, messages, onScreen, route).forEach { k ->
+                val r = rooms.firstOrNull { it.key == k } ?: return@forEach
+                notifier.room(r.owner, r.room, titleOf(r), r.kind != "direct", unread(k), ::nameOf)
+            }
             notifier.prune(unread)
         }
+    }
+
+    private fun replaceRequests(rs: List<Request>) {
+        val before = requests
+        requests = rs
+        store.saveRequests(rs)
+        if (notificationsOn) {
+            val new = requestsToNotify(before, rs, onScreen, route)
+            if (new.isNotEmpty()) notifier.requests(pendingRequests(), ::nameOf)
+        }
+        if (rs.none { !it.answered }) notifier.cancelRequests()
     }
 
     private fun updateMessage(localId: Long, f: (ChatMessage) -> ChatMessage) {
@@ -706,48 +1012,68 @@ class AppViewModel(private val app: Application) {
         store.saveMessages(messages)
     }
 
-    // inbox --------------------------------------------------------------------------------------
+    // tables -------------------------------------------------------------------------------------
 
-    fun installInbox() = act("Creating your inbox") { w ->
-        readAfterHeight = chainThread.included(w, Inbox(w).install(wait = false)).optLong("height")
-        withMain { hasInbox = true; inboxOpen = true }
-        "Your inbox is ready: others can write to account #${accId}."
+    /** Create one of the account's tables (docs/MESSAGING.md, "Kits"): only those the user asks
+     *  for, each with its own button. Its rent is paid every block from then on. */
+    fun installKit(kit: Kit) = act("Creating your ${kitLabel(kit).lowercase()}") { w ->
+        val e = chainThread.included(w, w.exec(kit.sql, wait = false))
+        if (kit == Kit.INBOX) readAfterHeight = e.optLong("height")
+        withMain {
+            kits = (kits ?: emptySet()) + kit
+            if (kit == Kit.INBOX) inboxOpen = true
+            if (kit == Kit.ROOMS) roomsDue = true
+        }
+        when (kit) {
+            Kit.INBOX -> "Your inbox is ready: others can send requests and invitations to account #${accId}."
+            Kit.POSTS -> "Your posts table is ready: you can write in chats."
+            Kit.ROOMS -> "Your rooms table is ready: you can start chats and shared documents."
+            Kit.PROFILE -> "Your profile table is ready."
+            Kit.DATA -> "Your data table is ready: you can keep and share notes."
+        }
     }
 
     fun changeInboxOpen(open: Boolean) = act(if (open) "Opening your inbox" else "Limiting your inbox to contacts") { w ->
         chainThread.included(w, Inbox(w).setOpen(open, wait = false))
         withMain { inboxOpen = open }
-        if (open) "Anyone with credits can write to you." else "Only contacts you allow can write to you."
+        if (open) "Anyone with credits can send you requests." else "Only contacts you allow can send you requests."
     }
 
     // contacts -----------------------------------------------------------------------------------
 
-    /** Look the account up and save it as a contact; with [openChat], open the conversation with it. */
-    fun addContact(name: String, ref: String, openChat: Boolean = false) = act("Looking up the account") { w ->
+    /** Account [ref] (a number, "#number" or a public key): its id and key. */
+    private fun resolve(w: Wallet, ref: String): Pair<Long, ByteArray> {
         val r = ref.trim().removePrefix("#")
         require(r.toLongOrNull() != null || isHex(r, 33)) { "Enter an account number or a public key (66 hex digits)." }
         // Credits can go to any address (Secp256k1.isAddress), but messages are encrypted for the key.
         require(r.toLongOrNull() != null || Secp256k1.isPublicKey(r.hexToBytes())) {
             "Messages cannot be encrypted for this key: it is not a point of the curve."
         }
-        val acc = w.api.account(r) ?: throw IllegalArgumentException("There is no such account on this chain yet.")
-        val id = acc.getLong("id")
-        val old = contacts.firstOrNull { it.accId == id }
-        val c = Contact(id, acc.getString("pub"), name.trim().ifEmpty { "Account #$id" }, old?.allowed, old?.notes ?: "",
-            System.currentTimeMillis())
-        val info = Inbox(w).info(c.accId)
-        withMain {
-            contacts = contacts.filter { it.accId != c.accId } + c
-            store.saveContacts(contacts)
-            setRemoved(vaultRemoved - c.recordName)
-            storeOnChain(mapOf(c.recordName to c.record()))
-            if (openChat) open(Route.Chat(c.accId))
-        }
-        when {
-            info == null -> "${c.name} has no inbox yet: they cannot receive messages."
-            !info.open -> "${c.name} only accepts messages from their contacts."
-            else -> "${c.name} added."
-        }
+        val acc = w.api.account(r) ?: throw IllegalArgumentException("There is no account $ref on this chain yet.")
+        return acc.getLong("id") to acc.getString("pub").hexToBytes()
+    }
+
+    /** Look the account up and save it as a contact. */
+    fun addContact(name: String, ref: String) = act("Looking up the account") { w ->
+        val (id, pub) = resolve(w, ref)
+        require(id != accId) { "That is your own account." }
+        val n = name.trim().ifEmpty { "Account #$id" }
+        withMain { saveContact(id, pub.toHex(), n) }
+        "$n added."
+    }
+
+    /** Add or rename a contact, here and (encrypted) on the chain. A contact already known keeps
+     *  its name unless [name] is given. */
+    private fun saveContact(acc: Long, pub: String, name: String?) {
+        val old = contacts.firstOrNull { it.accId == acc }
+        if (old != null && (name == null || name == old.name) && old.pub.equals(pub, ignoreCase = true)) return
+        val c = Contact(acc, pub, name ?: old?.name ?: profiles[acc]?.optString("name")?.takeIf { it.isNotBlank() } ?: "Account #$acc",
+            old?.allowed, old?.notes ?: "", System.currentTimeMillis())
+        contacts = contacts.filter { it.accId != acc } + c
+        store.saveContacts(contacts)
+        setRemoved(vaultRemoved - c.recordName)
+        storeOnChain(mapOf(c.recordName to c.record()))
+        roomsDue = true                               // their rooms are asked for from now on
     }
 
     /** A new name and notes for [c], here and (encrypted) on the chain. */
@@ -761,7 +1087,7 @@ class AppViewModel(private val app: Application) {
         storeOnChain(mapOf(updated.recordName to updated.record()))
     }
 
-    /** A name and notes for your own account, here and (encrypted) on the chain. */
+    /** The private level of the profile: a name and notes, here and (encrypted) in the vault. */
     fun editProfile(name: String, notes: String) {
         if (name.trim() == profile.name && notes.trim() == profile.notes) return
         profile = Profile(name.trim(), notes.trim(), System.currentTimeMillis())
@@ -819,6 +1145,7 @@ class AppViewModel(private val app: Application) {
             }
             val records = loaded.first
             val m = mergeVault(contacts, profile, vaultRemoved, records)
+            if (m.contacts.map { it.accId }.toSet() != contacts.map { it.accId }.toSet()) roomsDue = true
             contacts = m.contacts
             store.saveContacts(contacts)
             profile = m.profile
@@ -861,54 +1188,456 @@ class AppViewModel(private val app: Application) {
         setRemoved(vaultRemoved - remove)
     }
 
-    // messages -----------------------------------------------------------------------------------
+    // requests -----------------------------------------------------------------------------------
 
-    fun send(peer: Long, text: String) {
-        val body = text.trim()
-        if (body.isEmpty()) return
+    private fun answered(r: Request) = replaceRequests(requests.map { if (it.localId == r.localId) it.copy(answered = true) else it })
+
+    /**
+     * Accept [r]: its sender becomes a contact; an invitation opens its room, once the room's
+     * owner says this account is in it (an invitation is only a pointer: the room decides).
+     */
+    fun accept(r: Request) = act(if (r.isInvitation) "Joining the chat" else "Adding the contact") { w ->
+        val me = Rooms(w).myAcc()
+        withMain { saveContact(r.sender, r.senderPub, null) }
+        if (!r.isInvitation) {
+            withMain { answered(r) }
+            return@act "${nameOf(r.sender)} is now a contact."
+        }
+        val owner = r.owner!!
+        val room = r.room!!
+        val rr = Rooms(w)
+        val s = try {
+            rr.state(owner, room)
+        } catch (e: TxFailed) {
+            withMain { answered(r) }
+            return@act "This invitation is no longer valid: you are not in that chat."
+        }
+        val keys = s.keys(w.key, me)
+        val name = rr.name(s, keys)
+        states[roomKey(owner, room)] = s to keys
+        withMain {
+            val info = applyState(room(owner, room) ?: RoomInfo(owner, room, s.kind, sinceMs = System.currentTimeMillis()), s, name)
+            replaceRooms(rooms.filter { it.key != info.key } + info)
+            answered(r)
+            roomsDue = true
+            open(if (info.kind == "doc") Route.Doc(owner, room) else Route.Room(owner, room))
+        }
+        "You joined ${titleOf(room(owner, room) ?: RoomInfo(owner, room, s.kind, name = name))}."
+    }
+
+    /** Decline [r]: an invitation's room is left (best effort), a request is only dismissed. */
+    fun decline(r: Request) = act("Declining") { w ->
+        if (r.isInvitation) {
+            try {
+                chainThread.included(w, Rooms(w).leave(r.owner!!, r.room!!))
+            } catch (e: TxFailed) {
+                // Not in it (any more): nothing to leave.
+            }
+        }
+        withMain { answered(r) }
+        "Declined."
+    }
+
+    /** Block [r]'s sender in the inbox, and dismiss it. */
+    fun blockSender(r: Request) = act("Blocking") { w ->
+        chainThread.included(w, Inbox(w).setContact(r.sender, false, wait = false))
+        withMain {
+            if (contacts.none { it.accId == r.sender }) saveContact(r.sender, r.senderPub, null)
+            contacts = contacts.map { if (it.accId == r.sender) it.copy(allowed = false) else it }
+            store.saveContacts(contacts)
+            answered(r)
+        }
+        "${nameOf(r.sender)} can no longer write to your inbox."
+    }
+
+    fun dismiss(r: Request) = answered(r)
+
+    // chats and documents ------------------------------------------------------------------------
+
+    /**
+     * Start a room of [kind] (direct, group or doc) with the accounts in [refs] (numbers or keys):
+     * it is created in this account's rooms table, and each of them that has an inbox gets an
+     * invitation with [note]. A direct chat with someone already chatted with opens that one; its
+     * [name] is the contact's name, a group's or a document's is the room's (encrypted for its
+     * members).
+     */
+    fun newRoom(kind: String, name: String, refs: List<String>, note: String = "") =
+        act(if (kind == "doc") "Creating the document" else "Starting the chat") { w ->
+            require(has(Kit.ROOMS)) { "Create your rooms table first: Account → Your tables." }
+            val r = Rooms(w)
+            val me = r.myAcc()
+            val people = refs.map { it.trim() }.filter { it.isNotEmpty() }.distinct().map { resolve(w, it) }
+                .filter { it.first != me }.distinctBy { it.first }
+            when (kind) {
+                "direct" -> require(people.size == 1) { "A direct chat is with one other account." }
+                "group" -> require(people.isNotEmpty()) { "Add at least one account to the group." }
+            }
+            if (kind == "direct") {
+                val (peer, pub) = people.single()
+                withMain { saveContact(peer, pub.toHex(), name.trim().ifEmpty { null }) }
+                directRoomWith(rooms, me, peer)?.let { d ->
+                    withMain { open(Route.Room(d.owner, d.room)) }
+                    return@act "You already have a chat with ${nameOf(peer)}."
+                }
+            }
+            val roomName = if (kind == "direct") null else name.trim().ifEmpty { null }
+            val (room, pending) = r.create(kind, people.toMap(), roomName, wait = false)
+            chainThread.included(w, pending)
+            val info = RoomInfo(me, room, kind, "owner", 1, roomName,
+                listOf(Member(me, "owner")) + people.map { Member(it.first, "member") }, sinceMs = System.currentTimeMillis())
+            withMain {
+                replaceRooms(rooms + info)
+                roomsDue = true
+                open(if (kind == "doc") Route.Doc(me, room) else Route.Room(me, room))
+            }
+            val missed = invite(w, me, room, people, note)
+            when {
+                missed.isEmpty() -> if (people.isEmpty()) "Ready." else "Invitation sent."
+                else -> missed.joinToString(", ") { nameOf(it) } + (if (missed.size == 1) " has" else " have") +
+                    " no inbox: they see it once they add you as a contact."
+            }
+        }
+
+    /** Tell [people] of room ([owner], [room]) through their inboxes. Returns those without one. */
+    private fun invite(w: Wallet, owner: Long, room: Long, people: List<Pair<Long, ByteArray>>, note: String): List<Long> {
+        val missed = mutableListOf<Long>()
+        val inbox = Inbox(w)
+        for ((acc, pub) in people) {
+            if (runCatching { inbox.info(acc) }.getOrNull() == null) {
+                missed += acc
+                continue
+            }
+            // Pooled, not waited for: the invitation is a courtesy; membership is the room's.
+            runCatching { inbox.invite(acc, pub, owner, room, note.trim()) }.onFailure { missed += acc }
+        }
+        return missed
+    }
+
+    /** The room's state and keys: the ones in memory, else read now (a paid query). */
+    private fun stateOf(w: Wallet, owner: Long, room: Long, fresh: Boolean = false): Pair<RoomState, Map<Int, ByteArray>> {
+        val k = roomKey(owner, room)
+        if (!fresh) states[k]?.let { return it }
+        val s = Rooms(w).state(owner, room)
+        return (s to s.keys(w.key, Rooms(w).myAcc())).also { states[k] = it }
+    }
+
+    /** Write [text] in room ([owner], [room]): kept here at once, sent as a post (one tick in
+     *  the pool, two once in a block). A document's new version is a post of kind doc. */
+    fun send(owner: Long, room: Long, text: String, kind: Int = RoomCrypto.KIND_TEXT) {
+        val body = if (kind == RoomCrypto.KIND_TEXT) text.trim() else text
+        if (body.isEmpty() && kind == RoomCrypto.KIND_TEXT) return
+        val me = accId ?: return
         val bytes = body.toByteArray().size
-        if (bytes > MessageV1.MAX_CONTENT) {
-            notice = "The message is $bytes bytes; the most is ${MessageV1.MAX_CONTENT}."
+        if (bytes > RoomCrypto.MAX_CONTENT) {
+            notice = "That is $bytes bytes; the most is ${RoomCrypto.MAX_CONTENT}."
             return
         }
-        val msg = ChatMessage(nextLocalId(), peer, true, body, System.currentTimeMillis(), MsgState.SENDING)
+        val msg = ChatMessage(nextLocalId(), owner, room, me, true, body, System.currentTimeMillis(), MsgState.SENDING, kind = kind)
         messages = messages + msg
         store.saveMessages(messages)
-        markRead(peer)
+        markRead(msg.roomKey)
         scope.launch {
             try {
+                if (!has(Kit.POSTS)) throw IllegalArgumentException("Create your posts table first: Account → Your tables.")
                 // Signed and pooled on the chain thread (nonces in order) …
-                val (w, pending) = chainThread.run {
+                val (w, sent) = chainThread.run {
                     val w = wallet()
-                    val pub = contacts.firstOrNull { it.accId == peer }?.pub ?: knownKeys[peer]
-                        ?: w.api.account(peer.toString())?.getString("pub")?.also { rememberKey(peer, it) }
-                        ?: throw IllegalArgumentException("Account #$peer does not exist.")
-                    w to Inbox(w).send(peer, pub.hexToBytes(), body, msg.timeMs)
+                    val (s, keys) = stateOf(w, owner, room)
+                    w to Rooms(w).post(s, keys, body.toByteArray(Charsets.UTF_8), kind, msg.timeMs)
                 }
-                // … in the pool, where the recipient's app reads it already (one tick) if the dry
-                // run delivered it; then two ticks once a block includes it, without holding up
-                // the chain thread.
+                val (post, pending) = sent
+                // … in the pool, where the others' apps read it already (one tick) if the dry run
+                // took it; then two ticks once a block includes it.
                 val txHash = pending.getString("tx_hash")
-                val delivers = pending.optJSONObject("dry_run")?.optString("status") == "ok"
-                updateMessage(msg.localId) { it.copy(state = if (delivers) MsgState.POOLED else it.state, txHash = txHash) }
-                val r = withContext(kotlinx.coroutines.Dispatchers.IO) { w.waitFor(txHash) }
+                val takes = pending.optJSONObject("dry_run")?.optString("status") == "ok"
+                updateMessage(msg.localId) { it.copy(post = post, txHash = txHash, state = if (takes) MsgState.POOLED else it.state) }
+                val r = withContext(Dispatchers.IO) { w.waitFor(txHash) }
                 when (r.optString("status")) {
-                    "ok" -> updateMessage(msg.localId) {
-                        it.copy(state = MsgState.SENT, height = r.optLong("height").takeIf { h -> h > 0 })
-                    }
-                    else -> updateMessage(msg.localId) { it.copy(state = MsgState.FAILED, error = humanError(r.optString("error"))) }
+                    "ok" -> updateMessage(msg.localId) { it.copy(state = MsgState.SENT, height = r.optLong("height").takeIf { h -> h > 0 }) }
+                    else -> failed(msg, humanError(r.optString("error")))
                 }
+                roomsDue = true
             } catch (e: Exception) {
-                updateMessage(msg.localId) { it.copy(state = MsgState.FAILED, error = describe(e)) }
+                failed(msg, describe(e))
             }
         }
     }
 
-    fun deleteConversation(peer: Long) {
-        notifier.cancel(peer)
-        messages = messages.filter { it.peerAcc != peer }
+    /** A post that did not make it: the room's key may have changed meanwhile (read it again). */
+    private fun failed(msg: ChatMessage, error: String) {
+        updateMessage(msg.localId) { it.copy(state = MsgState.FAILED, error = error) }
+        // A document shows its last saved version, not the failed one: say so.
+        if (msg.kind == RoomCrypto.KIND_DOC) notice = "The new version was not saved: $error"
+        states.remove(msg.roomKey)
+        roomsDue = true
+    }
+
+    /** Send a message that failed again, as a new post. */
+    fun retry(m: ChatMessage) {
+        if (m.state != MsgState.FAILED || !m.outgoing) return
+        messages = messages.filter { it.localId != m.localId }
         store.saveMessages(messages)
+        send(m.owner, m.room, m.text, m.kind)
+    }
+
+    /** Add [ref] to the room (admins): the room gets a new key for all, and they an invitation. */
+    fun addMember(owner: Long, room: Long, ref: String) = act("Adding to the chat") { w ->
+        val (acc, pub) = resolve(w, ref)
+        val (s, keys) = stateOf(w, owner, room, fresh = true)
+        require(s.isAdmin) { "Only the chat's admins can add people." }
+        require(s.members.none { it.acc == acc }) { "${nameOf(acc)} is in it already." }
+        chainThread.included(w, Rooms(w).add(s, keys, acc, pub))
+        val missed = invite(w, owner, room, listOf(acc to pub), "")
+        withMain { states.remove(roomKey(owner, room)); roomsDue = true }
+        "${nameOf(acc)} added." + if (missed.isNotEmpty()) " They have no inbox: they see it once they add you as a contact." else ""
+    }
+
+    /** Remove [acc] from the room (admins): the room gets a new key for those who stay. What they
+     *  read before stays read; their own posts stay in their table until their app deletes them. */
+    fun removeMember(owner: Long, room: Long, acc: Long) = act("Removing from the chat") { w ->
+        val (s, keys) = stateOf(w, owner, room, fresh = true)
+        require(s.isAdmin) { "Only the chat's admins can remove people." }
+        chainThread.included(w, Rooms(w).remove(s, keys, acc))
+        withMain { states.remove(roomKey(owner, room)); roomsDue = true }
+        "${nameOf(acc)} removed."
+    }
+
+    /** Make [acc] an admin, or a member again (the owner only). */
+    fun setMemberRole(owner: Long, room: Long, acc: Long, admin: Boolean) = act("Changing the role") { w ->
+        require(owner == accId) { "Only the chat's owner can choose its admins." }
+        chainThread.included(w, Rooms(w).setRole(room, acc, if (admin) "admin" else "member"))
+        withMain { states.remove(roomKey(owner, room)); roomsDue = true }
+        if (admin) "${nameOf(acc)} is an admin: they can add and remove people." else "${nameOf(acc)} is a member."
+    }
+
+    fun renameRoom(owner: Long, room: Long, name: String) = act("Renaming") { w ->
+        val (s, keys) = stateOf(w, owner, room, fresh = true)
+        require(s.isAdmin) { "Only the chat's admins can rename it." }
+        chainThread.included(w, Rooms(w).rename(s, keys, name.trim()))
+        withMain {
+            room(owner, room)?.let { r -> replaceRooms(rooms.map { if (it.key == r.key) it.copy(name = name.trim()) else it }) }
+            states.remove(roomKey(owner, room))
+        }
+        "Renamed."
+    }
+
+    /** Leave the room, and delete this account's posts of it from its own table. */
+    fun leaveRoom(owner: Long, room: Long) = act("Leaving") { w ->
+        chainThread.included(w, Rooms(w).leave(owner, room))
+        deleteOwnPosts(w, owner, room)
+        withMain { goneHere(owner, room) }
+        "You left. Your messages of it are deleted from your table."
+    }
+
+    /** Delete the room (the owner). Each member's app deletes its own posts of it when it sees the
+     *  room gone (docs/MESSAGING.md §3.5): the room has no right to their tables. */
+    fun deleteRoom(owner: Long, room: Long) = act("Deleting the chat") { w ->
+        require(owner == accId) { "Only the chat's owner can delete it." }
+        chainThread.included(w, Rooms(w).delete(room))
+        deleteOwnPosts(w, owner, room)
+        withMain { goneHere(owner, room) }
+        "Deleted. Each member's app deletes their own messages of it."
+    }
+
+    private suspend fun deleteOwnPosts(w: Wallet, owner: Long, room: Long) {
+        if (!has(Kit.POSTS)) return
+        runCatching { chainThread.included(w, w.exec(RoomSql.deleteRoomPosts(owner, room))) }
+    }
+
+    private fun goneHere(owner: Long, room: Long) {
+        val k = roomKey(owner, room)
+        replaceRooms(rooms.map { if (it.key == k) it.copy(gone = true) else it })
+        states.remove(k)
         route = Route.Home
+    }
+
+    /** Forget a room on this phone, with its messages (one that is gone). */
+    fun forgetRoom(owner: Long, room: Long) {
+        val k = roomKey(owner, room)
+        notifier.cancel(k)
+        replaceRooms(rooms.filter { it.key != k })
+        messages = messages.filter { it.roomKey != k }
+        store.saveMessages(messages)
+        lastRead = lastRead - k
+        store.lastRead = lastRead
+        route = Route.Home
+    }
+
+    /** A new key for exactly the members, made by an admin's app when the state says one is due
+     *  (a member left: MESSAGING.md §3.5). In the background; once per epoch. */
+    private fun rekeyRoom(owner: Long, room: Long) {
+        scope.launch {
+            try {
+                val (w, pending) = chainThread.run {
+                    val w = wallet()
+                    val (s, keys) = stateOf(w, owner, room, fresh = true)
+                    if (!s.rekeyNeeded || !s.isAdmin) return@run null
+                    w to Rooms(w).rekey(s, keys)
+                } ?: return@launch
+                chainThread.included(w, pending)
+                states.remove(roomKey(owner, room))
+                roomsDue = true
+            } catch (e: Exception) {
+                // Another admin may have done it, or the node failed: the next read says, and
+                // this app tries again if one is still due.
+                val k = roomKey(owner, room)
+                rekeyed.removeAll { it.startsWith("$k@") }
+            }
+        }
+    }
+
+    // profile and data -------------------------------------------------------------------------------
+
+    /** The levels of this account's own profile on the chain: (public, contacts level, its
+     *  epoch, the contacts that hold its key), or null if it has none. */
+    private fun ownProfile(w: Wallet, me: Long): SharedProfile? {
+        var public = JSONObject()
+        var level1: Pair<Int, ByteArray>? = null
+        val lookups = HashSet<String>()
+        for (r in w.readOnly(Sharing.profileReadSql(me))) {
+            val b = r.bytes(3) ?: continue
+            if (r.optString(0) == "p") {
+                if (r.getInt(1) == 0) public = runCatching { JSONObject(String(b, Charsets.UTF_8)) }.getOrDefault(JSONObject())
+                else level1 = r.getInt(2) to b
+            } else if (b.size >= 16) lookups += b.copyOfRange(0, 16).toHex()
+        }
+        val (epoch, body) = level1 ?: (0 to null)
+        if (public.length() == 0 && body == null) return null
+        val c = body?.let { runCatching { Sharing.openProfile(Sharing.profileKey(w.key, epoch), me, epoch, it) }.getOrNull() } ?: JSONObject()
+        val readers = contacts.filter { ct ->
+            runCatching { Sharing.profileShare(w.key, ct.pub.hexToBytes(), epoch).first.toHex() in lookups }.getOrDefault(false)
+        }.map { it.accId }
+        return SharedProfile(public.optString("name"), public.optString("about"), c.optString("name"), c.optString("about"),
+            readers, epoch, onChain = true)
+    }
+
+    /** This account's items on the chain, with the contacts each is shared with. */
+    private fun ownItems(w: Wallet, me: Long): List<MyItem> {
+        val rows = mutableListOf<Triple<ByteArray, Int, ByteArray>>()
+        val lookups = HashSet<String>()
+        for (r in w.readOnly(Sharing.itemsReadSql(me))) {
+            val id = r.bytes(1) ?: continue
+            if (r.optString(0) == "i") r.bytes(3)?.let { rows += Triple(id, r.getInt(2), it) } else lookups += id.toHex()
+        }
+        return Sharing.myItems(w.key, me, rows).map { it ->
+            val readers = contacts.filter { ct ->
+                runCatching { Sharing.itemShare(w.key, ct.pub.hexToBytes(), it.id, it.version).first.toHex() in lookups }.getOrDefault(false)
+            }.map { it.accId }
+            MyItem(it.idHex, it.version, it.kind, it.title, it.content.optString("text"), it.content.optString("url"), readers,
+                onChain = true)
+        }
+    }
+
+    /** Read the Data tab's contents from the chain (free reads): this account's profile and
+     *  items, and what its contacts share with it. */
+    fun loadData() {
+        if (dataJob?.isActive == true || accId == null) return
+        dataJob = scope.launch {
+            dataLoading = true
+            try {
+                val me = accId ?: return@launch
+                val cs = contacts
+                val got = chainThread.run {
+                    val w = wallet()
+                    val sh = Shared(w)
+                    val own = if (has(Kit.PROFILE)) ownProfile(w, me) else null
+                    val mine = if (has(Kit.DATA)) ownItems(w, me) else null
+                    val shared = cs.flatMap { c ->
+                        runCatching { sh.itemsOf(c.accId, c.pub.hexToBytes()).map { SharedItem(c.accId, it) } }.getOrDefault(emptyList())
+                    }
+                    val profs = cs.mapNotNull { c ->
+                        runCatching { sh.profileOf(c.accId, c.pub.hexToBytes()) }.getOrNull()?.takeIf { it.length() > 0 }?.let { c.accId to it }
+                    }.toMap()
+                    listOf(own, mine, shared, profs)
+                }
+                @Suppress("UNCHECKED_CAST")
+                run {
+                    (got[0] as SharedProfile?)?.let { if (sharedProfile.onChain) keepSharedProfile(it) }
+                    (got[1] as List<MyItem>?)?.let { chain ->
+                        val pending = items.filter { !it.onChain && chain.none { c -> c.id == it.id && c.version >= it.version } }
+                        keepItems(chain.filter { c -> pending.none { it.id == c.id } } + pending)
+                    }
+                    sharedWithMe = got[2] as List<SharedItem>
+                    profiles = profiles + (got[3] as Map<Long, JSONObject>)
+                }
+            } catch (e: Exception) {
+                notice = describe(e)
+            } finally {
+                dataLoading = false
+            }
+        }
+    }
+
+    /** Read the profiles of accounts that are not contacts, for their names (free reads). */
+    private fun loadProfiles(accs: List<Long>) {
+        scope.launch {
+            val got = runCatching {
+                chainThread.run {
+                    val w = wallet()
+                    accs.mapNotNull { a ->
+                        runCatching {
+                            val pub = w.api.account(a.toString())?.getString("pub")?.hexToBytes() ?: return@runCatching null
+                            Shared(w).profileOf(a, pub).takeIf { it.length() > 0 }?.let { a to it }
+                        }.getOrNull()
+                    }.toMap()
+                }
+            }.getOrDefault(emptyMap())
+            if (got.isNotEmpty()) profiles = profiles + got
+        }
+    }
+
+    private fun keepSharedProfile(p: SharedProfile) {
+        sharedProfile = p
+        store.sharedProfile = p
+    }
+
+    private fun keepItems(xs: List<MyItem>) {
+        items = xs
+        store.saveItems(xs)
+    }
+
+    private fun pubsOf(accs: Collection<Long>): List<ByteArray> = accs.mapNotNull { a -> contacts.firstOrNull { it.accId == a }?.pub?.hexToBytes() }
+
+    /**
+     * Write the public and contacts levels of the profile: [readers] (contacts) get the contacts
+     * level's key. Always a new epoch, after the chain's: a contact left out reads only what it
+     * read before (docs/MESSAGING.md §4).
+     */
+    fun saveSharedProfile(publicName: String, publicAbout: String, contactsName: String, contactsAbout: String,
+                          readers: List<Long>) = act("Saving your profile") { w ->
+        require(has(Kit.PROFILE)) { "Create your profile table first: Account → Your tables." }
+        val me = Rooms(w).myAcc()
+        val chainEpoch = ownProfile(w, me)?.epoch ?: 0
+        val p = SharedProfile(publicName.trim(), publicAbout.trim(), contactsName.trim(), contactsAbout.trim(),
+            readers.filter { r -> contacts.any { it.accId == r } }, maxOf(chainEpoch, sharedProfile.epoch) + 1, onChain = false)
+        withMain { keepSharedProfile(p) }
+        chainThread.included(w, Shared(w).writeProfile(me, p.publicJson(), p.contactsJson(), p.epoch, pubsOf(p.readers)))
+        withMain { keepSharedProfile(p.copy(onChain = true)) }
+        "Profile saved: public for everyone" + if (p.readers.isEmpty()) "." else ", the rest for ${p.readers.size} contact" +
+            (if (p.readers.size == 1) "." else "s.")
+    }
+
+    /** Store a note, document or link (a new version of [old], if given), shared read-only with
+     *  [readers] (contacts). Those left out of a new version cannot read it. */
+    fun saveItem(old: MyItem?, kind: String, title: String, text: String, url: String, readers: List<Long>) =
+        act("Saving") { w ->
+            require(has(Kit.DATA)) { "Create your data table first: Account → Your tables." }
+            val me = Rooms(w).myAcc()
+            val id = old?.id ?: Sharing.newItemId().toHex()
+            val item = MyItem(id, (old?.version ?: 0) + 1, kind, title.trim(), if (kind == Sharing.KIND_LINK) "" else text,
+                if (kind == Sharing.KIND_LINK) url.trim() else "", readers.filter { r -> contacts.any { it.accId == r } },
+                System.currentTimeMillis(), onChain = false)
+            withMain { keepItems(items.filter { it.id != id } + item) }
+            val oldShares = old?.let { listOf(it.version to pubsOf(it.readers)) } ?: emptyList()
+            chainThread.included(w, Shared(w).putItem(me, id.hexToBytes(), item.version, item.content(), pubsOf(item.readers), oldShares))
+            withMain { keepItems(items.map { if (it.id == id && it.version == item.version) it.copy(onChain = true) else it }) }
+            "Saved" + if (item.readers.isEmpty()) "." else ", shared with ${item.readers.size}."
+        }
+
+    fun deleteItem(item: MyItem) = act("Deleting") { w ->
+        chainThread.included(w, Shared(w).deleteItem(item.id.hexToBytes(), listOf(item.version to pubsOf(item.readers))))
+        withMain { keepItems(items.filter { it.id != item.id }) }
+        "Deleted."
     }
 
     // credits ------------------------------------------------------------------------------------
@@ -968,9 +1697,8 @@ class AppViewModel(private val app: Application) {
 
     // helpers ------------------------------------------------------------------------------------
 
-    /** Run [f] on the chain thread with a busy indicator; show its result or error as a notice. */
     /** A busy action: on the chain thread, except while it waits for a block
-     *  ([ChainThread.included]). */
+     *  ([ChainThread.included]); its result or error shows as a notice. */
     private fun act(what: String, f: suspend (Wallet) -> String) {
         if (busy != null) return
         busy = what
@@ -986,7 +1714,8 @@ class AppViewModel(private val app: Application) {
         }
     }
 
-    private suspend fun withMain(f: () -> Unit) = withContext(kotlinx.coroutines.Dispatchers.Main) { f() }
+    private suspend fun withMain(f: () -> Unit) = withContext(Dispatchers.Main) { f() }
+    private suspend fun <T> onMain(f: () -> T): T = withContext(Dispatchers.Main) { f() }
 
     private fun describe(e: Exception): String = when (e) {
         is TxFailed -> humanError(e.message ?: "")
@@ -1004,10 +1733,12 @@ class AppViewModel(private val app: Application) {
     }
 
     private fun humanError(error: String): String = when {
-        "may not write to this inbox" in error -> "This account does not accept your messages."
-        "too many stored messages" in error -> "This inbox holds too many of your messages; wait until they are read."
+        "may not write to this inbox" in error -> "This account does not accept your requests."
+        "too many stored messages" in error -> "This inbox holds too many of your requests; wait until they are read."
+        "is not a member" in error -> "You are not in this chat (any more)."
+        "epoch" in error && "key" in error -> "The chat has a new key: try again."
         "send(bytea) does not exist" in error || "permission denied for schema" in error ||
-            Regex("schema \"?schema_\\d+\"? does not exist").containsMatchIn(error) -> "This account has no inbox."
+            Regex("schema \"?schema_\\d+\"? does not exist").containsMatchIn(error) -> "This account does not have that table."
         else -> error
     }
 
@@ -1016,5 +1747,29 @@ class AppViewModel(private val app: Application) {
         const val RESEARCH_EVERY_MS = 10 * 60_000L
         /** Read the contacts on the chain again after a failure. */
         const val VAULT_RETRY_MS = 60_000L
+        /** The writer's clean-up of posts of rooms it is no longer in, at most this often. */
+        const val CLEAN_UP_EVERY_MS = 24 * 3_600_000L
+        /** Owners without the rooms kit are asked again after this long. */
+        const val WITHOUT_ROOMS_RETRY_MS = 30 * 60_000L
+        /** Rooms whose pool the app reads when told of a post: the most recent. */
+        const val MAX_POOL_ROOMS = 20
     }
+}
+
+/** What the app calls each table (kit). */
+fun kitLabel(k: Kit): String = when (k) {
+    Kit.INBOX -> "Inbox"
+    Kit.POSTS -> "Posts table"
+    Kit.ROOMS -> "Rooms table"
+    Kit.PROFILE -> "Profile table"
+    Kit.DATA -> "Data table"
+}
+
+/** What each table is for, in a line. */
+fun kitPurpose(k: Kit): String = when (k) {
+    Kit.INBOX -> "Others send you contact requests and invitations"
+    Kit.POSTS -> "Your messages, in every chat: you need it to write"
+    Kit.ROOMS -> "The chats and shared documents you start"
+    Kit.PROFILE -> "Your name and about: public, and for chosen contacts"
+    Kit.DATA -> "Your notes, documents and links, shared read-only"
 }

@@ -1,13 +1,17 @@
 package org.sqlchain.messenger
 
 import org.json.JSONObject
+import org.sqlchain.core.Message
+import org.sqlchain.core.MessageV1
 import org.sqlchain.core.Pooled
 import org.sqlchain.core.Received
+import org.sqlchain.core.toHex
 import java.time.OffsetDateTime
 
 /*
- * Receiving (docs/ANDROID.md §6): messages are read from the pool first, before their block, and
- * completed by their inbox row once a block has them. Downloaded inbox rows are saved on the phone
+ * The inbox (docs/MESSAGING.md §1) brings requests and invitations, not conversations: those are
+ * rooms (RoomSync.kt). Receiving (docs/ANDROID.md §6): requests are read from the pool first,
+ * before their block, and completed by their inbox row once a block has them. Downloaded inbox rows are saved on the phone
  * before the cursor moves past them, and deleted from the chain only later: after the delay chosen
  * in Account → Inbox. Until then the recovery words bring them back on another phone.
  */
@@ -92,53 +96,69 @@ fun deletionDue(rows: List<Downloaded>, delayMs: Long, now: Long): Long? {
     return rows.filter { now - it.atMs >= delayMs }.maxOfOrNull { it.id }
 }
 
+/** What a downloaded or pooled inbox message says: a request to be a contact (its note), or an
+ *  invitation to a room ([owner], [room], a note). Null [error]: readable. */
+data class RequestContent(val text: String, val owner: Long? = null, val room: Long? = null, val error: String? = null)
+
+fun requestContent(m: Message?, problem: String?): RequestContent = when {
+    m == null || problem != null -> RequestContent("", error = problem ?: "unreadable")
+    m.kind == MessageV1.KIND_INVITE -> try {
+        val (owner, room, note) = MessageV1.parseInvite(m.content)
+        RequestContent(note, owner, room)
+    } catch (e: Exception) {
+        RequestContent("", error = "a malformed invitation")
+    }
+    m.kind == MessageV1.KIND_TEXT -> RequestContent(m.text)
+    else -> RequestContent("", error = "a message of an unknown kind (${m.kind})")
+}
+
 /**
- * Downloaded rows merged into the messages ([existing], returned with the changes). A row of a
- * message first read from the pool (the same sender and body) completes it: its inbox id, its
- * block. A row the phone has already (a download repeated because the app stopped before it moved
- * its cursor) adds nothing. The others are new messages, from [firstLocalId] on.
+ * Downloaded inbox rows merged into the requests ([existing], returned with the changes). A row
+ * of a request first read from the pool (the same sender and body) completes it: its inbox id.
+ * A row the phone has already (a download repeated because the app stopped before it moved its
+ * cursor) adds nothing. The others are new requests, from [firstLocalId] on.
  */
-fun mergeReceived(got: List<Received>, existing: List<ChatMessage>, firstLocalId: Long, now: Long): List<ChatMessage> {
+fun mergeReceived(got: List<Received>, existing: List<Request>, firstLocalId: Long, now: Long): List<Request> {
     val have = existing.mapNotNullTo(HashSet()) { it.inboxId }
     val out = existing.toMutableList()
     var localId = firstLocalId
     for (r in got) {
         if (r.id in have) continue
-        val pooled = out.indexOfFirst {
-            !it.outgoing && it.inboxId == null && it.bodyHash != null && it.bodyHash == r.bodyHash && it.peerAcc == r.senderAcc
-        }
+        val pooled = out.indexOfFirst { it.inboxId == null && it.bodyHash != null && it.bodyHash == r.bodyHash && it.sender == r.senderAcc }
         if (pooled >= 0) {
-            out[pooled] = out[pooled].copy(state = MsgState.RECEIVED, height = r.height, inboxId = r.id)
+            out[pooled] = out[pooled].copy(state = MsgState.RECEIVED, inboxId = r.id)
             continue
         }
+        val c = requestContent(r.message, r.problem)
         val time = r.message?.sentMs?.takeIf { r.ok }
             ?: runCatching { OffsetDateTime.parse(r.sentAt.replace(' ', 'T')).toInstant().toEpochMilli() }.getOrDefault(now)
-        out += ChatMessage(
-            localId = localId++, peerAcc = r.senderAcc, outgoing = false,
-            text = if (r.ok) r.message!!.text else "",
-            timeMs = time, state = if (r.ok) MsgState.RECEIVED else MsgState.UNREADABLE,
-            height = r.height, error = r.problem, inboxId = r.id, bodyHash = r.bodyHash,
+        out += Request(
+            localId = localId++, sender = r.senderAcc, senderPub = r.senderPub?.toHex() ?: "", text = c.text, timeMs = time,
+            state = if (c.error == null) MsgState.RECEIVED else MsgState.UNREADABLE, owner = c.owner, room = c.room,
+            inboxId = r.id, bodyHash = r.bodyHash, error = c.error,
         )
     }
     return out
 }
 
 /**
- * Messages read from the pool (docs/ANDROID.md §6), added to [existing] as POOLED, from
+ * Requests read from the pool (docs/ANDROID.md §6), added to [existing] as POOLED, from
  * [firstLocalId] on: shown at once, before their block. Left out: those the phone has already
  * (the same transaction, or the same sender and body brought by a block), and those [accepts]
  * refuses: the inbox would refuse them in their block (a blocked sender, or one not allowed while
  * the inbox takes contacts only), or the sender's key is not the one kept for that contact.
  */
-fun mergePooled(pooled: List<Pooled>, existing: List<ChatMessage>, firstLocalId: Long, accepts: (Pooled) -> Boolean): List<ChatMessage> {
+fun mergePooled(pooled: List<Pooled>, existing: List<Request>, firstLocalId: Long, accepts: (Pooled) -> Boolean): List<Request> {
     val txs = existing.mapNotNullTo(HashSet()) { it.txHash }
-    val bodies = existing.filter { !it.outgoing }.mapNotNullTo(HashSet()) { m -> m.bodyHash?.let { m.peerAcc to it } }
+    val bodies = existing.mapNotNullTo(HashSet()) { r -> r.bodyHash?.let { r.sender to it } }
     var localId = firstLocalId
     val new = pooled.filter { it.txHash !in txs && (it.senderAcc to it.bodyHash) !in bodies && accepts(it) }
         .distinctBy { it.txHash }
         .map { p ->
-            ChatMessage(localId++, p.senderAcc, false, p.message.text, p.message.sentMs, MsgState.POOLED,
-                txHash = p.txHash, bodyHash = p.bodyHash)
+            val c = requestContent(p.message, null)
+            Request(localId++, p.senderAcc, p.senderPub.toHex(), c.text, p.message.sentMs,
+                if (c.error == null) MsgState.POOLED else MsgState.UNREADABLE, c.owner, c.room,
+                txHash = p.txHash, bodyHash = p.bodyHash, error = c.error)
         }
     return if (new.isEmpty()) existing else existing + new
 }
@@ -151,24 +171,24 @@ fun inboxAccepts(acc: Long, contacts: List<Contact>, open: Boolean): Boolean {
 }
 
 /**
- * A message read from the pool that the pool no longer lists, once the node said what became of
+ * A request read from the pool that the pool no longer lists, once the node said what became of
  * its transaction [txHash]: [entry] is its log entry once a block has it, null if the node no
- * longer has it (dropped). In a block and delivered, it is received, in that block. Refused in its
- * block, or dropped, it never reached the inbox and is taken away: the sender sees it as not sent.
+ * longer has it (dropped). In a block and delivered, it is received. Refused in its block, or
+ * dropped, it never reached the inbox and is taken away.
  */
-fun settlePooled(existing: List<ChatMessage>, txHash: String, entry: JSONObject?): List<ChatMessage> {
-    val i = existing.indexOfFirst { !it.outgoing && it.state == MsgState.POOLED && it.txHash == txHash }
+fun settlePooled(existing: List<Request>, txHash: String, entry: JSONObject?): List<Request> {
+    val i = existing.indexOfFirst { it.state == MsgState.POOLED && it.txHash == txHash }
     if (i < 0) return existing
     return if (entry != null && entry.optString("status") == "ok") {
-        existing.toMutableList().also { it[i] = it[i].copy(state = MsgState.RECEIVED, height = entry.optLong("height").takeIf { h -> h > 0 }) }
+        existing.toMutableList().also { it[i] = it[i].copy(state = MsgState.RECEIVED) }
     } else {
         existing.filterIndexed { j, _ -> j != i }
     }
 }
 
 /*
- * Notifications (Notifier.kt): a conversation's new messages, also while the app is closed, as long
- * as the background service keeps the app in touch with its node (MessageService).
+ * Notifications (Notifier.kt): a room's new messages and new requests, also while the app is
+ * closed, as long as the background service keeps the app in touch with its node (MessageService).
  */
 
 /** Whether the background service should run: a key, and notifications on in the app and allowed
@@ -177,16 +197,35 @@ fun backgroundWanted(hasKey: Boolean, notificationsOn: Boolean, allowed: Boolean
     hasKey && notificationsOn && allowed
 
 /**
- * The conversations to notify of: those with incoming messages new in [after] (not in [before]),
- * unless the app shows them: on screen, the chat list or that conversation.
+ * The rooms to notify of (their keys): those with messages from others new in [after] (not in
+ * [before]), unless the app shows them: on screen, the chat list or that room.
  */
-fun conversationsToNotify(before: List<ChatMessage>, after: List<ChatMessage>, onScreen: Boolean, route: Route): Set<Long> {
+fun roomsToNotify(before: List<ChatMessage>, after: List<ChatMessage>, onScreen: Boolean, route: Route): Set<String> {
     val had = before.mapTo(HashSet()) { it.localId }
-    return after.asSequence().filter { !it.outgoing && it.localId !in had }.map { it.peerAcc }
-        .filter { peer -> !(onScreen && (route == Route.Home || route == Route.Chat(peer))) }.toSet()
+    return after.asSequence()
+        .filter { !it.outgoing && it.localId !in had && it.state != MsgState.DELETED }
+        .map { it.roomKey }
+        .filter { key -> !(onScreen && (route == Route.Home || onRoute(route) == key)) }
+        .toSet()
 }
 
-/** What a conversation's notification lists: its incoming messages after [lastRead] (local ids),
- *  the last [max] of them, oldest first. */
-fun unreadIn(messages: List<ChatMessage>, peer: Long, lastRead: Long, max: Int = 8): List<ChatMessage> =
-    messages.filter { it.peerAcc == peer && !it.outgoing && it.localId > lastRead }.sortedBy { it.localId }.takeLast(max)
+/** The room (key) [route] shows: a chat or a shared document; null for the other screens. */
+fun onRoute(route: Route): String? = when (route) {
+    is Route.Room -> route.key
+    is Route.Doc -> route.key
+    else -> null
+}
+
+/** What a room's notification lists: messages from others after [lastRead] (local ids), the last
+ *  [max] of them, oldest first. */
+fun unreadIn(messages: List<ChatMessage>, key: String, lastRead: Long, max: Int = 8): List<ChatMessage> =
+    messages.filter { it.roomKey == key && !it.outgoing && it.localId > lastRead && it.state != MsgState.DELETED }
+        .sortedBy { it.localId }.takeLast(max)
+
+/** Requests to notify of: unanswered ones new in [after], unless the app is on screen at home
+ *  (where the chat list shows them). */
+fun requestsToNotify(before: List<Request>, after: List<Request>, onScreen: Boolean, route: Route): List<Request> {
+    if (onScreen && route == Route.Home) return emptyList()
+    val had = before.mapTo(HashSet()) { it.localId }
+    return after.filter { !it.answered && it.localId !in had }
+}

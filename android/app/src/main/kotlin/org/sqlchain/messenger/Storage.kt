@@ -8,6 +8,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.sqlchain.core.Network
 import org.sqlchain.core.NodeInfo
+import org.sqlchain.core.RoomCrypto
+import org.sqlchain.core.Sharing
 import org.sqlchain.core.sha256
 import org.sqlchain.core.toHex
 import java.io.File
@@ -101,47 +103,207 @@ data class Profile(val name: String = "", val notes: String = "", val updatedMs:
     }
 }
 
-/** SENDING: being sent to the node. POOLED: in the network's pool, waiting for a block (sent: the
- *  recipient can read it already; received: read from the pool, docs/ANDROID.md §6). SENT and
- *  RECEIVED: in a block. */
-enum class MsgState { SENDING, POOLED, SENT, FAILED, RECEIVED, UNREADABLE }
+/** What the owner shows of itself on the chain (docs/MESSAGING.md §4): the [public] level, for
+ *  everyone, and the [contacts] level, for the contacts in [readers] (account ids), sealed with
+ *  key [epoch]. Each is {"name", "about"}; an empty field is left out. The private level is
+ *  [Profile], in the vault. [onChain]: the chain has this version. */
+data class SharedProfile(
+    val publicName: String = "", val publicAbout: String = "",
+    val contactsName: String = "", val contactsAbout: String = "",
+    val readers: List<Long> = emptyList(), val epoch: Int = 0, val onChain: Boolean = true,
+) {
+    fun publicJson(): JSONObject = fields(publicName, publicAbout)
+    fun contactsJson(): JSONObject = fields(contactsName, contactsAbout)
 
-/** A message in a conversation with account [peerAcc]. Sent messages are kept here in clear,
- *  because only the recipient can decrypt what is on the chain. [txHash]: the transaction that
- *  carries it; [bodyHash]: sha256 of a received body, which matches a message read from the pool
- *  with its inbox row. */
+    fun toJson(): JSONObject = JSONObject().put("public", publicJson()).put("contacts", contactsJson())
+        .put("readers", JSONArray(readers)).put("epoch", epoch).put("on_chain", onChain)
+
+    companion object {
+        private fun fields(name: String, about: String) = JSONObject().apply {
+            if (name.isNotBlank()) put("name", name.trim())
+            if (about.isNotBlank()) put("about", about.trim())
+        }
+
+        fun fromJson(o: JSONObject): SharedProfile {
+            val p = o.optJSONObject("public") ?: JSONObject()
+            val c = o.optJSONObject("contacts") ?: JSONObject()
+            val r = o.optJSONArray("readers") ?: JSONArray()
+            return SharedProfile(p.optString("name"), p.optString("about"), c.optString("name"), c.optString("about"),
+                List(r.length()) { r.getLong(it) }, o.optInt("epoch"), o.optBoolean("on_chain", true))
+        }
+    }
+}
+
+/** SENDING: being sent to the node. POOLED: in the network's pool, waiting for a block (sent: the
+ *  others can read it already; received: read from the pool, docs/ANDROID.md §6). SENT and
+ *  RECEIVED: in a block. DELETED: its writer deleted it from their posts (or their account is
+ *  gone): the room keeps only a pointer to it. */
+enum class MsgState { SENDING, POOLED, SENT, FAILED, RECEIVED, UNREADABLE, DELETED }
+
+/** The key of room ([owner], [room]) in the app's maps and routes. */
+fun roomKey(owner: Long, room: Long) = "$owner/$room"
+
+/**
+ * A message of room ([owner], [room]) written by account [author]: one of its posts
+ * (docs/MESSAGING.md §3). Sent messages are kept here in clear too. [post]: its id in the
+ * author's posts table; [seq]: its place in the room's history, once a block has it; [txHash]:
+ * the transaction that carries it; [kind]: text, or a document's version.
+ */
 data class ChatMessage(
     val localId: Long,
-    val peerAcc: Long,
+    val owner: Long,
+    val room: Long,
+    val author: Long,
     val outgoing: Boolean,
     val text: String,
     val timeMs: Long,
     val state: MsgState,
+    val post: Long = 0,
+    val seq: Long? = null,
     val height: Long? = null,
     val error: String? = null,
-    /** A received message's row in the inbox. */
-    val inboxId: Long? = null,
     val txHash: String? = null,
-    val bodyHash: String? = null,
+    val kind: Int = RoomCrypto.KIND_TEXT,
 ) {
-    fun toJson(): JSONObject = JSONObject().put("local_id", localId).put("peer", peerAcc).put("out", outgoing)
-        .put("text", text).put("time", timeMs).put("state", state.name)
-        .put("height", height ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
-        .put("inbox_id", inboxId ?: JSONObject.NULL)
-        .put("tx_hash", txHash ?: JSONObject.NULL).put("body_hash", bodyHash ?: JSONObject.NULL)
+    val roomKey: String get() = roomKey(owner, room)
+
+    fun toJson(): JSONObject = JSONObject().put("local_id", localId).put("owner", owner).put("room", room)
+        .put("author", author).put("out", outgoing).put("text", text).put("time", timeMs).put("state", state.name)
+        .put("post", post).put("seq", seq ?: JSONObject.NULL).put("height", height ?: JSONObject.NULL)
+        .put("error", error ?: JSONObject.NULL).put("tx_hash", txHash ?: JSONObject.NULL).put("kind", kind)
 
     companion object {
         fun fromJson(o: JSONObject) = ChatMessage(
-            o.getLong("local_id"), o.getLong("peer"), o.getBoolean("out"), o.getString("text"), o.getLong("time"),
-            MsgState.valueOf(o.getString("state")),
-            if (o.isNull("height")) null else o.getLong("height"),
-            if (o.isNull("error")) null else o.getString("error"),
-            if (o.isNull("inbox_id")) null else o.getLong("inbox_id"),
-            if (o.isNull("tx_hash")) null else o.getString("tx_hash"),
-            if (o.isNull("body_hash")) null else o.getString("body_hash"),
+            o.getLong("local_id"), o.getLong("owner"), o.getLong("room"), o.getLong("author"), o.getBoolean("out"),
+            o.getString("text"), o.getLong("time"), MsgState.valueOf(o.getString("state")), o.optLong("post"),
+            o.optLongOrNull("seq"), o.optLongOrNull("height"), o.optStringOrNull("error"), o.optStringOrNull("tx_hash"),
+            o.optInt("kind", RoomCrypto.KIND_TEXT),
         )
     }
 }
+
+/** A member of a room, as its state said last. */
+data class Member(val acc: Long, val role: String) {
+    val isAdmin: Boolean get() = role == "owner" || role == "admin"
+}
+
+/**
+ * A room this account is in, or was ([gone]: deleted by its owner, or this account removed or
+ * left; its messages stay on this phone). [kind]: direct, group or doc. [lastSeq]: the latest
+ * history position the owner's my_rooms() gave; [readSeq]: the history is downloaded up to there.
+ * [name]: from its metadata, readable by members.
+ */
+data class RoomInfo(
+    val owner: Long,
+    val room: Long,
+    val kind: String,
+    val role: String = "member",
+    val epoch: Int = 0,
+    val name: String? = null,
+    val members: List<Member> = emptyList(),
+    val lastSeq: Long = 0,
+    val readSeq: Long = 0,
+    val gone: Boolean = false,
+    /** When this phone first knew of it: orders rooms without messages. */
+    val sinceMs: Long = 0,
+) {
+    val key: String get() = roomKey(owner, room)
+    val isAdmin: Boolean get() = role == "owner" || role == "admin"
+
+    fun toJson(): JSONObject = JSONObject().put("owner", owner).put("room", room).put("kind", kind).put("role", role)
+        .put("epoch", epoch).put("name", name ?: JSONObject.NULL)
+        .put("members", JSONArray(members.map { JSONArray(listOf(it.acc, it.role)) }))
+        .put("last_seq", lastSeq).put("read_seq", readSeq).put("gone", gone).put("since", sinceMs)
+
+    companion object {
+        fun fromJson(o: JSONObject): RoomInfo {
+            val ms = o.optJSONArray("members") ?: JSONArray()
+            return RoomInfo(
+                o.getLong("owner"), o.getLong("room"), o.getString("kind"), o.optString("role", "member"),
+                o.optInt("epoch"), o.optStringOrNull("name"),
+                List(ms.length()) { ms.getJSONArray(it).let { m -> Member(m.getLong(0), m.getString(1)) } },
+                o.optLong("last_seq"), o.optLong("read_seq"), o.optBoolean("gone"), o.optLong("since"),
+            )
+        }
+    }
+}
+
+/**
+ * Something written to this account's inbox (docs/MESSAGING.md §1): a request to be a contact,
+ * with a note ([room] null), or an invitation to room ([owner], [room]) with a note. [answered]:
+ * accepted, declined or dismissed here. [inboxId]: its row once a block has it; [txHash],
+ * [bodyHash]: as read from the pool before (InboxSync.kt).
+ */
+data class Request(
+    val localId: Long,
+    val sender: Long,
+    val senderPub: String,
+    val text: String,
+    val timeMs: Long,
+    val state: MsgState,
+    val owner: Long? = null,
+    val room: Long? = null,
+    val answered: Boolean = false,
+    val inboxId: Long? = null,
+    val txHash: String? = null,
+    val bodyHash: String? = null,
+    val error: String? = null,
+) {
+    val isInvitation: Boolean get() = room != null
+
+    fun toJson(): JSONObject = JSONObject().put("local_id", localId).put("sender", sender).put("pub", senderPub)
+        .put("text", text).put("time", timeMs).put("state", state.name)
+        .put("owner", owner ?: JSONObject.NULL).put("room", room ?: JSONObject.NULL).put("answered", answered)
+        .put("inbox_id", inboxId ?: JSONObject.NULL).put("tx_hash", txHash ?: JSONObject.NULL)
+        .put("body_hash", bodyHash ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(o: JSONObject) = Request(
+            o.getLong("local_id"), o.getLong("sender"), o.optString("pub"), o.optString("text"), o.getLong("time"),
+            MsgState.valueOf(o.getString("state")), o.optLongOrNull("owner"), o.optLongOrNull("room"),
+            o.optBoolean("answered"), o.optLongOrNull("inbox_id"), o.optStringOrNull("tx_hash"),
+            o.optStringOrNull("body_hash"), o.optStringOrNull("error"),
+        )
+    }
+}
+
+/**
+ * One of this account's own notes, documents or links (docs/MESSAGING.md §5), as stored in its
+ * items table: [id] (hex), [version], its content, and the contacts it is shared with ([readers],
+ * account ids). [onChain]: the chain has this version.
+ */
+data class MyItem(
+    val id: String,
+    val version: Int,
+    val kind: String,
+    val title: String,
+    val text: String = "",
+    val url: String = "",
+    val readers: List<Long> = emptyList(),
+    val updatedMs: Long = 0,
+    val onChain: Boolean = false,
+) {
+    fun content(): JSONObject = JSONObject().put("kind", kind).put("title", title).apply {
+        if (kind == Sharing.KIND_LINK) put("url", url) else put("text", text)
+    }
+
+    fun toJson(): JSONObject = content().put("id", id).put("version", version).put("readers", JSONArray(readers))
+        .put("updated", updatedMs).put("on_chain", onChain)
+
+    companion object {
+        fun fromJson(o: JSONObject): MyItem {
+            val r = o.optJSONArray("readers") ?: JSONArray()
+            return MyItem(
+                o.getString("id"), o.getInt("version"), o.optString("kind", Sharing.KIND_NOTE), o.optString("title"),
+                o.optString("text"), o.optString("url"), List(r.length()) { r.getLong(it) }, o.optLong("updated"),
+                o.optBoolean("on_chain"),
+            )
+        }
+    }
+}
+
+private fun JSONObject.optLongOrNull(k: String): Long? = if (isNull(k)) null else optLong(k)
+private fun JSONObject.optStringOrNull(k: String): String? = if (isNull(k)) null else optString(k)
 
 /**
  * Settings, sync cursors, contacts and messages, in the app's private storage. Each network
@@ -234,12 +396,22 @@ class LocalStore(context: Context) {
         } ?: emptyList()
         set(v) = prefs.edit().putString("downloaded@$space", JSONArray(v.map { JSONArray(listOf(it.id, it.sender, it.atMs)) }).toString()).apply()
 
-    var lastRead: Map<Long, Long>
+    /** The last message read in each room (its local id), by room key ([roomKey]). */
+    var lastRead: Map<String, Long>
         get() = prefs.getString("last_read@$space", null)?.let { s ->
             val o = JSONObject(s)
-            o.keys().asSequence().associate { it.toLong() to o.getLong(it) }
+            o.keys().asSequence().associateWith { o.getLong(it) }
         } ?: emptyMap()
-        set(v) = prefs.edit().putString("last_read@$space", JSONObject(v.mapKeys { it.key.toString() }).toString()).apply()
+        set(v) = prefs.edit().putString("last_read@$space", JSONObject(v).toString()).apply()
+
+    /** When the app last deleted its posts of rooms it is no longer in (Rooms.cleanUp). */
+    var lastCleanUpMs: Long
+        get() = prefs.getLong("last_clean_up@$space", 0)
+        set(v) = prefs.edit().putLong("last_clean_up@$space", v).apply()
+
+    var sharedProfile: SharedProfile
+        get() = prefs.getString("shared_profile@$space", null)?.let { SharedProfile.fromJson(JSONObject(it)) } ?: SharedProfile()
+        set(v) = prefs.edit().putString("shared_profile@$space", v.toJson().toString()).apply()
 
     var profile: Profile
         get() = prefs.getString("profile@$space", null)?.let { Profile.fromJson(JSONObject(it)) } ?: Profile()
@@ -255,13 +427,21 @@ class LocalStore(context: Context) {
 
     fun loadContacts(): List<Contact> = readArray(file("contacts")).map { Contact.fromJson(it) }
     fun saveContacts(cs: List<Contact>) = writeArray(file("contacts"), cs.map { it.toJson() })
-    fun loadMessages(): List<ChatMessage> = readArray(file("messages")).map { ChatMessage.fromJson(it) }
-    fun saveMessages(ms: List<ChatMessage>) = writeArray(file("messages"), ms.map { it.toJson() })
+    /** The rooms' messages: "posts", not the v1 conversations' file ("messages"), which v1.1 does
+     *  not read. */
+    fun loadMessages(): List<ChatMessage> = readArray(file("posts")).map { ChatMessage.fromJson(it) }
+    fun saveMessages(ms: List<ChatMessage>) = writeArray(file("posts"), ms.map { it.toJson() })
+    fun loadRooms(): List<RoomInfo> = readArray(file("rooms")).map { RoomInfo.fromJson(it) }
+    fun saveRooms(rs: List<RoomInfo>) = writeArray(file("rooms"), rs.map { it.toJson() })
+    fun loadRequests(): List<Request> = readArray(file("requests")).map { Request.fromJson(it) }
+    fun saveRequests(rs: List<Request>) = writeArray(file("requests"), rs.map { it.toJson() })
+    fun loadItems(): List<MyItem> = readArray(file("items")).map { MyItem.fromJson(it) }
+    fun saveItems(xs: List<MyItem>) = writeArray(file("items"), xs.map { it.toJson() })
 
     /** Forget everything: every network's data. */
     fun clear() {
         prefs.edit().clear().apply()
-        dir.listFiles()?.filter { it.name.startsWith("contacts") || it.name.startsWith("messages") }?.forEach { it.delete() }
+        dir.listFiles()?.filter { f -> FILES.any { f.name.startsWith(it) } }?.forEach { it.delete() }
     }
 
     private fun file(what: String) = File(dir, "$what-$space.json")
@@ -303,4 +483,9 @@ class LocalStore(context: Context) {
         o.getString("url"), o.optLong("ms"), if (o.isNull("network")) null else o.optString("network"),
         o.optString("chain_id"), o.optLong("height"), o.optInt("peers"), o.optBoolean("faucet"), o.optString("version"),
     )
+
+    private companion object {
+        /** The per-network files ([file]); "messages" is v1's. */
+        val FILES = listOf("contacts", "messages", "posts", "rooms", "requests", "items")
+    }
 }
